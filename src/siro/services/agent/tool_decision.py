@@ -51,6 +51,7 @@ GROQ_MODEL_ENV = "SIRO_COMPUTER_GROQ_MODEL"  # same Groq model as computer contr
 DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
 NUM_CTX = 8192
 LOCAL_TIMEOUT = 20.0
+PS_TIMEOUT = 1.0
 GROQ_TIMEOUT = 8.0
 MAX_TEXT = 300
 CONTEXT_CHARS = 80
@@ -202,9 +203,11 @@ class ToolDecider:
         groq: GroqChat | None = None,
         log_path: Path | None = None,
         clock: Callable[[], datetime] | None = None,
+        loaded: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self._chat = chat
         self._groq = groq
+        self._loaded = loaded
         self._log_path = log_path
         self._clock = clock or (lambda: datetime.now().astimezone())
 
@@ -219,6 +222,7 @@ class ToolDecider:
             chat=ollama_json_chat(model, values),
             groq=groq_chat(values),
             log_path=data / LOG_NAME,
+            loaded=ollama_loaded(model, values),
         )
 
     async def decide(
@@ -234,13 +238,25 @@ class ToolDecider:
         started = time.perf_counter()
         menu = categories(tools)
         decision = Decision("none", "local", None, None, 0.0)
-        if len(menu) > 1 and text.strip():
+        if len(menu) > 1 and text.strip() and not await self._model_loaded():
+            # A request now would start a slow cold load that our timeout then aborts,
+            # costing the chat model its own load. Let the normal turn load it instead.
+            decision = Decision("skipped_cold", "local", None, None, 0.0)
+        elif len(menu) > 1 and text.strip():
             decision = await self._decide(
                 text, tools, menu, recent_user, prev_reply, last_turn_used_tool, cloud_allowed
             )
         decision = replace(decision, latency_s=round(time.perf_counter() - started, 3))
         self._log(text, decision)
         return decision
+
+    async def _model_loaded(self) -> bool:
+        if self._loaded is None:
+            return True
+        try:
+            return await self._loaded()
+        except Exception:  # an unreachable /api/ps counts as not loaded
+            return False
 
     async def _decide(
         self,
@@ -328,10 +344,35 @@ class ToolDecider:
             log.warning("tool decision log unavailable")
 
 
+def _ollama_base(values: Mapping[str, str]) -> str:
+    host = (values.get("OLLAMA_HOST") or "127.0.0.1:11434").strip()
+    return host.rstrip("/") if host.startswith(("http://", "https://")) else f"http://{host}"
+
+
+def ollama_loaded(
+    model: str, env: Mapping[str, str] | None = None
+) -> Callable[[], Awaitable[bool]]:
+    """Whether ``model`` is already in Ollama's memory (``/api/ps``); never triggers a load."""
+    values = os.environ if env is None else env
+    base = _ollama_base(values)
+    wanted = {model, model if ":" in model else f"{model}:latest"}
+
+    async def loaded() -> bool:
+        async with httpx.AsyncClient(trust_env=False, timeout=PS_TIMEOUT) as client:
+            response = await client.get(f"{base}/api/ps")
+        response.raise_for_status()
+        models = response.json().get("models") or []
+        return any(
+            isinstance(m, dict) and (m.get("name") in wanted or m.get("model") in wanted)
+            for m in models
+        )
+
+    return loaded
+
+
 def ollama_json_chat(model: str, env: Mapping[str, str] | None = None) -> JsonChat:
     values = os.environ if env is None else env
-    host = (values.get("OLLAMA_HOST") or "127.0.0.1:11434").strip()
-    base = host.rstrip("/") if host.startswith(("http://", "https://")) else f"http://{host}"
+    base = _ollama_base(values)
 
     async def chat(system: str, user: str, schema: Mapping[str, Any], num_predict: int) -> str:
         options: dict[str, object] = {

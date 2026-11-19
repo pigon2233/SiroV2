@@ -39,3 +39,8 @@
 - 冷啟動時，決策會在 20 s 後逾時才退回，那一回合會慢 20 s。
 - 決策會在 `assistant_started` 之後多花約 0.2–0.6 s。
 - `docs/STATUS.md` 是共享檔，沒有修改，交給整合者更新。
+
+## 2026-11-19 合併、開啟與冷啟動修正
+
+- main 合併 `209d6ec`；launcher 加了 `SIRO_TOOL_DECISION=1`（備份在 `siro-companion-vrm.prev-tool-decision`）。重啟後冒煙測試：模型已在記憶體時選 research→claude.ask，人設回話正常。
+- 冷啟動：gemma 載入 80–120 s 以上。決策 20 s 逾時斷線會中止 Ollama 的載入，主模型只好從頭載入。修正：決策前用 `/api/ps`（逾時 1 s）確認模型在記憶體；不在、或查詢失敗，就記 `skipped_cold` 並回到原流程，完全不送會觸發載入的請求。新增 4 個單元測試；test_tool_decision 兩檔共 30 passed，ruff 和 mypy 通過。尚未重啟，下次啟動才生效。

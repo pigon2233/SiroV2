@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from siro.ports.models import CancellationToken, ModelChunk, ModelRequest, ToolCall
@@ -207,3 +208,71 @@ async def test_decided_call_is_emitted_once_then_delegates() -> None:
     with td.decided_tool_call(call):
         assert [c.text for c in await collect(model, ModelRequest("x", "g2"))] == ["hi"]
     assert model.name == "inner"
+
+
+def loaded_as(value: bool | Exception):
+    async def loaded() -> bool:
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    return loaded
+
+
+@pytest.mark.asyncio
+async def test_cold_model_skips_decision_without_any_chat_request(tmp_path: Path) -> None:
+    chat = FakeChat("research", {"task": "查台北天氣"})
+    log = tmp_path / "decisions.jsonl"
+    cold = td.ToolDecider(chat=chat, log_path=log, clock=lambda: NOW, loaded=loaded_as(False))
+    decision = await cold.decide("今天台北天氣怎樣", TOOLS)
+    assert decision.category == "skipped_cold" and decision.call is None
+    assert chat.calls == []
+    assert json.loads(log.read_text(encoding="utf-8"))["choice"] == "skipped_cold"
+
+
+@pytest.mark.asyncio
+async def test_ps_failure_also_skips() -> None:
+    chat = FakeChat("research", {"task": "查台北天氣"})
+    broken = td.ToolDecider(chat=chat, loaded=loaded_as(httpx.ConnectError("down")))
+    assert (await broken.decide("今天台北天氣怎樣", TOOLS)).category == "skipped_cold"
+    assert chat.calls == []
+
+
+@pytest.mark.asyncio
+async def test_loaded_model_decides_as_usual() -> None:
+    chat = FakeChat("research", {"task": "查台北天氣"})
+    warm = td.ToolDecider(chat=chat, loaded=loaded_as(True))
+    decision = await warm.decide("今天台北天氣怎樣", TOOLS)
+    assert decision.call is not None and decision.call.name == "claude.ask"
+    # Small talk with no offered tools never asks /api/ps either.
+    never = td.ToolDecider(chat=chat, loaded=loaded_as(RuntimeError("unused")))
+    assert (await never.decide("早安", ())).category == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"models": [{"name": "gemma4:e4b", "model": "gemma4:e4b"}]}, True),
+        ({"models": [{"name": "qwen3:4b", "model": "qwen3:4b"}]}, False),
+        ({"models": []}, False),
+    ],
+)
+async def test_ollama_loaded_reads_ps_only(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, object], expected: bool
+) -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json=body)
+
+    original = httpx.AsyncClient
+
+    def client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        return original(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(td.httpx, "AsyncClient", client)
+    loaded = td.ollama_loaded("gemma4:e4b", {"OLLAMA_HOST": "127.0.0.1:11434"})
+    assert await loaded() is expected
+    assert paths == ["/api/ps"]
