@@ -522,3 +522,15 @@ Owner 決定（經協調端與 owner 原話）：取消目前訓練與訓練監�
   **2,172 句、2.44 小時**（自動 2,115＋owner 認可沿用 57）。抽聽通過句隨機 20 句（`%LOCALAPPDATA%\siro-corpus\v2check\listen.html`）→ owner：「全部 ok」。
 - 舊的 250 句抽聽清單留在 `spot_plan_250.json`、`spot.html`（未使用）。
 - 下一步（未開始）：方案 3 A（csmsc＋siro v2 多說話人一起訓練，siro 重複 3–4 次，從 zh-remapped G_0）；要做 siro v2 轉 44.1k＋ZH_MIX_EN（簡體文字給前端）＋合併 csmsc metadata＋preprocess_text 算 BERT。
+
+## 2026-11-19 混合訓練 mix-v2 進行中；owner：「到三萬了還是聽起來破破的」— 診斷
+
+- 訓練 `~/tts-train/runs/mix-v2`（csmsc 9,980＋siro 2,152×2，從 `zh-remapped-mix/G_0.pth`，batch 4、fp32，共 39,303 步），14:09 開始，後期約 0.8 秒／步，預計 23:20 完成。監測：repo 根目錄 `SIRO-Monitor.cmd`（`tools/siro-monitor`，Rust/egui）。
+- 診斷（G_30000，CPU 合成，不影響訓練）：
+  - 同一句 csmsc 聲音 DNSMOS OVRL 3.3–3.5、siro 聲音約 3.0；siro 訓練資料原檔本身約 3.2–3.3 → 破音主要來自 Qwen 生成的來源音質，模型接近資料上限。
+  - 12 kHz 以上能量：siro 合成 −50 dB，與 siro 訓練資料（24k 升頻）相同；沒有高頻雜訊、沒有削波（峰值約 0.4）、取樣率一致（44.1k）、合成用 fp32。
+  - 推論參數（noise_scale 0.3、noise_scale_w 0.5、sdp_ratio 0.2）沒有改善（OVRL 略降）。
+  - 各 checkpoint 測試句 OVRL：5k 3.01、10k 3.04、15k 2.92、20k 2.80、25k 3.00、30k 3.10 → 持平，多練步數不太會改善音質。
+  - 合成時混合說話人特徵（不用重訓）：siro 100% 2.98、siro 80%＋csmsc 20% 3.17、60/40 3.19、csmsc 3.39。
+- 試聽 `\wsl.localhost\Ubuntu\home\pepepig\tts-train\runs\mix-v2\diag\listen\`（`scripts/tts_train/synth_compare.py`；0_=訓練資料原檔、1_=siro、2_=80/20、3_=60/40、4_=csmsc）。
+- 需重訓的選項（未做，待 owner 決定）：(1) 先用語音增強（去雜訊／頻寬擴展）處理 siro 來源再重訓（重訓約 9–10 小時）；(2) 換更好的來源聲音生成；(3) 多練步數（證據不支持）。
