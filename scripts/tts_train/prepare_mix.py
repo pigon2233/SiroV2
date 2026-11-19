@@ -41,10 +41,12 @@ def cmd_build(args) -> int:
     out = Path(args.out).expanduser()
     (out / "wavs" / "siro").mkdir(parents=True, exist_ok=True)
     lines, siro_sec = [], 0.0
+    siro_wavs = Path(args.siro_wavs).expanduser() if args.siro_wavs else None
     for r in csv.DictReader(open(Path(args.selected).expanduser(), encoding="utf-8")):
         dst = out / "wavs" / "siro" / f"{r['id']}.wav"
         if not dst.exists():
-            resample(r["wav"], dst, args.sr)
+            # --siro-wavs: use cleaned-up clips (e.g. enhance_siro.py output) instead of the originals
+            resample(str(siro_wavs / f"{r['id']}.wav") if siro_wavs else r["wav"], dst, args.sr)
         siro_sec += sf.info(dst).duration
         text = t2s(r["text"].strip()).replace("|", " ")
         lines.append(f"{dst.resolve()}|siro|ZH_MIX_EN|{text}\n")
@@ -75,6 +77,7 @@ def main() -> int:
     b.add_argument("--selected", default="~/.local/share/siro/tts-corpus/siro-sweet-b-v2/selected.csv")
     b.add_argument("--csmsc", default="~/tts-train/data/csmsc/melo/metadata.list")
     b.add_argument("--sr", type=int, default=44100)
+    b.add_argument("--siro-wavs", default=None, help="folder of <id>.wav replacing selected.csv's clips")
     o = sub.add_parser("oversample")
     o.add_argument("--out", required=True)
     o.add_argument("--factor", type=int, default=2)

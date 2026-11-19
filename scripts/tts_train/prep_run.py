@@ -74,6 +74,7 @@ def main() -> int:
     ap.add_argument("--factor", type=int, default=2)
     ap.add_argument("--val-per-spk", type=int, default=20)
     ap.add_argument("--melo", default="~/tts-train/MeloTTS/melo")
+    ap.add_argument("--siro-wavs", default=None, help="passed to prepare_mix.py build")
     args = ap.parse_args()
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
@@ -82,8 +83,10 @@ def main() -> int:
     py = sys.executable
     try:
         prog.set(stage="1/3 轉檔與整理清單（44.1 kHz）")
-        r = subprocess.run([py, str(HERE / "prepare_mix.py"), "build", "--out", str(out)],
-                           capture_output=True, text=True)
+        build = [py, str(HERE / "prepare_mix.py"), "build", "--out", str(out)]
+        if args.siro_wavs:
+            build += ["--siro-wavs", args.siro_wavs]
+        r = subprocess.run(build, capture_output=True, text=True)
         log.open("a", encoding="utf-8").write(r.stdout + r.stderr)
         if r.returncode:
             raise RuntimeError(f"prepare_mix build exit {r.returncode}: {r.stderr.strip()[-200:]}")

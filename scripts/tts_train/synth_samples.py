@@ -39,6 +39,32 @@ def synth(run: Path, ckpt: Path, speaker: str) -> None:
         tts.tts_to_file(t2s(text), sid, str(out / f"{i}.wav"), quiet=True)
     (out / "sentences.txt").write_text("\n".join(SENTENCES) + "\n", encoding="utf-8")
     print(f"samples for {ckpt.name} -> {out}", flush=True)
+    log_dnsmos(run, out)
+
+
+DNSMOS_CODE = """
+import sys, librosa, torch
+from torchmetrics.functional.audio.dnsmos import deep_noise_suppression_mean_opinion_score as d
+v = [d(torch.tensor(librosa.load(f, sr=16000)[0]), 16000, False).tolist()[3] for f in sys.argv[1:]]
+print(f"{sum(v) / len(v):.3f}")
+"""
+
+
+def log_dnsmos(run: Path, out: Path) -> None:
+    """Append the mean DNSMOS OVRL of the 3 samples to <run>/samples/dnsmos.tsv (CPU, corpus-scorer venv)."""
+    import os
+    import subprocess
+
+    py = Path("~/.venvs/corpus-scorer/bin/python").expanduser()
+    if not py.exists():
+        return
+    env = {**os.environ, "PATH": "/usr/bin:/bin", "CUDA_VISIBLE_DEVICES": ""}
+    r = subprocess.run([str(py), "-c", DNSMOS_CODE, *(str(out / f"{i}.wav") for i in (1, 2, 3))],
+                       capture_output=True, text=True, env=env, cwd="/tmp")
+    score = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "error"
+    with (run / "samples" / "dnsmos.tsv").open("a", encoding="utf-8") as f:
+        f.write(f"{out.name}\t{score}\n")
+    print(f"DNSMOS OVRL {out.name}: {score}", flush=True)
 
 
 def pending(run: Path, every: int) -> list[Path]:

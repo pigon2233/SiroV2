@@ -14,6 +14,8 @@ DATA=${DATA:-$HOME/tts-train/data/siro-sweet-b-v1}
 MELO=${MELO:-$HOME/tts-train/MeloTTS/melo}
 PY=${PY:-$HOME/.venvs/melotts/bin/python}
 PRETRAIN_G=${PRETRAIN_G:-$HOME/tts-train/pretrained/zh-remapped/G_0.pth}
+PRETRAIN_D=${PRETRAIN_D:-}       # set both to fine-tune from a finished run (e.g. baselines/mix-v2-39000)
+PRETRAIN_DUR=${PRETRAIN_DUR:-}
 BATCH=${BATCH:-4}
 FP16=${FP16:-false}   # true crashes: NaN -> empty tensor in the SDP spline (2026-11-17)
 TARGET_STEPS=${TARGET_STEPS:-20000}
@@ -35,17 +37,23 @@ t = cfg["train"]
 n_train = sum(1 for _ in open(cfg["data"]["training_files"], encoding="utf-8"))
 t.update(batch_size=$BATCH, fp16_run=("$FP16" == "true"), log_interval=$LOG_INTERVAL,
          eval_interval=$EVAL_INTERVAL, keep_ckpts=$KEEP, num_workers=$WORKERS)
+if "${LR:-}":
+    t["learning_rate"] = float("${LR:-0}")  # e.g. LR=1e-4 when fine-tuning a finished run
 t["epochs"] = math.ceil($TARGET_STEPS / max(1, n_train // $BATCH))
 json.dump(cfg, open(sys.argv[2], "w", encoding="utf-8"), indent=2, ensure_ascii=False)
 print(f"train={n_train} batch={t['batch_size']} fp16={t['fp16_run']} epochs={t['epochs']}")
 PY
+
+EXTRA=()
+[ -n "$PRETRAIN_D" ] && EXTRA+=(--pretrain_D "$PRETRAIN_D")
+[ -n "$PRETRAIN_DUR" ] && EXTRA+=(--pretrain_dur "$PRETRAIN_DUR")
 
 cd "$MELO" || exit 1
 # train.py's own logger writes losses to $RUN/train.log; stdout/stderr go to console.log.
 while :; do
   echo "=== start $(date -Is)" >> "$RUN/console.log"
   "$(dirname "$PY")/torchrun" --nproc_per_node=1 --master_port="$PORT" \
-    train.py --c "$RUN/train_config.json" --model "$RUN_NAME" --pretrain_G "$PRETRAIN_G" \
+    train.py --c "$RUN/train_config.json" --model "$RUN_NAME" --pretrain_G "$PRETRAIN_G" "${EXTRA[@]}" \
     >> "$RUN/console.log" 2>&1
   code=$?
   echo "=== exit $code $(date -Is)" >> "$RUN/console.log"

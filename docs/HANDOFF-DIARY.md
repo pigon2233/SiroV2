@@ -534,3 +534,12 @@ Owner 決定（經協調端與 owner 原話）：取消目前訓練與訓練監�
   - 合成時混合說話人特徵（不用重訓）：siro 100% 2.98、siro 80%＋csmsc 20% 3.17、60/40 3.19、csmsc 3.39。
 - 試聽 `\wsl.localhost\Ubuntu\home\pepepig\tts-train\runs\mix-v2\diag\listen\`（`scripts/tts_train/synth_compare.py`；0_=訓練資料原檔、1_=siro、2_=80/20、3_=60/40、4_=csmsc）。
 - 需重訓的選項（未做，待 owner 決定）：(1) 先用語音增強（去雜訊／頻寬擴展）處理 siro 來源再重訓（重訓約 9–10 小時）；(2) 換更好的來源聲音生成；(3) 多練步數（證據不支持）。
+
+## 2026-11-20 語音增強嘗試 — 未通過品質關卡，已停（未重訓）
+
+- mix-v2 23:34 完成（39,300 步，exit 0）。基準備份 `~/tts-train/baselines/mix-v2-39000/`（G/D/DUR 39000＋config；推論預設 siro 0.8＋csmsc 0.2 混合）。
+- Resemble Enhance（MIT）裝在 `~/.venvs/enhance`（torch 2.1.1+cu121）。它自己的下載器要 git-lfs（WSL 沒裝）→ 改用 `huggingface_hub.snapshot_download("ResembleAI/resemble-enhance")` 到 `~/tts-train/models/resemble-enhance`，`enhance_siro.py --run-dir` 指向 `enhancer_stage2`。
+- 關卡（`enhance_gate.py`，隨機 50 句，增強前後比 DNSMOS OVRL 與 Whisper/SenseVoice 字錯率；通過條件 OVRL +0.15 以上且字錯率不變差超過 0.01）：
+  lambd 0.5：OVRL 3.08→3.09（+0.01，26/50 變好），字錯率 0.004→0.012 → FAIL；lambd 0.9：3.08→3.08，字錯率 0.004→0.012 → FAIL。
+  註：DNSMOS 在 16 kHz 評分，看不到頻寬擴展（8 kHz 以上）的改善；前後對照各 10 句在 `\wsl.localhost\Ubuntu\home\pepepig\tts-train\runs\mix-v2\diag\enhance-l05\`、`enhance-l09\`，需 owner 用耳朵判斷。
+- 依指示停止，沒有拿增強資料重訓。已準備好的續訓工具：`prepare_mix.py build --siro-wavs`、`prep_run.py --siro-wavs`、`train_siro.sh` 的 `PRETRAIN_D`／`PRETRAIN_DUR`／`LR`、`synth_samples.py` 每個 checkpoint 記 DNSMOS 到 `samples/dnsmos.tsv`。
