@@ -1,3 +1,4 @@
+# ruff: noqa: RUF001
 """MeloLocalTTS adapter against a fake worker, and FallbackTTS behaviour."""
 
 from __future__ import annotations
@@ -66,6 +67,21 @@ def test_render_returns_wav_and_reuses_one_worker(tmp_path: Path) -> None:
     assert first.startswith(b"RIFF") and second.startswith(b"RIFF")
     assert frames(second) < frames(first)
     assert tts.ready_info["mix"] == 0.8
+
+
+def test_long_sentence_reply_larger_than_64kb_is_read(tmp_path: Path) -> None:
+    # A real 3 s sentence at 44.1 kHz is a ~350 KB reply line; asyncio's default
+    # 64 KB line limit made every such sentence fail over to the Qwen fallback.
+    tts = make_tts(tmp_path)
+
+    async def run() -> bytes:
+        audio = await tts.render("我剛剛幫你把行程整理好了，明天早上九點要開會喔。" * 2)
+        await tts.close()
+        return audio
+
+    audio = asyncio.run(run())
+    assert len(audio) * 4 / 3 > 2 * 64 * 1024  # the base64 reply line was > 128 KB
+    assert audio.startswith(b"RIFF")
 
 
 def test_worker_error_raises_and_fallback_is_used(tmp_path: Path) -> None:

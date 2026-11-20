@@ -555,3 +555,7 @@ Owner 決定（經協調端與 owner 原話）：取消目前訓練與訓練監�
   CPU：載入 5.5 秒、RTF 約 0.26。VRAM：Melo 約 1.1–1.3 GB（Qwen worker 約 3–3.5 GB；Qwen 生成約 2.3–2.9 秒／句、RTF 約 0.55）。
   2026-11-20 重啟 SIRO 後：Melo 已載入並暖機，GPU 總用量 2.5 GB（聊天模型另計）。
 - 測試：`tests/unit/test_melo_tts.py`（假 worker：回傳 WAV、同一 worker 重用、錯誤→退回、worker 死掉會重開、設定驗證、缺檔時不啟用）＋ `tests/integration/test_win_launcher.py`：17 passed；ruff／mypy 通過。
+- 2026-11-20 修正：owner 試用說「回應時間過長、講話斷斷的」。log 顯示每句 `primary speech failed (ValueError); using fallback voice` → 全部退回 Qwen，每句 11.6–14.8 秒，且 Qwen worker 被載入（約 3.5 GB）。
+  原因：worker 一句回一行 base64 WAV（3 秒 44.1 kHz 約 350 KB），asyncio 子程序 stdout 預設一行上限 64 KB → `readline` 丟 ValueError；暖機的「你好。」夠短所以暖機成功、單元測試用小音檔也沒抓到。
+  修正：`create_subprocess_exec(..., limit=64 MB)`，加大音檔測試（18 passed）。聊天模型 gemma4:e4b 檢查為 100% GPU，沒有被擠到 CPU。
+  重啟後經 gateway `/v1/audio/speech` 實測：0.09–0.27 秒／句（13–24 字），無退回；`/speech/stream` 回 501（前端改用整句，原本就支援）。

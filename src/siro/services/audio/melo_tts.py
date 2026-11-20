@@ -24,6 +24,7 @@ from siro.services.audio.tts import prepare_spoken_text
 logger = logging.getLogger(__name__)
 
 WARM_TEXT = "你好。"
+MAX_REPLY_BYTES = 64 * 1024 * 1024
 
 
 class _Renderer(Protocol):
@@ -79,6 +80,9 @@ class MeloLocalTTS:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             cwd=self._cwd,
+            # One reply line is a whole base64 WAV (~350 KB for 3 s at 44.1 kHz). The default
+            # 64 KB line limit raised ValueError on every normal sentence (2026-11-20).
+            limit=MAX_REPLY_BYTES,
         )
         try:
             ready = await self._read_json(self._process, self._startup_timeout)
