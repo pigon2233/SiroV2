@@ -543,3 +543,15 @@ Owner 決定（經協調端與 owner 原話）：取消目前訓練與訓練監�
   lambd 0.5：OVRL 3.08→3.09（+0.01，26/50 變好），字錯率 0.004→0.012 → FAIL；lambd 0.9：3.08→3.08，字錯率 0.004→0.012 → FAIL。
   註：DNSMOS 在 16 kHz 評分，看不到頻寬擴展（8 kHz 以上）的改善；前後對照各 10 句在 `\wsl.localhost\Ubuntu\home\pepepig\tts-train\runs\mix-v2\diag\enhance-l05\`、`enhance-l09\`，需 owner 用耳朵判斷。
 - 依指示停止，沒有拿增強資料重訓。已準備好的續訓工具：`prepare_mix.py build --siro-wavs`、`prep_run.py --siro-wavs`、`train_siro.sh` 的 `PRETRAIN_D`／`PRETRAIN_DUR`／`LR`、`synth_samples.py` 每個 checkpoint 記 DNSMOS 到 `samples/dnsmos.tsv`。
+
+## 2026-11-20 新聲音接進 SIRO（MeloTTS mix-v2，預設開）
+
+- Owner 選方案 1：把 mix-v2 接進 SIRO 試用。`src/siro/services/audio/melo_tts.py`（`MeloLocalTTS`＋`FallbackTTS`＋`melo_from_env`），
+  `scripts/melo_tts_worker.py`（在 `~/.venvs/melotts` 跑的常駐 worker，stdin/stdout 一行一個 JSON；繁體→opencc t2s；載入時混合說話人特徵 `--mix`）。
+- `gateway.py`：在原本選聲音之後加一段：`SIRO_TTS_ENGINE=melo`（預設）且模型檔存在 → `FallbackTTS(Melo, 原本的聲音)`，Melo 失敗自動退回原本的 Qwen；
+  `SIRO_TTS_ENGINE=qwen` 一鍵切回。關機時改成通用 `close()`（Qwen 與 Melo 都會關）。Melo 沒有串流：前端對 `/v1/audio/speech/stream` 拿到 501 會自動改用整句 `/v1/audio/speech`（pet.js 原本就有）。
+- 設定（可放 `.env.local`，launcher 允許清單已加）：`SIRO_TTS_ENGINE`、`SIRO_MELO_SPEAKER_MIX`（預設 0.8）、`SIRO_MELO_DEVICE`（cuda／cpu）、`SIRO_MELO_CHECKPOINT`（預設 `~/tts-train/baselines/mix-v2-39000/G_39000.pth`）；說明在 `.env.example`。
+- 量測（worker 單獨）：GPU 冷啟動載入約 108 秒、第一句約 18 秒（之後 0.1–0.26 秒／句，RTF 約 0.05）；啟動時 `warm()` 先念一句，所以使用者不會遇到。
+  CPU：載入 5.5 秒、RTF 約 0.26。VRAM：Melo 約 1.1–1.3 GB（Qwen worker 約 3–3.5 GB；Qwen 生成約 2.3–2.9 秒／句、RTF 約 0.55）。
+  2026-11-20 重啟 SIRO 後：Melo 已載入並暖機，GPU 總用量 2.5 GB（聊天模型另計）。
+- 測試：`tests/unit/test_melo_tts.py`（假 worker：回傳 WAV、同一 worker 重用、錯誤→退回、worker 死掉會重開、設定驗證、缺檔時不啟用）＋ `tests/integration/test_win_launcher.py`：17 passed；ruff／mypy 通過。
