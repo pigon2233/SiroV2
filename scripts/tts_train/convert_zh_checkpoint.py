@@ -9,8 +9,8 @@ same numbering for the first 11 / 4 ids) and seeds our speaker with the ZH
 speaker embedding.
 
     ~/.venvs/melotts/bin/python scripts/tts_train/convert_zh_checkpoint.py \
-        --config ~/tts-train/data/siro-sweet-b-v1/config.json \
-        --out ~/tts-train/pretrained/zh-remapped/G_0.pth
+        --config ~/siro-voice/data/siro-sweet-b-v1/config.json \
+        --out ~/siro-voice/pretrained/zh-remapped/G_0.pth
 
 Pass the output to train.py with --pretrain_G. No training happens here.
 """

@@ -1,8 +1,8 @@
 """Compare the owner's listening marks with corpus_scorer's automatic scores.
 
     python3 scripts/tts_train/analyze_listen_marks.py \
-        --quality ~/tts-train/data/siro-sweet-b-v1/quality.csv \
-        --marks ~/tts-train/data/siro-sweet-b-v1/listen-marks-1.json
+        --quality ~/siro-voice/data/siro-sweet-b-v1/quality.csv \
+        --marks ~/siro-voice/data/siro-sweet-b-v1/listen-marks-1.json
 
 Prints bad-rate per listening-page group (worst 10 / around the cut / best 10 /
 references), the AUC of every score for predicting "bad", the confusion matrix

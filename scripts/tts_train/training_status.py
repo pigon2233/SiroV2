@@ -313,7 +313,7 @@ main{{max-width:640px;margin:20px auto;padding:0 16px}} .card{{background:var(--
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--run", default=os.path.expanduser("~/tts-train/runs/mix-v2"))
+    ap.add_argument("--run", default=os.path.expanduser("~/siro-voice/runs/mix-v2"))
     ap.add_argument("--html", help="write an HTML page here instead of printing text")
     ap.add_argument("--json", action="store_true", help="print one JSON object (for TrainingMonitor.ps1)")
     args = ap.parse_args()

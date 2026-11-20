@@ -559,3 +559,14 @@ Owner 決定（經協調端與 owner 原話）：取消目前訓練與訓練監�
   原因：worker 一句回一行 base64 WAV（3 秒 44.1 kHz 約 350 KB），asyncio 子程序 stdout 預設一行上限 64 KB → `readline` 丟 ValueError；暖機的「你好。」夠短所以暖機成功、單元測試用小音檔也沒抓到。
   修正：`create_subprocess_exec(..., limit=64 MB)`，加大音檔測試（18 passed）。聊天模型 gemma4:e4b 檢查為 100% GPU，沒有被擠到 CPU。
   重啟後經 gateway `/v1/audio/speech` 實測：0.09–0.27 秒／句（13–24 字），無退回；`/speech/stream` 回 501（前端改用整句，原本就支援）。
+
+## 2026-11-20 語音訓練檔案集中到 `~/siro-voice/`
+
+- Owner 要求所有語音訓練檔案放同一個資料夾。`mv ~/tts-train ~/siro-voice`（同一檔案系統，只是改名），`~/tts-train` 改成指向它的 symlink；
+  `~/.local/share/siro/tts-corpus` 移到 `~/siro-voice/corpus`，舊路徑也是 symlink。venv 不搬（內含絕對路徑），`~/siro-voice/venvs/` 放 melotts／enhance／corpus-scorer 的 symlink。
+  Windows 試聽頁（`%LOCALAPPDATA%\siro-corpus`）複製一份到 `~/siro-voice/listen-pages/`；nohup 輸出移到 `logs/`；說明在 `~/siro-voice/README.md`。
+  Windows 路徑：`\wsl.localhost\Ubuntu\home\pepepig\siro-voice`。
+- 大小：data 36 GB、runs 9.1 GB、corpus 2.7 GB、baselines 1.2 GB、models 773 MB、pretrained 396 MB、listen-pages 218 MB、MeloTTS 29 MB；venv：melotts 7.2 GB、enhance 5.0 GB、corpus-scorer 580 MB。
+- 程式預設路徑改成 `~/siro-voice/...`（`scripts/tts_train/*`、`tools/siro-monitor`、`melo_tts.py` 的 `melo_from_env`；環境變數覆寫照舊）。
+- 驗證：worker 從新路徑載入並合成一句（CPU）；`import melo` 指向 `~/siro-voice/MeloTTS`；正在跑的 SIRO 經 gateway 合成正常（0.2–0.26 秒／句，沒有重啟）；
+  `test_melo_tts`／`test_generate_tts_sentences`／`test_win_launcher` 23 passed。

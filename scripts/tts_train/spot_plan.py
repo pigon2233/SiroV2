@@ -1,7 +1,7 @@
 # ruff: noqa: RUF001
 """Pick the owner's spot-check set after a full regeneration (stdlib only).
 
-    python3 scripts/tts_train/spot_plan.py --out ~/.local/share/siro/tts-corpus/siro-sweet-b-v2
+    python3 scripts/tts_train/spot_plan.py --out ~/siro-voice/corpus/siro-sweet-b-v2
 
 Writes:
   <out>/auto_choice.json  {"choice": {sentence: best candidate id}}  (lowest Whisper+SenseVoice CER)

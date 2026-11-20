@@ -1,8 +1,8 @@
 """Listening comparison for a mix checkpoint: SIRO, SIRO blended with the CSMSC speaker, CSMSC.
 
-MeloTTS venv, run from ~/tts-train/MeloTTS (CPU, safe while training runs):
+MeloTTS venv, run from ~/siro-voice/MeloTTS (CPU, safe while training runs):
     ~/.venvs/melotts/bin/python scripts/tts_train/synth_compare.py
-Writes ~/tts-train/runs/mix-v2/diag/listen/ (+ README.txt). The blend mixes the speaker
+Writes ~/siro-voice/runs/mix-v2/diag/listen/ (+ README.txt). The blend mixes the speaker
 embedding at inference time only (no retraining): w * siro + (1 - w) * csmsc.
 """
 
@@ -10,7 +10,7 @@ import glob, os, re, shutil, sys
 sys.argv = [sys.argv[0]]
 import opencc, torch
 from melo.api import TTS
-run = os.path.expanduser("~/tts-train/runs/mix-v2")
+run = os.path.expanduser("~/siro-voice/runs/mix-v2")
 ck = f"{run}/G_30000.pth" if os.path.exists(f"{run}/G_30000.pth") else max(glob.glob(f"{run}/G_*.pth"), key=lambda p: int(re.findall(r"\d+", os.path.basename(p))[0]))
 out = f"{run}/diag/listen"
 os.makedirs(out, exist_ok=True)
@@ -27,7 +27,7 @@ for name, w in (("1_siro_100", 1.0), ("2_siro_80_csmsc_20", 0.8), ("3_siro_60_cs
 emb[spk["siro"]] = orig
 for i, t in enumerate(texts, 1):
     tts.tts_to_file(t2s(t), spk["csmsc"], f"{out}/4_csmsc_only_{i}.wav", quiet=True)
-for i, f in enumerate(sorted(glob.glob(os.path.expanduser("~/tts-train/data/mix-v2/wavs/siro/*.wav")))[:2], 1):
+for i, f in enumerate(sorted(glob.glob(os.path.expanduser("~/siro-voice/data/mix-v2/wavs/siro/*.wav")))[:2], 1):
     shutil.copyfile(f, f"{out}/0_training_data_siro_{i}.wav")
 open(f"{out}/README.txt", "w", encoding="utf-8").write(
     f"checkpoint: {os.path.basename(ck)}\n"

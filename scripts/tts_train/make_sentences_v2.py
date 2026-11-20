@@ -1,8 +1,8 @@
 # ruff: noqa: RUF001
 """Build sentences-v2.txt: v1's sentence list with the broken sentences rewritten.
 
-    python3 scripts/tts_train/make_sentences_v2.py prep  --corpus-dir ~/.local/share/siro/tts-corpus \
-        --issues ~/tts-train/data/siro-sweet-b-v1/text_issues.csv --work ~/tts-train/data/sentences-v2
+    python3 scripts/tts_train/make_sentences_v2.py prep  --corpus-dir ~/siro-voice/corpus \
+        --issues ~/siro-voice/data/siro-sweet-b-v1/text_issues.csv --work ~/siro-voice/data/sentences-v2
     (Windows) scripts/tts_train/make_sentences_v2.ps1      # claude -p rewrites <work>/rewrite_input.txt
     python3 scripts/tts_train/make_sentences_v2.py apply --corpus-dir ... --work ...
 
@@ -120,10 +120,10 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("prep", "apply"):
         p = sub.add_parser(name)
-        p.add_argument("--corpus-dir", default="~/.local/share/siro/tts-corpus")
-        p.add_argument("--work", default="~/tts-train/data/sentences-v2")
+        p.add_argument("--corpus-dir", default="~/siro-voice/corpus")
+        p.add_argument("--work", default="~/siro-voice/data/sentences-v2")
         if name == "prep":
-            p.add_argument("--issues", default="~/tts-train/data/siro-sweet-b-v1/text_issues.csv")
+            p.add_argument("--issues", default="~/siro-voice/data/siro-sweet-b-v1/text_issues.csv")
     args = ap.parse_args()
     return cmd_prep(args) if args.cmd == "prep" else cmd_apply(args)
 

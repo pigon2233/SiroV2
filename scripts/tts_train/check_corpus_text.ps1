@@ -2,7 +2,7 @@
 # Reads <work>\batch_*.txt (id|text per line) and writes <work>\llm_*.txt with the model's verdicts.
 # Skips batches that already have an output file, so it can be re-run after a failure.
 param(
-  [string]$Work = "\\wsl.localhost\Ubuntu\home\$env:USERNAME\tts-train\data\siro-sweet-b-v1\textcheck",
+  [string]$Work = "\\wsl.localhost\Ubuntu\home\$env:USERNAME\siro-voice\data\siro-sweet-b-v1\textcheck",
   [string]$Model = "claude-haiku-5-5"
 )
 $ErrorActionPreference = "Stop"

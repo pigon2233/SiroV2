@@ -185,14 +185,14 @@ class FallbackTTS:
 
 def melo_from_env(home: Path, project_root: Path) -> MeloLocalTTS | None:
     """Build the Melo adapter from SIRO_MELO_* settings; None when its files are missing."""
-    base = home / "tts-train" / "baselines" / "mix-v2-39000"
+    base = home / "siro-voice" / "baselines" / "mix-v2-39000"
     python = Path(
         os.environ.get("SIRO_MELO_PYTHON", str(home / ".venvs" / "melotts" / "bin" / "python"))
     )
     checkpoint = Path(os.environ.get("SIRO_MELO_CHECKPOINT", str(base / "G_39000.pth")))
     config = Path(os.environ.get("SIRO_MELO_CONFIG", str(checkpoint.parent / "config.json")))
     worker = project_root / "scripts" / "melo_tts_worker.py"
-    melo_root = Path(os.environ.get("SIRO_MELO_ROOT", str(home / "tts-train" / "MeloTTS")))
+    melo_root = Path(os.environ.get("SIRO_MELO_ROOT", str(home / "siro-voice" / "MeloTTS")))
     if not all(path.exists() for path in (python, checkpoint, config, worker)):
         return None
     return MeloLocalTTS(

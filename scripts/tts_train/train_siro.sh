@@ -4,16 +4,16 @@
 #   bash scripts/tts_train/train_siro.sh            # foreground, auto-resume loop
 #   nohup bash scripts/tts_train/train_siro.sh >/dev/null 2>&1 &
 #
-# Needs melotts-train.patch applied to ~/tts-train/MeloTTS (see HANDOFF-DIARY).
-# Checkpoints + train.log go to ~/tts-train/runs/$RUN_NAME. Re-running resumes
+# Needs melotts-train.patch applied to ~/siro-voice/MeloTTS (see HANDOFF-DIARY).
+# Checkpoints + train.log go to ~/siro-voice/runs/$RUN_NAME. Re-running resumes
 # from the newest G_/D_/DUR_ checkpoint there. Env overrides below.
 set -u
 
 RUN_NAME=${RUN_NAME:-siro-sweet-b-v1}
-DATA=${DATA:-$HOME/tts-train/data/siro-sweet-b-v1}
-MELO=${MELO:-$HOME/tts-train/MeloTTS/melo}
+DATA=${DATA:-$HOME/siro-voice/data/siro-sweet-b-v1}
+MELO=${MELO:-$HOME/siro-voice/MeloTTS/melo}
 PY=${PY:-$HOME/.venvs/melotts/bin/python}
-PRETRAIN_G=${PRETRAIN_G:-$HOME/tts-train/pretrained/zh-remapped/G_0.pth}
+PRETRAIN_G=${PRETRAIN_G:-$HOME/siro-voice/pretrained/zh-remapped/G_0.pth}
 PRETRAIN_D=${PRETRAIN_D:-}       # set both to fine-tune from a finished run (e.g. baselines/mix-v2-39000)
 PRETRAIN_DUR=${PRETRAIN_DUR:-}
 BATCH=${BATCH:-4}
@@ -25,7 +25,7 @@ KEEP=${KEEP:-3}
 WORKERS=${WORKERS:-4}
 PORT=${PORT:-10902}
 
-RUN=$HOME/tts-train/runs/$RUN_NAME
+RUN=$HOME/siro-voice/runs/$RUN_NAME
 mkdir -p "$RUN" "$MELO/logs"
 # train.py always writes to ./logs/<model>; point that at the run folder.
 [ -e "$MELO/logs/$RUN_NAME" ] || ln -s "$RUN" "$MELO/logs/$RUN_NAME"

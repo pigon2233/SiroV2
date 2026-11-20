@@ -1,7 +1,7 @@
 # ruff: noqa: RUF001
 """Write the v2 training selection and a 20-sentence OK/怪 spot-check CSV (stdlib only).
 
-    python3 scripts/tts_train/select_final.py --out ~/.local/share/siro/tts-corpus/siro-sweet-b-v2
+    python3 scripts/tts_train/select_final.py --out ~/siro-voice/corpus/siro-sweet-b-v2
 
 Owner decision 2026-11-19: 250 spot-check sentences are too many, so every
 sentence whose best candidate still has recognition errors (W+S CER > 0.08)

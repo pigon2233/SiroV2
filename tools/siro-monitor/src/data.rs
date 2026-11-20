@@ -25,9 +25,9 @@ impl Default for Config {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
         Self {
             wsl_home: format!(r"\\wsl.localhost\Ubuntu\home\{user}"),
-            train_run: "tts-train/runs/mix-v2".into(),
-            corpus_dir: ".local/share/siro/tts-corpus/siro-sweet-b-v2".into(),
-            prep_progress: "tts-train/data/prep_progress.json".into(),
+            train_run: "siro-voice/runs/mix-v2".into(),
+            corpus_dir: "siro-voice/corpus/siro-sweet-b-v2".into(),
+            prep_progress: "siro-voice/data/prep_progress.json".into(),
         }
     }
 }

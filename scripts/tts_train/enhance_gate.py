@@ -3,7 +3,7 @@
 
 Through the scorer wrapper (PATH / CUDA libs):
     SCORER_SCRIPT=enhance_gate.py bash scripts/tts_train/corpus_scorer.sh \
-        --ids ~/tts-train/data/siro-enhanced/gate_ids.txt --enhanced ~/tts-train/data/siro-enhanced/<tag>/wavs \
+        --ids ~/siro-voice/data/siro-enhanced/gate_ids.txt --enhanced ~/siro-voice/data/siro-enhanced/<tag>/wavs \
         [--diag <dir to copy 10 before/after pairs into>]
 
 Passes when mean DNSMOS OVRL improves by >= 0.15 and mean Whisper+SenseVoice CER
@@ -26,7 +26,7 @@ import corpus_scorer as cs  # noqa: E402
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--selected", default="~/.local/share/siro/tts-corpus/siro-sweet-b-v2/selected.csv")
+    ap.add_argument("--selected", default="~/siro-voice/corpus/siro-sweet-b-v2/selected.csv")
     ap.add_argument("--ids", required=True)
     ap.add_argument("--enhanced", required=True)
     ap.add_argument("--diag", default=None)

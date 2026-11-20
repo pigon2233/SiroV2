@@ -2,7 +2,7 @@
 """Build the owner's listening page from a corpus_scorer quality.csv.
 
 Any python3 (stdlib only):
-    python3 scripts/tts_train/build_listen_page.py --csv ~/tts-train/data/siro-sweet-b-v1/quality.csv \
+    python3 scripts/tts_train/build_listen_page.py --csv ~/siro-voice/data/siro-sweet-b-v1/quality.csv \
         --page-dir /mnt/c/Users/<you>/AppData/Local/siro-corpus [--all]
 
 Picks the 10 most suspicious, ~20 around the pass/fail cut and the 10 least

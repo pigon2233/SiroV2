@@ -2,8 +2,8 @@
 
 Run with the MeloTTS venv (needs scipy + soundfile; opencc only with --t2s):
     ~/.venvs/melotts/bin/python scripts/tts_train/prepare_melo_dataset.py \
-        --corpus ~/.local/share/siro/tts-corpus/siro-sweet-b-v1 \
-        --out ~/tts-train/data/siro-sweet-b-v1 [--t2s]
+        --corpus ~/siro-voice/corpus/siro-sweet-b-v1 \
+        --out ~/siro-voice/data/siro-sweet-b-v1 [--t2s]
 
 The source corpus is only read. Output:
     <out>/wavs/<id>.wav   44.1 kHz mono 16-bit (MeloTTS configs/config.json)

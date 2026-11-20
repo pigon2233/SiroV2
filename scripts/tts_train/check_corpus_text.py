@@ -4,8 +4,8 @@
 Three steps (the middle one runs the Claude CLI on Windows, see check_corpus_text.ps1):
   1. rules + batches (MeloTTS venv for jieba):
        ~/.venvs/melotts/bin/python scripts/tts_train/check_corpus_text.py rules \
-         --metadata ~/.local/share/siro/tts-corpus/siro-sweet-b-v1/metadata.csv \
-         --work ~/tts-train/data/siro-sweet-b-v1/textcheck
+         --metadata ~/siro-voice/corpus/siro-sweet-b-v1/metadata.csv \
+         --work ~/siro-voice/data/siro-sweet-b-v1/textcheck
   2. LLM fluency pass over <work>/batch_*.txt -> <work>/llm_*.txt  (check_corpus_text.ps1)
   3. merge -> text_issues.csv, and mark the rows in quality.csv:
        python3 scripts/tts_train/check_corpus_text.py merge --work ... --out .../text_issues.csv \

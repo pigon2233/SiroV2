@@ -1,8 +1,8 @@
 """Convert CSMSC (Databaker BZNSYP) into a MeloTTS training folder.
 
-Run with the MeloTTS venv from ~/tts-train/MeloTTS (needs melo importable):
+Run with the MeloTTS venv from ~/siro-voice/MeloTTS (needs melo importable):
     ~/.venvs/melotts/bin/python scripts/tts_train/prepare_csmsc.py \
-        --src ~/tts-train/data/csmsc/raw/BZNSYP --out ~/tts-train/data/csmsc/melo
+        --src ~/siro-voice/data/csmsc/raw/BZNSYP --out ~/siro-voice/data/csmsc/melo
 
 Reads ProsodyLabeling/000001-010000.txt (odd lines: "<id>\t<text with #1..#4>"),
 strips the prosody marks, resamples Wave/<id>.wav to 44.1 kHz mono 16-bit and

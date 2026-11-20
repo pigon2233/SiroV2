@@ -2,7 +2,7 @@
 """Write the plan for the full v2 regeneration (corpus-scorer venv, needs opencc).
 
     ~/.venvs/corpus-scorer/bin/python scripts/tts_train/full_plan.py \
-        --out ~/.local/share/siro/tts-corpus/siro-sweet-b-v2
+        --out ~/siro-voice/corpus/siro-sweet-b-v2
 
 Owner decisions (2026-11-18): Simplified text into Qwen, temperature 0.65 /
 top_k 30, 3 candidates, automatic pick by error rate plus a spot-check page.
@@ -25,7 +25,7 @@ UNSTABLE = "龜饗"  # owner rejected every candidate of 龜 sentences and the �
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--corpus-dir", default="~/.local/share/siro/tts-corpus")
+    ap.add_argument("--corpus-dir", default="~/siro-voice/corpus")
     ap.add_argument("--out", required=True)
     ap.add_argument("--candidates", type=int, default=3)
     ap.add_argument("--unstable-candidates", type=int, default=6)
@@ -46,7 +46,7 @@ def main() -> int:
         if line
     )
     marks = json.loads(
-        Path("~/tts-train/data/siro-sweet-b-v1/listen-marks-1.json").expanduser().read_text(encoding="utf-8")
+        Path("~/siro-voice/data/siro-sweet-b-v1/listen-marks-1.json").expanduser().read_text(encoding="utf-8")
     )["marks"]
     reuse_v1 = {meta[u].strip(): u for u, m in marks.items() if m == "ok"}
 

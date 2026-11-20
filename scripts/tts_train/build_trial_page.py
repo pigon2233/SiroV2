@@ -1,7 +1,7 @@
 # ruff: noqa: RUF001
 """Listening page for a regeneration trial (stdlib only).
 
-    python3 scripts/tts_train/build_trial_page.py --trial ~/.local/share/siro/tts-corpus/siro-sweet-b-v2-trial \
+    python3 scripts/tts_train/build_trial_page.py --trial ~/siro-voice/corpus/siro-sweet-b-v2-trial \
         --page-dir /mnt/c/Users/<you>/AppData/Local/siro-corpus
 
 Per sentence: the best Traditional-input and best Simplified-input candidate side

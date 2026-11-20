@@ -3,7 +3,7 @@
 
 Run with the MeloTTS venv (not the SIRO venv):
     ~/.venvs/melotts/bin/python scripts/tts_train/probe_zh_frontend.py \
-        --metadata ~/.local/share/siro/tts-corpus/siro-sweet-b-v1/metadata.csv
+        --metadata ~/siro-voice/corpus/siro-sweet-b-v1/metadata.csv
 
 For every sentence it runs ``clean_text`` (normalize + g2p, no BERT) for the
 given language codes and reports exceptions, phones outside Melo's symbol set

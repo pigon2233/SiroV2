@@ -4,11 +4,11 @@ Two steps, two venvs (nothing is installed or modified):
   1. transcribe (needs faster_whisper; run on CPU so training keeps the GPU)
        ~/.venvs/sirov2/bin/python scripts/tts_train/check_corpus_asr.py transcribe \
          --model ~/.local/share/siro/data/models/faster-whisper-small \
-         --wavs ~/.local/share/siro/tts-corpus/siro-sweet-b-v1/wavs \
+         --wavs ~/siro-voice/corpus/siro-sweet-b-v1/wavs \
          --ids 000001,000004 --random 60 --out /tmp/asr.jsonl
   2. score (needs opencc for Traditional/Simplified folding)
        ~/.venvs/melotts/bin/python scripts/tts_train/check_corpus_asr.py score \
-         --metadata ~/.local/share/siro/tts-corpus/siro-sweet-b-v1/metadata.csv --asr /tmp/asr.jsonl
+         --metadata ~/siro-voice/corpus/siro-sweet-b-v1/metadata.csv --asr /tmp/asr.jsonl
 """
 
 from __future__ import annotations

@@ -2,7 +2,7 @@
 """Synthesize fixed test sentences from training checkpoints so progress can be heard.
 
 MeloTTS venv, runs on CPU (training owns the GPU):
-    ~/.venvs/melotts/bin/python scripts/tts_train/synth_samples.py --run ~/tts-train/runs/mix-v2 --watch
+    ~/.venvs/melotts/bin/python scripts/tts_train/synth_samples.py --run ~/siro-voice/runs/mix-v2 --watch
 
 Every G_<step>.pth with step % --every == 0 (and the newest one when --watch
 ends) gets <run>/samples/G_<step>/{1,2,3}.wav spoken as speaker "siro". With

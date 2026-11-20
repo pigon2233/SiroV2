@@ -3,7 +3,7 @@
 
 Corpus-scorer venv (needs opencc):
     ~/.venvs/corpus-scorer/bin/python scripts/tts_train/trial_select.py \
-        --out ~/.local/share/siro/tts-corpus/siro-sweet-b-v2-trial --n 50
+        --out ~/siro-voice/corpus/siro-sweet-b-v2-trial --n 50
 
 Takes every v1 sentence the owner marked "bad" (using its v2 rewrite when the
 text was fixed), then sentences with characters Qwen misread (饗/癒/炫…), mixed
@@ -27,9 +27,9 @@ RARE = "饗癒炫鬱龜嚐瀏覽籤韻璀璨"
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--corpus-dir", default="~/.local/share/siro/tts-corpus")
-    ap.add_argument("--marks", default="~/tts-train/data/siro-sweet-b-v1/listen-marks-1.json")
-    ap.add_argument("--rewrites", default="~/tts-train/data/sentences-v2/rewrites.csv")
+    ap.add_argument("--corpus-dir", default="~/siro-voice/corpus")
+    ap.add_argument("--marks", default="~/siro-voice/data/siro-sweet-b-v1/listen-marks-1.json")
+    ap.add_argument("--rewrites", default="~/siro-voice/data/sentences-v2/rewrites.csv")
     ap.add_argument("--out", required=True)
     ap.add_argument("--n", type=int, default=50)
     ap.add_argument("--candidates", type=int, default=3)

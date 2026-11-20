@@ -2,7 +2,7 @@
 
 Run with SIRO's Qwen venv (read-only use; SIRO itself must be stopped):
     ~/.local/share/siro/data/qwen-tts-venv/bin/python scripts/tts_train/trial_generate.py \
-        --plan ~/.local/share/siro/tts-corpus/siro-sweet-b-v2-trial/plan.json \
+        --plan ~/siro-voice/corpus/siro-sweet-b-v2-trial/plan.json \
         --model ~/.local/share/siro/data/models/qwen3-tts-0.6b-base \
         --voice-profile ~/.local/share/siro/data/voices/siro-sweet-b-v1.json \
         --temperature 0.65 --top-k 30

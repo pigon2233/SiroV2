@@ -1,12 +1,12 @@
 """Clean up the SIRO training clips with Resemble Enhance (denoise + bandwidth extension to 44.1 kHz).
 
 Own venv (~/.venvs/enhance: resemble-enhance, torch cu121); never touches the source files:
-    ~/.venvs/enhance/bin/python scripts/tts_train/enhance_siro.py --out ~/tts-train/data/siro-enhanced \
+    ~/.venvs/enhance/bin/python scripts/tts_train/enhance_siro.py --out ~/siro-voice/data/siro-enhanced \
         [--ids-file ids.txt] [--lambd 0.5] [--nfe 64] [--tag default]
 
 Reads siro-sweet-b-v2/selected.csv (the chosen clip per sentence), writes
 <out>/<tag>/wavs/<id>.wav (44.1 kHz mono 16-bit) and reports progress to
-~/tts-train/data/prep_progress.json for SIRO-Monitor's data-prep view.
+~/siro-voice/data/prep_progress.json for SIRO-Monitor's data-prep view.
 Resumable: existing outputs are skipped.
 """
 
@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 TPE = timezone(timedelta(hours=8))
-PROGRESS = Path("~/tts-train/data/prep_progress.json").expanduser()
+PROGRESS = Path("~/siro-voice/data/prep_progress.json").expanduser()
 
 
 def write_progress(state: dict) -> None:
@@ -33,7 +33,7 @@ def write_progress(state: dict) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--selected", default="~/.local/share/siro/tts-corpus/siro-sweet-b-v2/selected.csv")
+    ap.add_argument("--selected", default="~/siro-voice/corpus/siro-sweet-b-v2/selected.csv")
     ap.add_argument("--out", required=True)
     ap.add_argument("--tag", default="default")
     ap.add_argument("--ids-file", default=None, help="only these ids (one per line)")
@@ -42,7 +42,7 @@ def main() -> int:
     ap.add_argument("--nfe", type=int, default=64)
     # resemble-enhance's own downloader needs git-lfs (not installed in WSL); the same HF repo is
     # fetched with huggingface_hub.snapshot_download("ResembleAI/resemble-enhance", local_dir=...).
-    ap.add_argument("--run-dir", default="~/tts-train/models/resemble-enhance/enhancer_stage2")
+    ap.add_argument("--run-dir", default="~/siro-voice/models/resemble-enhance/enhancer_stage2")
     args = ap.parse_args()
 
     import soundfile as sf

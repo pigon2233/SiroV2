@@ -1,7 +1,7 @@
 # Step 2 of make_sentences_v2.py: ask Claude (haiku) to rewrite the broken sentences.
 # Windows PowerShell; keep this file ASCII. Reads <work>\rewrite_input.txt, writes <work>\rewrite_output.txt.
 param(
-  [string]$Work = ("\\wsl.localhost\Ubuntu\home\$env:USERNAME\tts-train\data\sentences-v2"),
+  [string]$Work = ("\\wsl.localhost\Ubuntu\home\$env:USERNAME\siro-voice\data\sentences-v2"),
   [string]$Model = "claude-haiku-5-5"
 )
 $ErrorActionPreference = "Stop"

@@ -1,11 +1,11 @@
 """Run the whole mix data preparation and report progress for SIRO-Monitor.
 
 MeloTTS venv:
-    ~/.venvs/melotts/bin/python scripts/tts_train/prep_run.py --out ~/tts-train/data/mix-v3 [--factor 2]
+    ~/.venvs/melotts/bin/python scripts/tts_train/prep_run.py --out ~/siro-voice/data/mix-v3 [--factor 2]
 
 Steps: prepare_mix.py build (resample + metadata) -> MeloTTS preprocess_text.py
-(frontend + BERT features, run from ~/tts-train/MeloTTS/melo) -> prepare_mix.py
-oversample. Progress goes to ~/tts-train/data/prep_progress.json, the file the
+(frontend + BERT features, run from ~/siro-voice/MeloTTS/melo) -> prepare_mix.py
+oversample. Progress goes to ~/siro-voice/data/prep_progress.json, the file the
 monitor's data-prep view reads:
     {"stage", "done", "total", "errors", "last_error", "started", "updated", "finished", "failed"}
 preprocess_text.py prints tqdm "n/total" and "err! <line> <error>"; both are parsed live.
@@ -23,7 +23,7 @@ from pathlib import Path
 
 TPE = timezone(timedelta(hours=8))
 HERE = Path(__file__).resolve().parent
-PROGRESS = Path("~/tts-train/data/prep_progress.json").expanduser()
+PROGRESS = Path("~/siro-voice/data/prep_progress.json").expanduser()
 
 
 class Progress:
@@ -73,7 +73,7 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--factor", type=int, default=2)
     ap.add_argument("--val-per-spk", type=int, default=20)
-    ap.add_argument("--melo", default="~/tts-train/MeloTTS/melo")
+    ap.add_argument("--melo", default="~/siro-voice/MeloTTS/melo")
     ap.add_argument("--siro-wavs", default=None, help="passed to prepare_mix.py build")
     args = ap.parse_args()
     out = Path(args.out).expanduser()
