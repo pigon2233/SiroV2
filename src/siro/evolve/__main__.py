@@ -8,11 +8,27 @@ import json
 import sys
 from collections import Counter
 from datetime import datetime
+from pathlib import Path
 
-from siro.evolve import exam, friction, gaps
-from siro.evolve.http import decide_from_env, refresh_day
+from siro.evolve import exam, friction, gaps, genome
+from siro.evolve.http import decide_from_env, evolve_tonight, refresh_day
 from siro.self_versions.store import DATABASE_NAME, data_dir
-from siro.services.hands.client import binary_from_env
+from siro.services.hands.agent import JsonChat
+from siro.services.hands.client import HandsClient, binary_from_env
+
+
+async def _forced_evolve(data: Path, decide: JsonChat) -> dict[str, object]:
+    """Baseline exam, then one evolve run now (idle and hour gates ignored; snapshots kept)."""
+    client = HandsClient(binary_from_env())
+    try:
+        loader = lambda: genome.load(data)  # noqa: E731
+        baseline = await exam.run_exam(client, decide, data, genome_loader=loader)
+        outcome = await evolve_tonight(
+            client, data, decide, baseline, datetime.now().date().isoformat(), force=True
+        )
+        return {"baseline": baseline, "evolve": outcome}
+    finally:
+        await client.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -21,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("friction", "gaps"):
         sub.add_parser(name).add_argument("--date", default=datetime.now().date().isoformat())
     sub.add_parser("exam")
+    sub.add_parser("evolve")
     args = parser.parse_args(argv)
     data = data_dir()
 
@@ -43,7 +60,10 @@ def main(argv: list[str] | None = None) -> int:
         if decide is None:
             print("no model: set SIRO_OLLAMA_MODEL or SIRO_HANDS_MODEL", file=sys.stderr)
             return 2
-        result = asyncio.run(exam.run_with_own_client(binary_from_env(), decide, data))
+        if args.command == "evolve":
+            result = asyncio.run(_forced_evolve(data, decide))
+        else:
+            result = asyncio.run(exam.run_with_own_client(binary_from_env(), decide, data))
     json.dump(result, sys.stdout, ensure_ascii=False, indent=1)
     print()
     return 0

@@ -118,11 +118,23 @@ async def close_new_windows(client: Any, before: set[int], settle: float = 0.8) 
 
 
 async def run_task(
-    task: Task, client: Any, decide: JsonChat, *, max_steps: int = 15, time_limit: float = 90.0
+    task: Task,
+    client: Any,
+    decide: JsonChat,
+    *,
+    max_steps: int = 15,
+    time_limit: float = 90.0,
+    genome_loader: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     token = f"{random.randint(0, 9999):04d}"
     before = {w["hwnd"] for w in await _windows(client)}
-    agent = HandsAgent(client, decide, max_steps=max_steps, time_limit=time_limit)
+    agent = HandsAgent(
+        client,
+        decide,
+        max_steps=max_steps,
+        time_limit=time_limit,
+        genome_loader=genome_loader,
+    )
     started = time.monotonic()
     try:
         result = await agent.run(task.goal(token))
@@ -137,6 +149,10 @@ async def run_task(
             "steps": len(result.steps),
             "seconds": round(time.monotonic() - started, 1),
             "say": result.say[:200],
+            "trace": [
+                f"{s.action} {s.detail[:60]} {'成功' if s.ok else '失敗'} {s.note[:80]}".strip()
+                for s in result.steps[-8:]
+            ],
         }
     finally:
         with contextlib.suppress(HandsError):
@@ -151,6 +167,7 @@ async def run_exam(
     *,
     tasks: tuple[Task, ...] = TASKS,
     today: str | None = None,
+    candidate: bool = False,
     **options: Any,
 ) -> dict[str, Any]:
     results = [await run_task(task, client, decide, **options) for task in tasks]
@@ -159,6 +176,8 @@ async def run_exam(
         "tasks": results,
         "score": round(sum(1 for r in results if r["passed"]) / max(len(results), 1), 3),
     }
+    if candidate:
+        report["candidate"] = True  # an evolve trial: not part of the daily trend
     target = evolve_dir(data_dir) / "exam-history.jsonl"
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("a", encoding="utf-8") as handle:

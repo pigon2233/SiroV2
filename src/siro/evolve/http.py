@@ -6,13 +6,14 @@ import asyncio
 import logging
 import os
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from siro.evolve import exam, friction, gaps
+from siro.evolve import evolver, exam, friction, gaps, genome
 from siro.self_versions.store import DATABASE_NAME, data_dir
 from siro.services.hands.agent import JsonChat
 from siro.services.hands.client import HandsClient, binary_from_env
@@ -21,6 +22,36 @@ FLAG = "SIRO_EVOLVE_OBSERVE"
 _log = logging.getLogger("siro.evolve")
 _LOCAL = {"127.0.0.1", "testclient"}
 HISTORY_SHOWN = 14
+
+
+def _loader(data: Path) -> Callable[[], genome.Genome]:
+    return lambda: genome.load(data)
+
+
+async def evolve_tonight(
+    client: HandsClient,
+    data: Path,
+    decide: JsonChat,
+    report: dict[str, Any],
+    day: str,
+    *,
+    force: bool,
+) -> dict[str, Any]:
+    """Canary first; then, unless that just rolled back, one evolve run on a failing exam."""
+    if not force:
+        canary = evolver.canary_check(data, report, day)
+        if canary is not None and canary["rollback"]:
+            return canary
+
+    async def trial() -> dict[str, Any]:
+        return await exam.run_exam(
+            client, decide, data, candidate=True, genome_loader=_loader(data)
+        )
+
+    async def owner_away() -> bool:
+        return float((await client.request("idle"))["idle_seconds"]) >= evolver.IDLE_MIN_SECONDS
+
+    return await evolver.evolve(data, report, trial, idle=None if force else owner_away, today=day)
 
 
 def decide_from_env(values: Mapping[str, str] | None = None) -> JsonChat | None:
@@ -58,6 +89,11 @@ def build_router(
         _local(request)
         return {"exams": gaps.exam_history(data)[-HISTORY_SHOWN:]}
 
+    @router.get("/growth")
+    def growth(request: Request) -> dict[str, object]:
+        _local(request)
+        return {"growth": evolver.read_growth(data)[-HISTORY_SHOWN:]}
+
     @router.post("/exam/run")
     async def run_now(request: Request) -> dict[str, object]:
         _local(request)
@@ -66,7 +102,7 @@ def build_router(
         if not busy.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="an exam is already running")
         try:
-            return await exam.run_with_own_client(binary, decide, data)
+            return await exam.run_with_own_client(binary, decide, data, genome_loader=_loader(data))
         finally:
             busy.release()
 
@@ -86,8 +122,12 @@ def _tick(data: Path, decide: JsonChat | None, binary: Path, busy: threading.Loc
             client = HandsClient(binary)
             try:
                 if await exam.gate_open(client, data, now):
-                    await exam.run_exam(client, decide, data)
+                    report = await exam.run_exam(client, decide, data, genome_loader=_loader(data))
                     refresh_day(data, now.date().isoformat())
+                    if evolver.evolve_enabled():
+                        await evolve_tonight(
+                            client, data, decide, report, now.date().isoformat(), force=False
+                        )
             finally:
                 await client.close()
 

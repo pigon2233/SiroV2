@@ -41,7 +41,7 @@ def build(data_dir: Path, day: str) -> dict[str, Any]:
         entry["count"] += 1
         if len(entry["examples"]) < EXAMPLES:
             entry["examples"].append({"at": event.get("at"), "detail": event.get("detail")})
-    history = exam_history(data_dir)
+    history = [r for r in exam_history(data_dir) if not r.get("candidate")]
     latest_run = history[-1] if history else None
     start = date.fromisoformat(day) - timedelta(days=TREND_DAYS - 1)
     trend: dict[str, float] = {}

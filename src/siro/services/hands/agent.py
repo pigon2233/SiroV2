@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from siro.evolve import genome as genome_module
 from siro.services.hands import observe, safety
 from siro.services.hands.client import HandsClient, HandsError
 
@@ -99,6 +100,7 @@ class HandsAgent:
         max_steps: int = MAX_STEPS,
         time_limit: float = TIME_LIMIT,
         settle: float = SETTLE,
+        genome_loader: Callable[[], genome_module.Genome] | None = None,
     ) -> None:
         self._client = client
         self._decide = decide
@@ -106,12 +108,15 @@ class HandsAgent:
         self._max_steps = max_steps
         self._time_limit = time_limit
         self._settle = settle
+        self._genome_loader = genome_loader
+        self._genome = genome_module.Genome()
         self.pending: Pending | None = None
 
     async def run(self, goal: str, *, approved: Pending | None = None) -> RunResult:
         started = time.monotonic()
         steps: list[Step] = []
         result: RunResult | None = None
+        self._genome = self._load_genome()
         try:
             if approved is not None:
                 steps.append(await self._do_approved(approved))
@@ -139,7 +144,7 @@ class HandsAgent:
                 + "\n\n"
                 + ("前景視窗受保護，不能讀取內容。" if blocked else observe.tree_text(tree))
             )
-            decision = await self._ask(goal, steps, view)
+            decision = await self._ask(goal, steps, view, windows)
             if decision is None:
                 steps.append(Step("invalid", "", False, None, "模型沒有給出有效動作"))
                 stuck += 1
@@ -170,7 +175,22 @@ class HandsAgent:
             if stuck >= STUCK_LIMIT:
                 return RunResult(goal, "stuck", "試了幾次畫面都沒反應，我先停下來。", steps, 0.0)
 
-    async def _ask(self, goal: str, steps: list[Step], view: str) -> dict[str, Any] | None:
+    def _load_genome(self) -> genome_module.Genome:
+        if self._genome_loader is None:
+            return genome_module.Genome()
+        try:
+            return self._genome_loader()
+        except Exception:  # a broken genome must never stop her hands
+            log.warning("hands genome unavailable", exc_info=True)
+            return genome_module.Genome()
+
+    async def _ask(
+        self,
+        goal: str,
+        steps: list[Step],
+        view: str,
+        windows: list[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
         history = "\n".join(
             f"第{i}步 {s.action} {s.detail} → {'成功' if s.ok else '失敗'}"
             + ("" if s.changed is None else ("，畫面有變化" if s.changed else "，畫面沒變"))
@@ -179,7 +199,9 @@ class HandsAgent:
         )
         user = f"目標：{goal}\n\n做過的步驟：\n{history or '(還沒有)'}\n\n現在畫面：\n{view}"
         try:
-            raw = await self._decide(SYSTEM, user, SCHEMA, 300)
+            processes = {str(w.get("process", "")) for w in windows or []}
+            system = SYSTEM + genome_module.section(self._genome, processes)
+            raw = await self._decide(system, user, SCHEMA, 300)
             value = json.loads(raw)
         except Exception as error:  # a bad model answer is one invalid step, not a crash
             log.info("hands decision unavailable: %s", type(error).__name__)
@@ -219,6 +241,8 @@ class HandsAgent:
                     decision.get("target") or decision.get("text") or decision.get("say") or ""
                 )
                 if reason := safety.launch_refused(target):
+                    if not target.strip():
+                        reason = "launch 需要 target"
                     return Step(action, target, False, None, reason)
                 await self._client.request("launch", target=target)
                 await asyncio.sleep(1.5)
@@ -226,7 +250,7 @@ class HandsAgent:
             if action == "focus":
                 hwnd = decision.get("hwnd")
                 if not isinstance(hwnd, int):
-                    return Step(action, "", False, None, "沒有 hwnd")
+                    return Step(action, "", False, None, "focus 需要 hwnd")
                 reply = await self._client.request("focus", hwnd=hwnd)
                 return Step(action, str(hwnd), bool(reply.get("foreground")), None)
             if action == "wait":

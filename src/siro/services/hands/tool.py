@@ -97,4 +97,13 @@ def from_env(
         from siro.services.agent.tool_decision import ollama_json_chat
 
         decide = ollama_json_chat(model, values)
-    return HandsTool(HandsAgent(client, decide, log_path=data_dir / LOG_NAME))
+    from siro.evolve import genome
+
+    return HandsTool(
+        HandsAgent(
+            client,
+            decide,
+            log_path=data_dir / LOG_NAME,
+            genome_loader=lambda: genome.load(data_dir),
+        )
+    )
