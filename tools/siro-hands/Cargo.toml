@@ -1,0 +1,29 @@
+[package]
+name = "siro-hands"
+version = "0.1.0"
+edition = "2024"
+license = "Proprietary"
+publish = false
+description = "SIRO's hands on Windows: reads apps through UI Automation and acts on named elements (JSON lines on stdin/stdout)."
+
+# Its own workspace: kept out of the main SIRO runtime workspace and its lockfile.
+[workspace]
+
+[profile.release]
+opt-level = 2
+strip = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }

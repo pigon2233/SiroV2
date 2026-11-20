@@ -50,3 +50,5 @@ docs/evidence/**/*.wav
 renderers/vrm/node_modules/
 # Owner-created VRoid model used by Start-SIRO-VRM-Win.cmd
 !config/body-assets/siro-vrm/
+
+tools/siro-hands/target/
