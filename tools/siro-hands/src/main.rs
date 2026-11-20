@@ -9,6 +9,7 @@
 //! - `focus {hwnd}`                    bring a window to the front
 //! - `key {keys}`                    press a key combo on the focused window, e.g. "enter", "ctrl+s"
 //! - `launch {target}`                 open an app, file, folder or URL (ShellExecute)
+//! - `idle`                           seconds since the owner's last keyboard/mouse input
 //! - `ping`
 //!
 //! It never decides anything: SIRO's backend chooses what to do and applies the safety rules.
@@ -77,6 +78,7 @@ fn handle(hands: &mut platform::Hands, request: &Value) -> Value {
     };
     let result = match op {
         "ping" => Ok(json!({"pong": true})),
+        "idle" => hands.idle().map(|seconds| json!({"idle_seconds": seconds})),
         "windows" => hands.windows().map(|w| json!({"windows": w})),
         "tree" => {
             let hwnd = request.get("hwnd").and_then(Value::as_i64);
@@ -153,6 +155,9 @@ mod platform {
         pub fn key(&mut self, _: &str) -> Result<(), String> {
             Err(MSG.into())
         }
+        pub fn idle(&mut self) -> Result<u64, String> {
+            Err(MSG.into())
+        }
     }
 }
 
@@ -163,6 +168,7 @@ mod platform {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     };
+    use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
@@ -170,7 +176,7 @@ mod platform {
     use windows::Win32::UI::Accessibility::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-        KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+        GetLastInputInfo, KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
         VIRTUAL_KEY,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -466,6 +472,19 @@ mod platform {
                 return Err("SendInput was blocked".into());
             }
             Ok(())
+        }
+
+        pub fn idle(&mut self) -> Result<u64, String> {
+            unsafe {
+                let mut info = LASTINPUTINFO {
+                    cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                    dwTime: 0,
+                };
+                if !GetLastInputInfo(&mut info).as_bool() {
+                    return Err("GetLastInputInfo failed".into());
+                }
+                Ok(u64::from(GetTickCount().wrapping_sub(info.dwTime)) / 1000)
+            }
         }
 
         pub fn launch(&mut self, target: &str) -> Result<(), String> {

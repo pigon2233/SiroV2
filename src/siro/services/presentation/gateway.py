@@ -53,6 +53,7 @@ from siro.core.sensor_reactions import (
     SensorReactions,
     parse_quiet_hours,
 )
+from siro.evolve.http import router_from_env as evolve_router_from_env
 from siro.persistence.affect import SQLiteAffectRepository
 from siro.persistence.consolidation import SQLiteConsolidationRepository
 from siro.persistence.profile import SQLiteProfileSource
@@ -765,6 +766,7 @@ def create_app(
     on_recap: Callable[[], Awaitable[str]] | None = None,
     computer_router: APIRouter | None = None,
     self_versions_router: APIRouter | None = None,
+    evolve_router: APIRouter | None = None,
 ) -> FastAPI:
     if (vrm_dist is None) != (vrm_model is None):
         raise ValueError("vrm_dist and vrm_model must be configured together")
@@ -879,6 +881,8 @@ def create_app(
         app.include_router(computer_router)
     if self_versions_router is not None:
         app.include_router(self_versions_router)
+    if evolve_router is not None:
+        app.include_router(evolve_router)
     app.state.gateway_hub = gateway_hub
     app.state.body_transport = renderer_transport
 
@@ -3668,6 +3672,7 @@ def _run_gateway(
             esp32_ota_version=os.environ.get("SIRO_ESP32_OTA_VERSION") or None,
             computer_router=computer_router_from_env(),
             self_versions_router=self_versions_router_from_env(),
+            evolve_router=evolve_router_from_env(),
         ),
         host="127.0.0.1",
         port=port,
