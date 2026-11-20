@@ -855,8 +855,9 @@ def create_app(
                             await on_shutdown()
                     finally:
                         try:
-                            if isinstance(text_to_speech, QwenReferenceTTS):
-                                await text_to_speech.close()
+                            close_tts = getattr(text_to_speech, "close", None)
+                            if callable(close_tts):  # Qwen worker, or Melo + its fallback
+                                await close_tts()
                         finally:
                             try:
                                 for warmup in (speech_warmup, tts_warmup):
@@ -2684,6 +2685,21 @@ def _run_gateway(
     else:
         text_to_speech = EdgeNeuralTTS()
         state.routes["tts"] = "edge:zh-TW-HsiaoChenNeural"
+    # SIRO_TTS_ENGINE=melo (default): the fine-tuned MeloTTS voice, with the voice chosen
+    # above kept as an automatic fallback. SIRO_TTS_ENGINE=qwen restores the previous voice.
+    tts_engine = os.environ.get("SIRO_TTS_ENGINE", "melo")
+    if tts_engine not in {"melo", "qwen"}:
+        raise ValueError("SIRO_TTS_ENGINE must be melo or qwen")
+    if tts_engine == "melo":
+        from siro.services.audio.melo_tts import FallbackTTS, melo_from_env
+
+        melo = melo_from_env(Path.home(), project_root)
+        if melo is not None:
+            text_to_speech = FallbackTTS(melo, text_to_speech)
+            state.routes["tts"] = (
+                f"local:melo-mix-v2:siro-mix{os.environ.get('SIRO_MELO_SPEAKER_MIX', '0.8')}"
+                f"+fallback:{state.routes['tts']}"
+            )
     state.routes["audio"] = (
         "local:faster-whisper-small"
         if local_whisper

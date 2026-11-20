@@ -91,6 +91,10 @@ def main() -> None:
         "SIRO_CLAUDE_MODEL",
         "SIRO_CLAUDE_BIN",
         "SIRO_CLAUDE_ENABLED",
+        "SIRO_TTS_ENGINE",
+        "SIRO_MELO_SPEAKER_MIX",
+        "SIRO_MELO_DEVICE",
+        "SIRO_MELO_CHECKPOINT",
     }
     if settings.is_file():
         for line in settings.read_text().splitlines():
