@@ -8,6 +8,7 @@ from functools import partial
 from typing import Any
 
 from siro.services.computer_use import tool as computer_tool
+from siro.services.hands import tool as hands_tool
 from siro.services.tools.claude import CLAUDE_TOOL
 from siro.services.tools.claude import TIMEOUT_SECONDS as CLAUDE_TIMEOUT_SECONDS
 from siro.services.tools.orchestrator import (
@@ -81,6 +82,7 @@ def tool_metadata(name: str, *, browser_sessions_enabled: bool) -> ToolMetadata:
         CLAUDE_TOOL: "請 Claude 幫忙查",
         WEB_SEARCH_TOOL: "搜尋網路",
         **computer_tool.LABELS,
+        **hands_tool.LABELS,
     }
     read_only = name in computer_tool.READ_ONLY or name in _READ_TOOLS
     return ToolMetadata(
@@ -92,7 +94,7 @@ def tool_metadata(name: str, *, browser_sessions_enabled: bool) -> ToolMetadata:
         version="siro-tool-contract-v1",
         provenance="siro_builtin",
         timeout_seconds=120
-        if name == "computer.execute"
+        if name in {"computer.execute", hands_tool.COMPUTER_USE}
         else CLAUDE_TIMEOUT_SECONDS
         if name == CLAUDE_TOOL
         else (30 if name.startswith("browser.") and browser_sessions_enabled else None),

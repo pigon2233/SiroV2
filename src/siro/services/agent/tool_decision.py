@@ -62,6 +62,7 @@ CATEGORY_TOOL = {
     "browser": "browser.navigate+read",
     "play": "computer.play",
     "status": "computer.status",
+    "operate": "computer.use",
     "files_list": "filesystem.list",
     "files_read": "filesystem.read",
     "execute": "computer.execute",
@@ -76,6 +77,10 @@ _CATEGORY_TEXT = {
     "browser": "browser：使用者給了網址，要打開閱讀。",
     "play": "play：要求助理自己去玩、打開並遊玩、或繼續玩電腦上的遊戲（打開遊戲來玩也是 play）。",
     "status": "status：問助理目前或剛才玩遊戲／電腦任務的進度、結果、卡在哪裡。",
+    "operate": (
+        "operate：要助理在電腦上操作一般程式（打開記事本、資料夾或網址、點按鈕或選單、輸入文字、"
+        "存檔），或回答助理剛才問要不要按某個按鈕（好、可以、不要）。玩遊戲是 play。"
+    ),
     "files_list": "files_list：查看工作資料夾裡有哪些檔案。",
     "files_read": "files_read：讀取某個指定檔案的內容（給了檔名，或指「第幾個檔案」）。",
     "execute": "execute：在電腦上執行指令查系統資訊（磁碟、記憶體、CPU、開機時間、程序等）。",

@@ -111,6 +111,7 @@ from siro.services.context.work_context import (
     WorkContext,
 )
 from siro.services.devices.ota import OtaManifest, build_manifest
+from siro.services.hands import tool as hands_tool
 from siro.services.presentation.desktop_settings import (
     load_desktop_settings,
     save_desktop_settings,
@@ -3118,6 +3119,11 @@ def _run_gateway(
     if computer_runs is not None:
         handlers.update(computer_tool.computer_handlers(computer_runs))
 
+    # SIRO's own hands on ordinary apps (UI Automation, tools/siro-hands); SIRO_HANDS=0 removes it.
+    hands = hands_tool.from_env(data_dir) if runtime_profile == "candidate" else None
+    if hands is not None:
+        handlers.update(hands.handlers())
+
     workspace_contextual = {}
     if workspace is not None:
         for definition in WORKSPACE_TOOLS:
@@ -3134,6 +3140,8 @@ def _run_gateway(
         definitions[WEB_SEARCH_TOOL] = WEB_SEARCH_DEFINITION
     if computer_runs is not None:
         definitions.update(computer_tool.DEFINITIONS)
+    if hands is not None:
+        definitions.update(hands.definitions())
 
     readiness = partial(
         tool_readiness,

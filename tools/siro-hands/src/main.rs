@@ -7,6 +7,7 @@
 //! - `invoke {id}`                     press / toggle / select / expand the element
 //! - `set_text {id, text}`             set an edit field's value
 //! - `focus {hwnd}`                    bring a window to the front
+//! - `key {keys}`                    press a key combo on the focused window, e.g. "enter", "ctrl+s"
 //! - `launch {target}`                 open an app, file, folder or URL (ShellExecute)
 //! - `ping`
 //!
@@ -25,6 +26,7 @@ struct WindowInfo {
     foreground: bool,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Serialize, Clone)]
 struct Element {
     id: usize,
@@ -99,6 +101,10 @@ fn handle(hands: &mut platform::Hands, request: &Value) -> Value {
             Some(hwnd) => hands.focus(hwnd).map(|front| json!({"foreground": front})),
             None => Err("focus needs hwnd".into()),
         },
+        "key" => match request.get("keys").and_then(Value::as_str) {
+            Some(keys) => hands.key(keys).map(|_| json!({"done": "key"})),
+            None => Err("key needs keys".into()),
+        },
         "launch" => match request.get("target").and_then(Value::as_str) {
             Some(target) if !target.trim().is_empty() => {
                 hands.launch(target).map(|_| json!({"launched": target}))
@@ -144,6 +150,9 @@ mod platform {
         pub fn launch(&mut self, _: &str) -> Result<(), String> {
             Err(MSG.into())
         }
+        pub fn key(&mut self, _: &str) -> Result<(), String> {
+            Err(MSG.into())
+        }
     }
 }
 
@@ -160,8 +169,9 @@ mod platform {
     };
     use windows::Win32::UI::Accessibility::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
-        SendInput,
+        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+        VIRTUAL_KEY,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -321,10 +331,11 @@ mod platform {
                         .map(|b| b.as_bool())
                         .unwrap_or(false);
                     if (!offscreen || depth == 0)
-                        && let Some(info) = describe(&element, self.last.len(), depth) {
-                            elements.push(info);
-                            self.last.push(element.clone());
-                        }
+                        && let Some(info) = describe(&element, self.last.len(), depth)
+                    {
+                        elements.push(info);
+                        self.last.push(element.clone());
+                    }
                     if depth < 30 {
                         let mut children = Vec::new();
                         let mut child = walker.GetFirstChildElement(&element).ok();
@@ -426,6 +437,37 @@ mod platform {
             }
         }
 
+        pub fn key(&mut self, keys: &str) -> Result<(), String> {
+            let codes: Vec<u16> = keys
+                .split('+')
+                .map(|part| virtual_key(part).ok_or_else(|| format!("unknown key: {part}")))
+                .collect::<Result<_, _>>()?;
+            if codes.is_empty() || codes.len() > 4 {
+                return Err("key needs 1-4 keys".into());
+            }
+            let event = |vk: u16, up: bool| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        dwFlags: if up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
+                        ..Default::default()
+                    },
+                },
+            };
+            let mut inputs: Vec<INPUT> = codes.iter().map(|&c| event(c, false)).collect();
+            inputs.extend(codes.iter().rev().map(|&c| event(c, true)));
+            let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+            if sent as usize != inputs.len() {
+                return Err("SendInput was blocked".into());
+            }
+            Ok(())
+        }
+
         pub fn launch(&mut self, target: &str) -> Result<(), String> {
             unsafe {
                 let result = ShellExecuteW(
@@ -442,6 +484,46 @@ mod platform {
                 Ok(())
             }
         }
+    }
+
+    fn virtual_key(name: &str) -> Option<u16> {
+        let lower = name.trim().to_lowercase();
+        let code = match lower.as_str() {
+            "enter" | "return" => 0x0D,
+            "tab" => 0x09,
+            "esc" | "escape" => 0x1B,
+            "backspace" => 0x08,
+            "delete" | "del" => 0x2E,
+            "space" => 0x20,
+            "up" => 0x26,
+            "down" => 0x28,
+            "left" => 0x25,
+            "right" => 0x27,
+            "home" => 0x24,
+            "end" => 0x23,
+            "pageup" => 0x21,
+            "pagedown" => 0x22,
+            "ctrl" | "control" => 0x11,
+            "alt" => 0x12,
+            "shift" => 0x10,
+            "win" => 0x5B,
+            _ => {
+                let mut chars = lower.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) if c.is_ascii_alphanumeric() => c.to_ascii_uppercase() as u16,
+                    _ if lower.starts_with('f') => {
+                        let n: u16 = lower[1..].parse().ok()?;
+                        if (1..=12).contains(&n) {
+                            0x6F + n
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        Some(code)
     }
 
     unsafe fn describe(element: &IUIAutomationElement, id: usize, depth: usize) -> Option<Element> {

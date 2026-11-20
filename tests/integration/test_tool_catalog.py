@@ -180,6 +180,7 @@ def test_real_main_effective_config_and_live_switch(
                     "filesystem.read",
                     "filesystem.list",
                     "claude.ask",
+                    "computer.use",
                 }
             assert set(tools) == expected
             assert tools["process.start"]["model_visible"] is False
@@ -358,6 +359,7 @@ def test_main_model_catalog_routes_every_visible_tool(
                 "filesystem.read",
                 "filesystem.list",
                 "claude.ask",
+                "computer.use",
             }
             tool_message = next(m for m in requests[1].messages if m.role == "tool")
             assert tool_message.tool_call_id == "route"
