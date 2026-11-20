@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from siro.evolve import gaps, genome
+from siro.evolve import gaps, genome, teacher
 from siro.self_versions.store import DIR_NAME, SelfVersions, constitution_path
 from siro.services.tools.claude import ask_claude, claude_model
 
@@ -194,6 +194,10 @@ async def evolve(
     score = float(baseline["score"])
     if score >= 1.0:
         return {"status": "skipped", "reason": "考試全對，不需要進化"}
+    try:  # teacher answers for the failed exam steps: training data, never a blocker
+        await teacher.collect(data, baseline, ask)
+    except Exception:
+        log.warning("teacher data collection failed", exc_info=True)
     versions = SelfVersions(data)
     before = versions.snapshot(f"before evolve {day}")
     entry: dict[str, Any] = {

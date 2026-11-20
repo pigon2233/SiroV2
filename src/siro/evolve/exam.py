@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from siro.evolve.gaps import evolve_dir, exam_history
+from siro.evolve.traces import TraceRecorder
 from siro.services.hands.agent import HandsAgent, JsonChat
 from siro.services.hands.client import HandsClient, HandsError
 
@@ -125,6 +126,7 @@ async def run_task(
     max_steps: int = 15,
     time_limit: float = 90.0,
     genome_loader: Callable[[], Any] | None = None,
+    trace: TraceRecorder | None = None,
 ) -> dict[str, Any]:
     token = f"{random.randint(0, 9999):04d}"
     before = {w["hwnd"] for w in await _windows(client)}
@@ -134,6 +136,7 @@ async def run_task(
         max_steps=max_steps,
         time_limit=time_limit,
         genome_loader=genome_loader,
+        trace=trace,
     )
     started = time.monotonic()
     try:
@@ -142,8 +145,11 @@ async def run_task(
             passed = await task.check(Context(client, token, before))
         except HandsError:
             passed = False
+        if trace is not None:
+            trace.label(agent.last_run_id, passed, "exam", task=task.name)
         record = {
             "name": task.name,
+            "run_id": agent.last_run_id,
             "passed": passed,
             "status": result.status,
             "steps": len(result.steps),
@@ -170,6 +176,7 @@ async def run_exam(
     candidate: bool = False,
     **options: Any,
 ) -> dict[str, Any]:
+    options.setdefault("trace", TraceRecorder.from_env(data_dir))
     results = [await run_task(task, client, decide, **options) for task in tasks]
     report = {
         "date": today or datetime.now().date().isoformat(),

@@ -12,8 +12,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from siro.evolve import genome as genome_module
+from siro.evolve.traces import TraceRecorder, chat_verified
 from siro.services.hands import observe, safety
 from siro.services.hands.client import HandsClient, HandsError
 
@@ -101,6 +103,7 @@ class HandsAgent:
         time_limit: float = TIME_LIMIT,
         settle: float = SETTLE,
         genome_loader: Callable[[], genome_module.Genome] | None = None,
+        trace: TraceRecorder | None = None,
     ) -> None:
         self._client = client
         self._decide = decide
@@ -110,6 +113,8 @@ class HandsAgent:
         self._settle = settle
         self._genome_loader = genome_loader
         self._genome = genome_module.Genome()
+        self._trace = trace
+        self.last_run_id = self._run_id = ""
         self.pending: Pending | None = None
 
     async def run(self, goal: str, *, approved: Pending | None = None) -> RunResult:
@@ -117,6 +122,7 @@ class HandsAgent:
         steps: list[Step] = []
         result: RunResult | None = None
         self._genome = self._load_genome()
+        self.last_run_id = self._run_id = str(uuid4())
         try:
             if approved is not None:
                 steps.append(await self._do_approved(approved))
@@ -124,6 +130,8 @@ class HandsAgent:
         except HandsError as error:
             result = RunResult(goal, "error", f"電腦操作工具出錯：{error}", steps, 0.0)
         result.seconds = round(time.monotonic() - started, 1)
+        if self._trace is not None:
+            self._trace.end(self._run_id, result.status, chat_verified(result.status, result.steps))
         self._log(result)
         return result
 
@@ -171,6 +179,8 @@ class HandsAgent:
                 after = await self._client.request("tree", max=400)
                 step.changed = observe.signature(after) != observe.signature(tree)
             steps.append(step)
+            if self._trace is not None:
+                self._trace.outcome(self._run_id, len(steps) - 1, step.ok, step.changed)
             stuck = 0 if step.ok and step.changed is not False else stuck + 1
             if stuck >= STUCK_LIMIT:
                 return RunResult(goal, "stuck", "試了幾次畫面都沒反應，我先停下來。", steps, 0.0)
@@ -206,9 +216,10 @@ class HandsAgent:
         except Exception as error:  # a bad model answer is one invalid step, not a crash
             log.info("hands decision unavailable: %s", type(error).__name__)
             return None
-        if not isinstance(value, dict) or value.get("action") not in ACTIONS:
-            return None
-        return value
+        valid = isinstance(value, dict) and value.get("action") in ACTIONS
+        if self._trace is not None:
+            self._trace.decision(self._run_id, len(steps), system, user, raw, valid=valid)
+        return value if valid else None
 
     def _element(self, tree: Mapping[str, Any], element_id: object) -> Mapping[str, Any] | None:
         if not isinstance(element_id, int):

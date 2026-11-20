@@ -98,6 +98,7 @@ def from_env(
 
         decide = ollama_json_chat(model, values)
     from siro.evolve import genome
+    from siro.evolve.traces import TraceRecorder
 
     return HandsTool(
         HandsAgent(
@@ -105,5 +106,6 @@ def from_env(
             decide,
             log_path=data_dir / LOG_NAME,
             genome_loader=lambda: genome.load(data_dir),
+            trace=TraceRecorder.from_env(data_dir, values),
         )
     )

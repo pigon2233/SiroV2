@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from siro.evolve import exam, friction, gaps, genome
+from siro.evolve import dataset, exam, friction, gaps, genome
 from siro.evolve.http import decide_from_env, evolve_tonight, refresh_day
 from siro.self_versions.store import DATABASE_NAME, data_dir
 from siro.services.hands.agent import JsonChat
@@ -38,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_parser(name).add_argument("--date", default=datetime.now().date().isoformat())
     sub.add_parser("exam")
     sub.add_parser("evolve")
+    sub.add_parser("dataset")
     args = parser.parse_args(argv)
     data = data_dir()
 
@@ -55,6 +56,8 @@ def main(argv: list[str] | None = None) -> int:
         if not (gaps.evolve_dir(data) / f"friction-{args.date}.jsonl").is_file():
             refresh_day(data, args.date)
         result = gaps.write(data, args.date)
+    elif args.command == "dataset":
+        result = dataset.build(data)
     else:
         decide = decide_from_env()
         if decide is None:
