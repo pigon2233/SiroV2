@@ -570,3 +570,12 @@ Owner 決定（經協調端與 owner 原話）：取消目前訓練與訓練監�
 - 程式預設路徑改成 `~/siro-voice/...`（`scripts/tts_train/*`、`tools/siro-monitor`、`melo_tts.py` 的 `melo_from_env`；環境變數覆寫照舊）。
 - 驗證：worker 從新路徑載入並合成一句（CPU）；`import melo` 指向 `~/siro-voice/MeloTTS`；正在跑的 SIRO 經 gateway 合成正常（0.2–0.26 秒／句，沒有重啟）；
   `test_melo_tts`／`test_generate_tts_sentences`／`test_win_launcher` 23 passed。
+
+## 2026-11-20 14:06 「SIRO 講話沒反應」— 原因：Melo 常駐 GPU 擠掉聊天模型
+
+- 現象：語音轉文字正常；但對話 turn 的 Ollama 呼叫 `load=70.25s`（14:07）、更早兩次啟動後 `load=94s／109s`。tool decision 查 `/api/ps` 時 gemma 已不在記憶體。
+- 原因：gemma4:e4b 6.6 GB＋記憶體用的 qwen3 模型（relevance／embedding）在 8 GB 卡上本來就很擠；舊的 Qwen TTS 閒置會自己卸載（IdleRetirer），
+  但新的 Melo worker 常駐 GPU 約 1.3 GB，導致聊天模型一直被擠出、重載（每次 70–110 秒）。今天其他 commit（f74c324、3e333f9、ab3fe59）沒有造成 import／啟動錯誤（gateway 正常啟動、health 正常）。
+- 修正：`melo_from_env` 預設 `SIRO_MELO_DEVICE=cpu`（要 GPU 可設 cuda）。重啟 SIRO 後：Melo 在 CPU（`melo worker ready device=cpu`）；
+  gemma 直接呼叫 0.8–0.9 秒、load 0；gateway 合成 0.3–1.5 秒／句；GPU 6.5 GB 都留給聊天模型與 Windows。
+- 未解：14:04:59 那一輪在 tool decision 前還有約 82 秒空白，推測是同一個換模型問題（記憶體模型載入時擠掉 gemma），INFO log 看不到細節；待 owner 實際講話後再看 log。

@@ -200,7 +200,10 @@ def melo_from_env(home: Path, project_root: Path) -> MeloLocalTTS | None:
         worker,
         checkpoint,
         config,
-        device=os.environ.get("SIRO_MELO_DEVICE", "cuda"),
+        # CPU by default: a resident 1.3 GB GPU worker pushed the 6.6 GB chat model out of the
+        # 8 GB card, so every reply waited 70-110 s for an Ollama reload (2026-11-20).
+        # CPU synthesis is ~4x real time (about 1 s per sentence).
+        device=os.environ.get("SIRO_MELO_DEVICE", "cpu"),
         mix=float(os.environ.get("SIRO_MELO_SPEAKER_MIX", "0.8")),
         cwd=melo_root if melo_root.exists() else None,
     )
