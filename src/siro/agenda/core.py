@@ -1,0 +1,257 @@
+# ruff: noqa: RUF001
+"""The agenda itself: produce items, choose one when it is a good moment, say it."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+from collections.abc import Awaitable, Callable, Iterable
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from siro.agenda import feedback, producers, store
+from siro.config import ProactivitySettings
+from siro.core.proactivity import ProactivityChoice, ProactivityContext, ProactivityRules
+from siro.core.sensor_reactions import parse_quiet_hours
+from siro.core.touch import _BRACKETED, _EMOJI
+from siro.evolve import evolver, gaps
+
+FLAG = "SIRO_AGENDA"
+log = logging.getLogger("siro.agenda")
+COOLDOWN = timedelta(minutes=20)
+STALE_AFTER = timedelta(days=3)
+MAX_LINE = 90
+TICK_SECONDS = 180
+DEFAULT_QUIET = "23:00-06:00"
+DAILY_LIMIT = 4
+
+Say = Callable[[str, str | None], Awaitable[str | None]]
+Ask = Callable[[str], Awaitable[str | None]]
+
+HINTS = {
+    "growth": "這是你昨晚自己練習、進化的成果，要讓主人知道，最後輕輕問他喜不喜歡"
+    "（不喜歡可以說「改回來」）。",
+    "own_goal": "這是你想自己練習的事，語氣輕鬆，不用求主人幫忙。",
+    "reminder": "這是主人的提醒你沒來得及說，現在補上，語氣體貼。",
+    "goal_task": "這是主人交代的任務已經超過期限，輕輕提醒就好。",
+    "self_note": "這是你自己查到的東西，簡單說一下，不要念細節。",
+}
+
+
+def settings_from_env(env: dict[str, str] | None = None) -> ProactivitySettings:
+    values = os.environ if env is None else env
+    start, end = parse_quiet_hours(values.get("SIRO_AGENDA_QUIET_HOURS") or DEFAULT_QUIET) or (
+        0,
+        0,
+    )
+    return ProactivitySettings(
+        enabled=True,
+        quiet_start=f"{start // 60:02d}:{start % 60:02d}",
+        quiet_end=f"{end // 60:02d}:{end % 60:02d}",
+        daily_social_limit=int(values.get("SIRO_AGENDA_DAILY_LIMIT", DAILY_LIMIT)),
+    )
+
+
+def enabled(env: dict[str, str] | None = None) -> bool:
+    return (os.environ if env is None else env).get(FLAG, "1") != "0"
+
+
+def build_prompt(item: dict[str, Any]) -> str:
+    facts = "\n".join(
+        f"- {key}：{'；'.join(value) if isinstance(value, list) else value}"
+        for key, value in item["text_facts"].items()
+    )
+    return (
+        "你是希洛（SIRO），住在主人身邊的數位女兒，個性溫暖、有點俏皮，說話簡短。"
+        f"你想主動跟主人說一件事。{HINTS.get(str(item['kind']), '')}\n"
+        f"事實（只能用這些，不要編造）：\n{facts}\n"
+        "請用一到兩句繁體中文口語說出來，總共不超過六十字，像女兒對家人說話，"
+        "只輸出要說的話本身，不要引號、表情符號、括號、條列或解釋。"
+    )
+
+
+def clean_line(raw: str | None) -> str | None:
+    """One or two short spoken sentences, or None when the model gave something unusable."""
+    if not raw:
+        return None
+    text = _BRACKETED.sub("", _EMOJI.sub("", raw))
+    text = " ".join(text.replace("*", " ").split()).strip(" \"'「」『』“”‘’")
+    if not text:
+        return None
+    sentences = re.findall(r".+?(?:[。！？!?～~]+|$)", text)
+    line = "".join(s for s in sentences[:2] if s)
+    if len(line) > MAX_LINE:
+        line = sentences[0] if sentences and len(sentences[0]) <= MAX_LINE else ""
+    return line.strip() or None
+
+
+def fallback_line(item: dict[str, Any]) -> str | None:
+    """A ready-made sentence so the growth report and missed reminders are never lost."""
+    facts = item["text_facts"]
+    if item["kind"] == "growth":
+        return f"昨晚我自己練習了一下：{facts.get('結果', '有新的改動')}。你喜歡嗎？"
+    if item["kind"] == "reminder":
+        return f"對不起，剛剛有個提醒我沒來得及說：{facts.get('錯過的提醒', '')}。"
+    return None
+
+
+def pick(items: Iterable[dict[str, Any]], now: datetime) -> dict[str, Any] | None:
+    due = [
+        i
+        for i in items
+        if i.get("status") == "pending" and datetime.fromisoformat(str(i["due_at"])) <= now
+    ]
+    return min(due, key=lambda i: (-int(i["priority"]), str(i["due_at"]))) if due else None
+
+
+def gate(
+    settings: ProactivitySettings,
+    now: datetime,
+    spoken: list[str],
+    *,
+    busy: bool,
+) -> ProactivityChoice:
+    """Quiet hours, busy, daily limit and cooldown, from the shared proactivity rules."""
+    zone = ZoneInfo(settings.timezone)
+    times = [datetime.fromisoformat(s) for s in spoken]
+    today = [t for t in times if t.astimezone(zone).date() == now.astimezone(zone).date()]
+    context = ProactivityContext(
+        now=now,
+        overdue_task=True,
+        busy=busy,
+        last_social_at=max(times) if times else None,
+        social_count_today=len(today),
+    )
+    return ProactivityRules(settings, cooldown=COOLDOWN).choose(context)
+
+
+class Agenda:
+    def __init__(
+        self,
+        data: Path,
+        *,
+        say: Say | None = None,
+        ask: Ask | None = None,
+        present: Callable[[], Awaitable[bool]] | None = None,
+        busy: Callable[[], bool] | None = None,
+        reminders: Callable[[], Iterable[Any]] | None = None,
+        goals: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
+        notes: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
+        mark_told: Callable[[dict[str, Any]], None] | None = None,
+        settings: ProactivitySettings | None = None,
+    ) -> None:
+        self.data = data
+        self._say, self._ask, self._present, self._busy = say, ask, present, busy
+        self._reminders, self._goals, self._notes = reminders, goals, notes
+        self._mark_told = mark_told
+        self.settings = settings or settings_from_env()
+        self._lock = asyncio.Lock()
+
+    # ---- producing -----------------------------------------------------------------------
+    async def produce(self, now: datetime) -> list[dict[str, Any]]:
+        zone = self.settings.timezone
+        found = producers.growth_items(evolver.read_growth(self.data), now, zone)
+        goal = producers.own_goal_item(gaps.latest(self.data), now, zone)
+        if goal is not None:
+            found.append(goal)
+        for read in (self._read_reminders, self._read_goals, self._read_notes):
+            try:
+                found.extend(await read(now))
+            except Exception:
+                log.exception("agenda producer failed")
+        state = store.load(self.data)
+        fresh = store.add_new(state, found)
+        for item in state["items"]:
+            if item["status"] == "pending" and (
+                now - datetime.fromisoformat(str(item["due_at"])) > STALE_AFTER
+            ):
+                item["status"] = "dropped"
+        store.save(self.data, state)
+        return fresh
+
+    async def _read_reminders(self, now: datetime) -> list[dict[str, Any]]:
+        return producers.reminder_items(self._reminders(), now) if self._reminders else []
+
+    async def _read_goals(self, now: datetime) -> list[dict[str, Any]]:
+        return producers.goal_items(await self._goals(), now) if self._goals else []
+
+    async def _read_notes(self, now: datetime) -> list[dict[str, Any]]:
+        return producers.note_items(await self._notes(), now) if self._notes else []
+
+    # ---- speaking ------------------------------------------------------------------------
+    def items(self) -> list[dict[str, Any]]:
+        return store.load(self.data)["items"]
+
+    async def preview(self, now: datetime, kind: str | None = None) -> dict[str, Any]:
+        """The next item (or the next of ``kind``, due or not) and the sentence she would say;
+        speaks nothing, changes nothing."""
+        items = [i for i in self.items() if kind in (None, i["kind"])]
+        item = pick(items, now) or pick(items, now + timedelta(days=1))
+        if item is None:
+            return {"item": None, "line": None}
+        raw = await self._ask(build_prompt(item)) if self._ask else None
+        line = clean_line(raw) or fallback_line(item)
+        return {"item": item, "prompt": build_prompt(item), "raw": raw, "line": line}
+
+    async def tick(self, now: datetime | None = None, *, force: bool = False) -> dict[str, Any]:
+        async with self._lock:
+            now = now or datetime.now().astimezone()
+            await self.produce(now)
+            state = store.load(self.data)
+            item = pick(state["items"], now)
+            if item is None:
+                return {"spoke": None, "reason": "nothing_due"}
+            if not force:
+                if self._present is not None and not await self._present():
+                    return {"spoke": None, "reason": "owner_not_around"}
+                choice = gate(
+                    self.settings, now, state["spoken"], busy=bool(self._busy and self._busy())
+                )
+                if not choice.should_speak:
+                    return {"spoke": None, "reason": choice.reason}
+            if self._say is None:
+                return {"spoke": None, "reason": "no_voice"}
+            line = await self._say(build_prompt(item), fallback_line(item))
+            if line is None:
+                return {"spoke": None, "reason": "not_said", "item": item["id"]}
+            state = store.load(self.data)  # feedback may have written meanwhile
+            for stored in state["items"]:
+                if stored["id"] == item["id"]:
+                    stored["status"], stored["said_at"], stored["said"] = (
+                        "said",
+                        now.isoformat(),
+                        line,
+                    )
+            state["spoken"].append(now.isoformat())
+            if item["kind"] == "growth":
+                state["report"] = {"item_id": item["id"], "at": now.isoformat(), "ref": item["ref"]}
+            store.save(self.data, state)
+            if item["kind"] == "self_note" and self._mark_told is not None:
+                self._mark_told(item)
+            return {"spoke": line, "item": item["id"]}
+
+    async def owner_said(self, text: str, now: datetime | None = None) -> dict[str, Any] | None:
+        """Called for each owner message; only acts within 10 minutes after a growth report."""
+        state = store.load(self.data)
+        if not state["report"]:
+            return None
+        result = await asyncio.to_thread(
+            feedback.handle, self.data, state, text, now or datetime.now().astimezone()
+        )
+        if result is not None:
+            store.save(self.data, state)
+        return result
+
+    async def run(self, stop: asyncio.Event | None = None) -> None:
+        stop = stop or asyncio.Event()
+        await asyncio.sleep(120)  # let startup finish first
+        while not stop.is_set():
+            try:
+                await self.tick()
+            except Exception:
+                log.exception("agenda tick failed")
+            await asyncio.sleep(TICK_SECONDS)

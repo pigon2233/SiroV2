@@ -257,6 +257,9 @@ class ReminderService:
         )
         tmp.replace(self._path)
 
+    def history(self) -> list[Reminder]:
+        return list(self._items)
+
     def pending(self) -> list[Reminder]:
         return sorted((i for i in self._items if i.status == "pending"), key=lambda i: i.due)
 

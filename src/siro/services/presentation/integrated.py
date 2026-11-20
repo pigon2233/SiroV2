@@ -16,6 +16,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from siro.adapters.body.web import MinimalWebBodyAdapter
+from siro.agenda.core import clean_line as clean_agenda_line
 from siro.config import ProactivitySettings
 from siro.contracts.events import (
     MemoryCorrectedEvent,
@@ -248,6 +249,8 @@ class IntegratedCompanion:
         self.self_activity_lines: Callable[[], Awaitable[tuple[str, ...]]] | None = None
         # Set by the gateway when reminders are enabled.
         self.reminders: ReminderService | None = None
+        # Set by the gateway for the agenda: sees each owner message (growth-report feedback).
+        self.on_owner_text: Callable[[str], Awaitable[object]] | None = None
         self._background: set[asyncio.Task[None]] = set()
         # Set by the gateway when the cloud summarizer exists; None means a local summary.
         self.recap_summarizer: Callable[[str], Awaitable[str]] | None = None
@@ -509,6 +512,23 @@ class IntegratedCompanion:
         finally:
             self._touching = False
 
+    async def say_agenda(self, prompt: str, fallback: str | None) -> str | None:
+        """Her own agenda item, through the sensor-reaction path (bubble + voice). Returns the
+        line she said, or None when she could not (busy, or no usable line)."""
+
+        if self.foreground_active or self._touching or datetime.now(UTC) < self._speaking_until:
+            return None
+        self._touching = True
+        try:
+            line = clean_agenda_line(await self._ask_short(prompt, 200, 30.0)) or fallback
+            if line is None:
+                return None
+            self._touch_lines += 1
+            await self._say_line(line, {"rate": 1.0, "pitch": 0.05, "energy": 0.55}, "agenda")
+            return line
+        finally:
+            self._touching = False
+
     async def share_self_note(
         self, text: str, spoken: str, *, speak: bool = True, remembered: str | None = None
     ) -> None:
@@ -718,12 +738,14 @@ class IntegratedCompanion:
         raw = await self._ask_short(touch_prompt(kind, count, now, self._touch_zone))
         return None if raw is None else clean_touch_line(raw)
 
-    async def _ask_short(self, prompt: str) -> str | None:
+    async def _ask_short(
+        self, prompt: str, tokens: int = TOUCH_REPLY_TOKENS, seconds: float = TOUCH_REPLY_SECONDS
+    ) -> str | None:
         request = ModelRequest(
             prompt,
             str(uuid4()),
             privacy=self._privacy,
-            max_output_tokens=TOUCH_REPLY_TOKENS,
+            max_output_tokens=tokens,
         )
         cancellation = CancellationToken()
         parts: list[str] = []
@@ -734,7 +756,7 @@ class IntegratedCompanion:
                     parts.append(chunk.text)
 
         try:
-            await asyncio.wait_for(collect(), TOUCH_REPLY_SECONDS)
+            await asyncio.wait_for(collect(), seconds)
         except Exception:  # a slow or failing model falls back to a ready-made line
             cancellation.cancel()
             return None
@@ -793,6 +815,9 @@ class IntegratedCompanion:
 
     async def respond(self, session_id: str, text: str, input_mode: str = "text") -> None:
         self._last_session = session_id
+        if self.on_owner_text is not None:
+            with contextlib.suppress(Exception):
+                await self.on_owner_text(text)
         await self._ensure_core()
         assert self._core is not None
         # Hands-free: only lines meant for her are answered; "verified" lines may be learned from.

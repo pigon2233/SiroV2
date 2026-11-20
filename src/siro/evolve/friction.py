@@ -117,6 +117,16 @@ def _decisions(data_dir: Path, since: datetime, until: datetime) -> list[dict[st
     return events
 
 
+def _owner_feedback(data_dir: Path, since: datetime, until: datetime) -> list[dict[str, str]]:
+    """The owner's verdicts on SIRO's own changes (written by the agenda's feedback hook)."""
+    events = []
+    for row in read_jsonl(data_dir / "evolve" / "owner-feedback.jsonl"):
+        when = _parse(row.get("at"))
+        if when is not None and since <= when < until:
+            events.append(_event(when, str(row.get("kind")), str(row.get("detail")), "agenda"))
+    return events
+
+
 def collect(
     data_dir: Path, db_path: Path, since: datetime, until: datetime
 ) -> list[dict[str, str]]:
@@ -126,6 +136,7 @@ def collect(
         _conversation(db_path, since, until)
         + _hands(data_dir, since, until)
         + _decisions(data_dir, since, until)
+        + _owner_feedback(data_dir, since, until)
     )
     return sorted(found, key=lambda e: e["at"])
 

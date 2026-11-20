@@ -41,6 +41,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from siro.adapters.body.assets import verified_vrm_model
 from siro.adapters.body.web import WebSocketBodyTransport
 from siro.adapters.vision import PixelScreenAnalyzer
+from siro.agenda.core import Agenda
+from siro.agenda.core import enabled as agenda_enabled
+from siro.agenda.http import build_router as agenda_router_for
 from siro.config import ProactivitySettings
 from siro.contracts.events import Priority, Privacy, UserTextEvent, UserTextPayload
 from siro.core.consolidation import Consolidator
@@ -767,6 +770,7 @@ def create_app(
     computer_router: APIRouter | None = None,
     self_versions_router: APIRouter | None = None,
     evolve_router: APIRouter | None = None,
+    agenda_router: APIRouter | None = None,
 ) -> FastAPI:
     if (vrm_dist is None) != (vrm_model is None):
         raise ValueError("vrm_dist and vrm_model must be configured together")
@@ -883,6 +887,8 @@ def create_app(
         app.include_router(self_versions_router)
     if evolve_router is not None:
         app.include_router(evolve_router)
+    if agenda_router is not None:
+        app.include_router(agenda_router)
     app.state.gateway_hub = gateway_hub
     app.state.body_transport = renderer_transport
 
@@ -3494,6 +3500,43 @@ def _run_gateway(
                     routine_facts["home"] = judge_home(view, last_chat=chat, now=now)[0]
                     await controller.react_to_sensor(routine_facts)
 
+    async def owner_around() -> bool:
+        now = datetime.now(UTC)
+        home, why = judge_home(
+            await routine_watcher.view(now), last_chat=await last_chat_at(shared_store), now=now
+        )
+        return home == "home" and why in {"recent_chat", "recent_motion"}
+
+    async def untold_notes() -> list[dict[str, object]]:
+        assert self_notes_service is not None
+        found = [await self_notes_service.note(i) for i in await self_notes_service.unshared()]
+        return [note for note in found if note is not None]
+
+    agenda = (
+        Agenda(
+            data_dir,
+            say=controller.say_agenda,
+            present=owner_around,
+            busy=lambda: (
+                controller.foreground_active
+                or not work_context.may_interrupt()
+                or (sensor_reactions is not None and sensor_reactions.quiet)
+                or (read_tasks is not None and read_tasks.busy)
+            ),
+            reminders=reminder_service.history if reminder_service is not None else None,
+            notes=untold_notes if self_notes_service is not None else None,
+            mark_told=lambda item: (
+                self_notes_service.mark_shared(item["ref"]["run_id"])
+                if self_notes_service is not None
+                else None
+            ),
+        )
+        if agenda_enabled()
+        else None
+    )
+    if agenda is not None:
+        controller.on_owner_text = agenda.owner_said
+
     recap_time = os.environ.get("SIRO_DAILY_RECAP_TIME", "23:00")
 
     async def start_controller() -> None:
@@ -3506,6 +3549,8 @@ def _run_gateway(
             recap_tasks.append(asyncio.create_task(recap_daily()))
         if routine_setting == "1":
             recap_tasks.append(asyncio.create_task(watch_routine()))
+        if agenda is not None:
+            recap_tasks.append(asyncio.create_task(agenda.run()))
         if organizer is not None:
             await organizer.start()
         if reflection is not None:
@@ -3673,6 +3718,7 @@ def _run_gateway(
             computer_router=computer_router_from_env(),
             self_versions_router=self_versions_router_from_env(),
             evolve_router=evolve_router_from_env(),
+            agenda_router=agenda_router_for(agenda) if agenda is not None else None,
         ),
         host="127.0.0.1",
         port=port,
