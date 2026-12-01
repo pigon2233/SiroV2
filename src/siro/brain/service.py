@@ -16,8 +16,9 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from siro.brain import workspace
+from siro.brain.chat import ClaudeChatModel, route_is_claude
 from siro.brain.runner import BrainResult, BrainRunner, seed_workspace
-from siro.ports.models import ToolDefinition
+from siro.ports.models import LanguageModel, ToolDefinition
 from siro.services.tools.claude import claude_binary
 
 FLAG = "SIRO_BRAIN"
@@ -55,6 +56,10 @@ def current() -> BrainService | None:
     return _SERVICE
 
 
+def chat_route_claude() -> bool:
+    return route_is_claude()
+
+
 def available_now() -> bool:
     """Whether the tool-decision router may delegate to the brain right now."""
     return _SERVICE is not None and _SERVICE.runner.available()
@@ -71,6 +76,7 @@ class BrainService:
         self.deliver: Deliver | None = None  # set by the gateway once the controller exists
         self.pending_question: tuple[str, float] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
+        self.chat: ClaudeChatModel | None = None
 
     @classmethod
     def from_env(cls, data_dir: Path, env: Mapping[str, str] | None = None) -> BrainService | None:
@@ -167,10 +173,25 @@ class BrainService:
             + " [source:brain-memory]"
         )
 
+    def wrap_chat(
+        self,
+        model: LanguageModel,
+        data_dir: Path,
+        env: Mapping[str, str] | None = None,
+        *,
+        cloud_enabled: Callable[[], bool] | None = None,
+    ) -> LanguageModel:
+        """The conversation model, answering through Claude when SIRO_CHAT_ROUTE=claude."""
+        if not route_is_claude(env):
+            return model
+        self.chat = ClaudeChatModel(model, self.runner, data_dir, env, cloud_enabled=cloud_enabled)
+        return self.chat
+
     def status(self) -> dict[str, object]:
         return {
             "enabled": True,
             **self.runner.status(),
+            **(self.chat.status() if self.chat else {"chat_route": "local"}),
             "pending_question": self.pending_question[0] if self.pending_question else None,
         }
 

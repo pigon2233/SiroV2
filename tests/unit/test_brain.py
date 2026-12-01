@@ -133,9 +133,9 @@ async def test_usage_limit_enters_cooldown_and_blocks(tmp_path: Path) -> None:
 
 def test_cooldown_backoff_without_reset_time(tmp_path: Path) -> None:
     brain = runner(tmp_path, tmp_path / "missing")
-    brain._enter_cooldown("429 too many requests")
+    brain.enter_cooldown("429 too many requests")
     assert 15 * 60 <= brain.cooldown_until - time.time() <= 15 * 60 + 40
-    brain._enter_cooldown("429 too many requests")
+    brain.enter_cooldown("429 too many requests")
     assert brain.cooldown_until - time.time() > 29 * 60
     now = datetime(2026, 12, 1, 10, 0).astimezone()
     assert parse_reset("limit reached, resets 3pm", now) == 5 * 3600

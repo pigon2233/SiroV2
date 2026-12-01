@@ -37,7 +37,7 @@ DENIED_TOOLS = (
 )
 RUN_LOG = "brain-runs.jsonl"
 NEEDS_OWNER = re.compile(r"^\s*NEEDS_OWNER\s*[:：]\s*(.+)", re.S)
-_LIMIT = re.compile(
+LIMIT = re.compile(
     r"usage limit|rate.?limit|too many requests|\b429\b|overloaded|\b529\b|quota|limit reached",
     re.I,
 )
@@ -112,6 +112,10 @@ class BrainRunner:
         return self._binary or claude_binary()
 
     @property
+    def environment(self) -> dict[str, str]:
+        return self._environment
+
+    @property
     def busy(self) -> bool:
         return self._lock.locked()
 
@@ -178,7 +182,7 @@ class BrainRunner:
         if result.session_id and result.ok:
             self._save_session(result.session_id, turns + 1)
         if result.kind == "limit":
-            self._enter_cooldown(result.detail)
+            self.enter_cooldown(result.detail)
         elif result.ok:
             self._strikes = 0
         return self._finish(task, started, result)
@@ -193,7 +197,7 @@ class BrainRunner:
         )
         await self._call(binary, prompt, session_id, min(timeout, 180.0))
 
-    def _enter_cooldown(self, message: str) -> None:
+    def enter_cooldown(self, message: str) -> None:
         now = datetime.fromtimestamp(self._clock()).astimezone()
         wait = parse_reset(message, now)
         if wait is None:
@@ -272,7 +276,7 @@ class BrainRunner:
         }
         failed = returncode != 0 or payload.get("is_error") is True or not payload
         if failed:
-            if _LIMIT.search(combined) or payload.get("api_error_status") in {429, 529}:
+            if LIMIT.search(combined) or payload.get("api_error_status") in {429, 529}:
                 return BrainResult("limit", detail=combined[:500], **base)
             return BrainResult("error", detail=combined[:500] or f"exit {returncode}", **base)
         if payload.get("subtype") == "error_max_turns" or not text:
