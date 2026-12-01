@@ -181,7 +181,7 @@ class BrainService:
         *,
         cloud_enabled: Callable[[], bool] | None = None,
     ) -> LanguageModel:
-        """The conversation model, answering through Claude when SIRO_CHAT_ROUTE=claude."""
+        """The conversation model, answering through Claude when SIRO_BRAIN_CHAT=claude."""
         if not route_is_claude(env):
             return model
         self.chat = ClaudeChatModel(model, self.runner, data_dir, env, cloud_enabled=cloud_enabled)

@@ -1,5 +1,5 @@
 # ruff: noqa: RUF001
-"""Chat through Claude (``SIRO_CHAT_ROUTE=claude``): the brain speaks, gemma is the fallback.
+"""Chat through Claude (``SIRO_BRAIN_CHAT=claude``): the brain speaks, gemma is the fallback.
 
 Wraps the conversation model. The prompt SIRO already builds (persona, memory, history) goes to
 the owner's logged-in ``claude`` CLI with tools off; text deltas stream back into the normal reply
@@ -26,7 +26,7 @@ from siro.brain.runner import LIMIT, BrainRunner
 from siro.ports.models import CancellationToken, LanguageModel, ModelChunk, ModelRequest, Privacy
 
 log = logging.getLogger(__name__)
-ROUTE_ENV = "SIRO_CHAT_ROUTE"
+ROUTE_ENV = "SIRO_BRAIN_CHAT"
 LOG_NAME = "brain-chat.jsonl"
 INSTRUCTION = (
     "\n\n（以上是 SIRO 與主人的對話。請以 SIRO 的身分回覆主人最後一句話；"

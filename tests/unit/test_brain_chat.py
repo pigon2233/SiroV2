@@ -89,7 +89,7 @@ async def collect(model: ClaudeChatModel, req: ModelRequest) -> tuple[str, list[
 
 
 def test_flag_and_render() -> None:
-    assert route_is_claude({"SIRO_CHAT_ROUTE": "claude"}) and not route_is_claude({})
+    assert route_is_claude({"SIRO_BRAIN_CHAT": "claude"}) and not route_is_claude({})
     system, text = render(request("你好"))
     assert system == "你是 SIRO 的人設" and text == "主人：你好"
 
@@ -152,7 +152,7 @@ def test_wrap_chat_and_status(tmp_path: Path) -> None:
     gemma = Gemma()
     assert service.wrap_chat(gemma, tmp_path, {}) is gemma
     assert service.status()["chat_route"] == "local"
-    wrapped = service.wrap_chat(gemma, tmp_path, {"SIRO_CHAT_ROUTE": "claude"})
+    wrapped = service.wrap_chat(gemma, tmp_path, {"SIRO_BRAIN_CHAT": "claude"})
     assert isinstance(wrapped, ClaudeChatModel)
     status = service.status()
     assert status["chat_route"] == "claude" and status["chat_last_fallback"] is None
