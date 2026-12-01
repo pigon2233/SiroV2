@@ -156,3 +156,21 @@ def test_wrap_chat_and_status(tmp_path: Path) -> None:
     assert isinstance(wrapped, ClaudeChatModel)
     status = service.status()
     assert status["chat_route"] == "claude" and status["chat_last_fallback"] is None
+
+
+@pytest.mark.asyncio
+async def test_background_requests_stay_on_gemma_and_are_logged(tmp_path: Path) -> None:
+    model, gemma, state, _ = build(tmp_path)
+    background = ModelRequest("提醒意圖？", "b1", Privacy.CLOUD_ALLOWED, max_output_tokens=120)
+    text, _ = await collect(model, background)
+    assert text == "gemma 回答" and gemma.calls == 1 and not state.exists()
+    assert model.last_fallback is None and model.last_chat is None
+    await collect(model, request("你好"))
+    lines = [
+        json.loads(x)
+        for x in (tmp_path / "data" / "brain-chat.jsonl").read_text("utf-8").splitlines()
+    ]
+    assert [(x["source"], x["route"]) for x in lines] == [
+        ("background", "local"),
+        ("chat", "claude"),
+    ]

@@ -58,6 +58,12 @@ def render(request: ModelRequest) -> tuple[str, str]:
     return "\n\n".join(system), "\n".join(lines)
 
 
+def request_source(request: ModelRequest) -> str:
+    """Chat for the owner's reply (conversation messages, full-size answer); the rest is
+    background work (reminder intent, memory nomination, recap, touch lines) and stays local."""
+    return "chat" if request.messages or request.max_output_tokens >= 512 else "background"
+
+
 class ClaudeChatModel:
     def __init__(
         self,
@@ -102,9 +108,12 @@ class ClaudeChatModel:
             return "cli_missing" if binary is None or not binary.is_file() else "cooldown"
         return ""
 
-    def _record(self, record: dict[str, object]) -> None:
+    def _record(self, record: dict[str, object], *, remember: bool = True) -> None:
         record = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), **record}
-        if "fallback" in record:
+        record.setdefault("source", "chat")
+        if not remember:
+            pass
+        elif "fallback" in record:
             self.last_fallback = record
         else:
             self.last_chat = record
@@ -118,6 +127,11 @@ class ClaudeChatModel:
     async def stream(
         self, request: ModelRequest, cancellation: CancellationToken
     ) -> AsyncIterator[ModelChunk]:
+        if request_source(request) != "chat":  # background work never leaves the machine
+            self._record({"route": "local", "source": "background"}, remember=False)
+            async for chunk in self._inner.stream(request, cancellation):
+                yield chunk
+            return
         if reason := self._skip_reason(request):
             self._record({"fallback": reason})
             async for chunk in self._inner.stream(request, cancellation):
