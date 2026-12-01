@@ -66,7 +66,11 @@ CATEGORY_TOOL = {
     "files_list": "filesystem.list",
     "files_read": "filesystem.read",
     "execute": "computer.execute",
+    "delegate": "brain.task",
 }
+# With the brain available (SIRO_BRAIN), these needs go to it: it can research, read and write
+# files and operate apps in several steps. A follow-up turn after a tool stays with computer.use.
+BRAIN_PREFERRED = frozenset({"research", "browser", "files_list", "files_read", "operate"})
 _CATEGORY_TEXT = {
     "none": "none：閒聊、情緒、打招呼、常識或知識問答、建議，不需要即時資料或動作。",
     "research": (
@@ -84,6 +88,10 @@ _CATEGORY_TEXT = {
     "files_list": "files_list：查看工作資料夾裡有哪些檔案。",
     "files_read": "files_read：讀取某個指定檔案的內容（給了檔名，或指「第幾個檔案」）。",
     "execute": "execute：在電腦上執行指令查系統資訊（磁碟、記憶體、CPU、開機時間、程序等）。",
+    "delegate": (
+        "delegate：需要多個步驟的實際工作（深入研究、整理資料、寫檔案、操作電腦上的程式、"
+        "做一份報告），或使用者回答了大腦剛才問的問題。"
+    ),
 }
 _RULES = (
     "規則：\n"
@@ -97,7 +105,7 @@ _ARG_PROMPT = (
     "你是 SIRO 的工具參數產生器。根據對話，為工具 {name} 產生呼叫參數，只輸出 JSON。\n"
     "工具說明：{description}\n"
     "現在時間：{now}。SIRO 在 Linux 上執行。參數要具體，帶入對話中的主題、地點和時間"
-    "（把「今天、昨天、本週」換成日期）。claude.ask 的 task 一律用繁體中文。"
+    "（把「今天、昨天、本週」換成日期）。claude.ask、brain.task 的 task 一律用繁體中文。"
     "computer.execute 只能用會自己結束的非互動指令（例如 df -h、uptime、top -bn1），"
     "不要開 shell、編輯器或互動程式。"
 )
@@ -303,6 +311,12 @@ class ToolDecider:
             return Decision("invalid", source, None, None, 0.0)
         if category == "none":
             return Decision("none", source, None, None, 0.0)
+        if (
+            category in BRAIN_PREFERRED
+            and any(t.name == CATEGORY_TOOL["delegate"] for t in tools)
+            and not (category == "operate" and last_turn_used_tool)
+        ):
+            category = "delegate"
         definition = next(t for t in tools if t.name == CATEGORY_TOOL[category])
         arguments = await self._arguments(definition, user)
         ok = arguments is not None and valid_arguments(definition, arguments)

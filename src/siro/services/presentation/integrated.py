@@ -251,6 +251,8 @@ class IntegratedCompanion:
         self.reminders: ReminderService | None = None
         # Set by the gateway for the agenda: sees each owner message (growth-report feedback).
         self.on_owner_text: Callable[[str], Awaitable[object]] | None = None
+        # Set by the gateway with SIRO_BRAIN: capped SOUL/USER/MEMORY text shared with the brain.
+        self.brain_context: Callable[[], str] | None = None
         self._background: set[asyncio.Task[None]] = set()
         # Set by the gateway when the cloud summarizer exists; None means a local summary.
         self.recap_summarizer: Callable[[str], Awaitable[str]] | None = None
@@ -1163,6 +1165,8 @@ class IntegratedCompanion:
                     + " | ".join(attempts)
                     + " [source:self-activity]",
                 )
+            if self.brain_context is not None and (shared := self.brain_context()):
+                verified_preferences += (shared,)
             situation = self._situation_lines(privacy) if self._situation_lines else ()
             if situation:
                 verified_preferences += (

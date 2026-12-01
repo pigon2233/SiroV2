@@ -1,0 +1,311 @@
+# ruff: noqa: RUF001
+"""Resident claude CLI session: one task at a time, resumable, usage-limit cooldown."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from siro.brain import workspace
+from siro.services.tools.claude import claude_binary
+from siro.services.tools.execution import restricted_environment
+
+log = logging.getLogger(__name__)
+
+ALLOWED_TOOLS = "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch"
+DENIED_TOOLS = (
+    "Bash(git push:*)",
+    "Bash(rm -rf:*)",
+    "Bash(rm -r:*)",
+    "Bash(rm -fr:*)",
+    "Bash(rmdir /s:*)",
+    "Bash(del /s:*)",
+    "Bash(Remove-Item:*)",
+    "Bash(git reset --hard:*)",
+    "Bash(git clean:*)",
+    "Bash(format:*)",
+    "Bash(shutdown:*)",
+    "Bash(mkfs:*)",
+)
+RUN_LOG = "brain-runs.jsonl"
+NEEDS_OWNER = re.compile(r"^\s*NEEDS_OWNER\s*[:：]\s*(.+)", re.S)
+_LIMIT = re.compile(
+    r"usage limit|rate.?limit|too many requests|\b429\b|overloaded|\b529\b|quota|limit reached",
+    re.I,
+)
+_RESET_EPOCH = re.compile(r"\|\s*(\d{10})\b")
+_RESET_CLOCK = re.compile(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", re.I)
+BACKOFF = (15 * 60, 30 * 60, 60 * 60, 2 * 3600, 4 * 3600)
+
+
+@dataclass(slots=True)
+class BrainResult:
+    kind: str  # done | needs_owner | unavailable | limit | error
+    text: str = ""
+    question: str = ""
+    duration: float = 0.0
+    cost_usd: float | None = None
+    turns: int | None = None
+    session_id: str = ""
+    detail: str = ""
+    usage: dict[str, object] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.kind in {"done", "needs_owner"}
+
+
+def parse_reset(text: str, now: datetime) -> float | None:
+    """Seconds until the limit resets, when the CLI message says when."""
+    if match := _RESET_EPOCH.search(text):
+        return max(0.0, int(match.group(1)) - now.timestamp())
+    if match := _RESET_CLOCK.search(text):
+        hour, minute, meridiem = int(match.group(1)), int(match.group(2) or 0), match.group(3)
+        if meridiem:
+            hour = hour % 12 + (12 if meridiem.lower() == "pm" else 0)
+        if hour > 23 or minute > 59:
+            return None
+        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+        return (target - now).total_seconds()
+    return None
+
+
+class BrainRunner:
+    def __init__(
+        self,
+        root: Path,
+        data_dir: Path,
+        env: Mapping[str, str] | None = None,
+        *,
+        binary: Path | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        values = os.environ if env is None else env
+        self.root = root
+        self._log_path = data_dir / RUN_LOG
+        self._binary = binary
+        self._clock = clock
+        self._model = values.get("SIRO_BRAIN_MODEL") or "sonnet"
+        self._max_turns = int(values.get("SIRO_BRAIN_MAX_TURNS", "30"))
+        self._timeout = float(values.get("SIRO_BRAIN_TIMEOUT", "600"))
+        self._session_max = int(values.get("SIRO_BRAIN_SESSION_MAX_TURNS", "40"))
+        self._environment = restricted_environment(("SIRO_CLAUDE_BIN", "CLAUDE_CONFIG_DIR"))
+        self._lock = asyncio.Lock()
+        self.cooldown_until: float = 0.0
+        self._strikes = 0
+        self.last_run: dict[str, object] | None = None
+
+    # ---- state ----
+
+    @property
+    def binary(self) -> Path | None:
+        return self._binary or claude_binary()
+
+    @property
+    def busy(self) -> bool:
+        return self._lock.locked()
+
+    def available(self) -> bool:
+        binary = self.binary
+        return binary is not None and binary.is_file() and self._clock() >= self.cooldown_until
+
+    def status(self) -> dict[str, object]:
+        return {
+            "available": self.available(),
+            "cooldown_until": datetime.fromtimestamp(self.cooldown_until).astimezone().isoformat()
+            if self.cooldown_until > self._clock()
+            else None,
+            "busy": self.busy,
+            "last_run": self.last_run,
+            "model": self._model,
+        }
+
+    def _state_path(self, name: str) -> Path:
+        return self.root / name
+
+    def _session(self) -> tuple[str, int]:
+        try:
+            data = json.loads(self._state_path(".session").read_text(encoding="utf-8"))
+            return str(data["session_id"]), int(data.get("turns", 0))
+        except (OSError, ValueError, KeyError, TypeError):
+            return "", 0
+
+    def _save_session(self, session_id: str, turns: int) -> None:
+        try:
+            self._state_path(".session").write_text(
+                json.dumps({"session_id": session_id, "turns": turns}), encoding="utf-8"
+            )
+        except OSError:
+            log.warning("brain session state not saved")
+
+    def _drop_session(self) -> None:
+        self._state_path(".session").unlink(missing_ok=True)
+
+    # ---- running ----
+
+    async def run(self, task: str, *, timeout: float | None = None) -> BrainResult:
+        """Run one task (one at a time). Never raises; failures come back as a result kind."""
+        async with self._lock:
+            return await self._run(task, timeout or self._timeout)
+
+    async def _run(self, task: str, timeout: float) -> BrainResult:
+        started = self._clock()
+        binary = self.binary
+        if binary is None or not binary.is_file():
+            return self._finish(task, started, BrainResult("unavailable", detail="claude missing"))
+        if self._clock() < self.cooldown_until:
+            return self._finish(task, started, BrainResult("limit", detail="cooldown"))
+        session_id, turns = self._session()
+        if session_id and turns >= self._session_max:
+            await self._summarize(binary, session_id, timeout)
+            self._drop_session()
+            session_id, turns = "", 0
+        result = await self._call(binary, task, session_id, timeout)
+        if result.kind == "error" and session_id and "No conversation found" in result.detail:
+            self._drop_session()  # the saved session is gone: start fresh once
+            session_id, turns = "", 0
+            result = await self._call(binary, task, "", timeout)
+        if result.session_id and result.ok:
+            self._save_session(result.session_id, turns + 1)
+        if result.kind == "limit":
+            self._enter_cooldown(result.detail)
+        elif result.ok:
+            self._strikes = 0
+        return self._finish(task, started, result)
+
+    async def _summarize(self, binary: Path, session_id: str, timeout: float) -> None:
+        stamp = datetime.fromtimestamp(self._clock()).astimezone()
+        target = f"memory/{stamp:%Y-%m-%d}.md"
+        prompt = (
+            "（系統）這個對話即將結束換新的。請把目前為止重要的事實、進度、未完成事項"
+            f"精簡追加到 {target}（沒有就建立），並把值得長期記住的更新進 MEMORY.md。"
+            "完成後只回覆 OK。"
+        )
+        await self._call(binary, prompt, session_id, min(timeout, 180.0))
+
+    def _enter_cooldown(self, message: str) -> None:
+        now = datetime.fromtimestamp(self._clock()).astimezone()
+        wait = parse_reset(message, now)
+        if wait is None:
+            wait = BACKOFF[min(self._strikes, len(BACKOFF) - 1)]
+        self._strikes += 1
+        self.cooldown_until = self._clock() + wait + 30
+
+    def _argv(self, binary: Path, session_id: str) -> list[str]:
+        argv = [
+            str(binary),
+            "-p",
+            "--model",
+            self._model,
+            "--output-format",
+            "json",
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            ALLOWED_TOOLS,
+            "--disallowedTools",
+            ",".join(DENIED_TOOLS),
+            "--max-turns",
+            str(self._max_turns),
+        ]
+        if session_id:
+            argv += ["--resume", session_id]
+        return argv
+
+    async def _call(
+        self, binary: Path, prompt: str, session_id: str, timeout: float
+    ) -> BrainResult:
+        argv = self._argv(binary, session_id)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=str(self.root),
+                env=self._environment,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as error:
+            return BrainResult("unavailable", detail=f"cannot start: {error}")
+        try:
+            out, err = await asyncio.wait_for(
+                process.communicate(prompt.encode("utf-8")), timeout=timeout
+            )
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            return BrainResult("error", detail="timeout")
+        stdout = out.decode("utf-8", "replace")
+        stderr = err.decode("utf-8", "replace")
+        return self.parse(stdout, stderr, process.returncode)
+
+    @staticmethod
+    def parse(stdout: str, stderr: str, returncode: int | None) -> BrainResult:
+        payload: dict[str, object] = {}
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except ValueError:
+            pass
+        text = str(payload.get("result") or "").strip()
+        combined = "\n".join(filter(None, (text, stderr, stdout if not payload else "")))
+        usage = payload.get("usage")
+        cost = payload.get("total_cost_usd")
+        base = {
+            "session_id": str(payload.get("session_id") or ""),
+            "cost_usd": float(cost) if isinstance(cost, int | float) else None,
+            "turns": payload.get("num_turns")
+            if isinstance(payload.get("num_turns"), int)
+            else None,
+            "usage": usage if isinstance(usage, dict) else {},
+        }
+        failed = returncode != 0 or payload.get("is_error") is True or not payload
+        if failed:
+            if _LIMIT.search(combined) or payload.get("api_error_status") in {429, 529}:
+                return BrainResult("limit", detail=combined[:500], **base)
+            return BrainResult("error", detail=combined[:500] or f"exit {returncode}", **base)
+        if payload.get("subtype") == "error_max_turns" or not text:
+            return BrainResult("error", detail="no final answer (max turns?)", **base)
+        if match := NEEDS_OWNER.match(text):
+            return BrainResult("needs_owner", text=text, question=match.group(1).strip(), **base)
+        return BrainResult("done", text=text, **base)
+
+    def _finish(self, task: str, started: float, result: BrainResult) -> BrainResult:
+        result.duration = round(self._clock() - started, 2)
+        record = {
+            "at": datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"),
+            "task": task[:200],
+            "kind": result.kind,
+            "ok": result.ok,
+            "duration_s": result.duration,
+            "cost_usd": result.cost_usd,
+            "turns": result.turns,
+            "session_id": result.session_id,
+            "detail": result.detail[:200],
+            "usage": {k: v for k, v in result.usage.items() if isinstance(v, int | float)},
+        }
+        self.last_run = {k: record[k] for k in ("at", "kind", "ok", "duration_s")}
+        try:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._log_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError:
+            log.warning("brain run log unavailable")
+        return result
+
+
+def seed_workspace(root: Path) -> Path:
+    from siro.services.hands.client import binary_from_env
+
+    return workspace.seed(root, binary_from_env())

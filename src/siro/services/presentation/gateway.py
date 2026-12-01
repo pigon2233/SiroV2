@@ -44,6 +44,7 @@ from siro.adapters.vision import PixelScreenAnalyzer
 from siro.agenda.core import Agenda
 from siro.agenda.core import enabled as agenda_enabled
 from siro.agenda.http import build_router as agenda_router_for
+from siro.brain import service as brain_service
 from siro.config import ProactivitySettings
 from siro.contracts.events import Priority, Privacy, UserTextEvent, UserTextPayload
 from siro.core.consolidation import Consolidator
@@ -771,6 +772,7 @@ def create_app(
     self_versions_router: APIRouter | None = None,
     evolve_router: APIRouter | None = None,
     agenda_router: APIRouter | None = None,
+    brain_router: APIRouter | None = None,
 ) -> FastAPI:
     if (vrm_dist is None) != (vrm_model is None):
         raise ValueError("vrm_dist and vrm_model must be configured together")
@@ -889,6 +891,8 @@ def create_app(
         app.include_router(evolve_router)
     if agenda_router is not None:
         app.include_router(agenda_router)
+    if brain_router is not None:
+        app.include_router(brain_router)
     app.state.gateway_hub = gateway_hub
     app.state.body_transport = renderer_transport
 
@@ -3134,6 +3138,13 @@ def _run_gateway(
     if hands is not None:
         handlers.update(hands.handlers())
 
+    # The cloud brain (SIRO_BRAIN=1): the claude CLI in a resident workspace (brain.task).
+    brain = (
+        brain_service.BrainService.from_env(data_dir) if runtime_profile == "candidate" else None
+    )
+    if brain is not None:
+        handlers.update(brain.handlers())
+
     workspace_contextual = {}
     if workspace is not None:
         for definition in WORKSPACE_TOOLS:
@@ -3152,6 +3163,8 @@ def _run_gateway(
         definitions.update(computer_tool.DEFINITIONS)
     if hands is not None:
         definitions.update(hands.definitions())
+    if brain is not None:
+        definitions.update(brain.definitions())
 
     readiness = partial(
         tool_readiness,
@@ -3536,6 +3549,13 @@ def _run_gateway(
     )
     if agenda is not None:
         controller.on_owner_text = agenda.owner_said
+    if brain is not None:
+
+        async def brain_deliver(text: str, spoken: str, remembered: str) -> None:
+            await controller.share_self_note(text, spoken, remembered=remembered)
+
+        brain.deliver = brain_deliver
+        controller.brain_context = brain.memory_context
 
     recap_time = os.environ.get("SIRO_DAILY_RECAP_TIME", "23:00")
 
@@ -3719,6 +3739,7 @@ def _run_gateway(
             self_versions_router=self_versions_router_from_env(),
             evolve_router=evolve_router_from_env(),
             agenda_router=agenda_router_for(agenda) if agenda is not None else None,
+            brain_router=brain_service.build_router(brain_service.current()),
         ),
         host="127.0.0.1",
         port=port,

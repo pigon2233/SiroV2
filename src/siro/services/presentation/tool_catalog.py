@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
 
+from siro.brain import service as brain_service
 from siro.services.computer_use import tool as computer_tool
 from siro.services.hands import tool as hands_tool
 from siro.services.tools.claude import CLAUDE_TOOL
@@ -58,6 +59,9 @@ def tool_readiness(
         return _ready(kill_switch("cloud"), AvailabilityReason.NOT_READY)
     if name == CLAUDE_TOOL:
         return _ready(kill_switch("cloud") and claude_ready(), AvailabilityReason.NOT_READY)
+    if name == brain_service.TOOL:  # the task leaves this machine
+        ready = kill_switch("cloud") and brain_service.available_now()
+        return _ready(ready, AvailabilityReason.NOT_READY)
     if name.startswith("filesystem."):
         ready = workspace is not None and workspace.available
         return _ready(ready, AvailabilityReason.WORKSPACE_UNAVAILABLE)
@@ -80,6 +84,7 @@ def tool_metadata(name: str, *, browser_sessions_enabled: bool) -> ToolMetadata:
         "filesystem.read": "讀取工作目錄文字檔",
         "filesystem.list": "查看工作目錄檔案",
         CLAUDE_TOOL: "請 Claude 幫忙查",
+        brain_service.TOOL: brain_service.LABEL,
         WEB_SEARCH_TOOL: "搜尋網路",
         **computer_tool.LABELS,
         **hands_tool.LABELS,
