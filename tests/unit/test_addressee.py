@@ -38,12 +38,18 @@ def test_classifier_decides_ambiguous_text():
     assert verdict.audience is Audience.DROP and verdict.reason == "classifier"
 
 
-def test_classifier_failure_stays_quiet_outside_window():
+def test_classifier_failure_or_timeout_replies_rather_than_going_silent():
     async def broken(_text, _recent):
         raise RuntimeError("down")
 
+    async def slow(_text, _recent):
+        await asyncio.sleep(1)
+        return Audience.DROP
+
     verdict = run("幫我開燈", Context(seconds_since_spoke=300), broken)
-    assert not verdict.addressed and not verdict.confident
+    assert verdict.addressed and verdict.reason == "error" and not verdict.confident
+    verdict = asyncio.run(judge("幫我開燈", Context(seconds_since_spoke=300), slow, timeout=0.05))
+    assert verdict.addressed and verdict.reason == "timeout" and not verdict.confident
 
 
 def test_fallback_keeps_lasting_statements_only():

@@ -44,7 +44,7 @@ class Audience(StrEnum):
 @dataclass(frozen=True, slots=True)
 class Verdict:
     audience: Audience
-    reason: str  # name | window | filler | classifier | fallback
+    reason: str  # name | window | filler | classifier | timeout | error | fallback
 
     @property
     def addressed(self) -> bool:
@@ -53,7 +53,7 @@ class Verdict:
     @property
     def confident(self) -> bool:
         """False when the answer is only the offline default."""
-        return self.reason != "fallback"
+        return self.reason not in {"fallback", "timeout", "error"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,7 +179,9 @@ async def judge(
         try:
             audience = await asyncio.wait_for(classifier(stripped, context.recent), timeout)
             return Verdict(audience, "classifier")
+        except TimeoutError:
+            return Verdict(Audience.SIRO, "timeout")  # unsure: answering beats going silent
         except Exception:
-            pass
+            return Verdict(Audience.SIRO, "error")
     # Offline default: outside the follow-up window she stays quiet, and only rules keep lines.
     return Verdict(Audience.KEEP if looks_lasting(stripped) else Audience.DROP, "fallback")

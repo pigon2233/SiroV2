@@ -789,6 +789,13 @@ class IntegratedCompanion:
             since = (now - self._speaking_until).total_seconds()
         context = Context(since, await self._recent_dialogue(session_id))
         verdict = await judge(text, context, self.addressee_classifier)
+        logging.getLogger(__name__).info(
+            "voice addressee audience=%s reason=%s since=%s chars=%d",
+            verdict.audience.value,
+            verdict.reason,
+            None if since is None else round(since, 1),
+            len(text),
+        )
         if verdict.addressed:
             return True, verdict.confident
         if verdict.audience is Audience.KEEP and self._store is not None:
