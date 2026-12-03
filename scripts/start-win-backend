@@ -118,7 +118,9 @@ fi
 load_computer_env
 
 repo_started=0
-if launch_detached "$companion"; then
+# The checkout launcher needs uv on PATH (non-login WSL lacks ~/.local/bin); without it,
+# skip straight to the machine wrapper instead of waiting out a launcher that cannot start.
+if command -v uv >/dev/null 2>&1 && launch_detached "$companion"; then
   repo_started=1
   if wait_ready; then
     exit 0
