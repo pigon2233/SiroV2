@@ -28,6 +28,11 @@ from siro.ports.models import CancellationToken, LanguageModel, ModelChunk, Mode
 log = logging.getLogger(__name__)
 ROUTE_ENV = "SIRO_BRAIN_CHAT"
 LOG_NAME = "brain-chat.jsonl"
+WARM_SYSTEM = (
+    "你是 SIRO，主人桌面上的陪伴 AI。每則訊息開頭的【SIRO 設定】是這一輪的人設、記憶與規則，"
+    "一律以它為準；接著是對話，請只回覆主人最後一句話。"
+)
+STANDBY_MAX_AGE = 600.0  # a standby process older than this is recycled, not used
 INSTRUCTION = (
     "\n\n（以上是 SIRO 與主人的對話。請以 SIRO 的身分回覆主人最後一句話；"
     "只輸出回覆本文，口語、簡短，不要加前綴或說明。）"
@@ -83,6 +88,11 @@ class ClaudeChatModel:
         self._first_token = float(values.get("SIRO_CHAT_CLAUDE_TIMEOUT", "12"))
         self._total = float(values.get("SIRO_CHAT_CLAUDE_TOTAL_TIMEOUT", "120"))
         self._dir = runner.root.parent / "brain-chat"  # no CLAUDE.md up the path: pure chat
+        # Warm standby: one pre-spawned CLI waits on stdin for the next reply, then is spent;
+        # a fresh one is spawned right away. Nothing carries over between replies.
+        self._warm = values.get("SIRO_CHAT_CLAUDE_WARM", "1") == "1"
+        self._standby: tuple[asyncio.subprocess.Process, float] | None = None
+        self._spawning: asyncio.Task[None] | None = None
         self.name = inner.name
         self.last_fallback: dict[str, object] | None = None
         self.last_chat: dict[str, object] | None = None
@@ -96,6 +106,7 @@ class ClaudeChatModel:
             "chat_model": self._model,
             "chat_last_fallback": self.last_fallback,
             "chat_last": self.last_chat,
+            "chat_warm": self._warm,
         }
 
     def _skip_reason(self, request: ModelRequest) -> str:
@@ -139,14 +150,19 @@ class ClaudeChatModel:
             return
         emitted = False
         failure = ""
-        async with contextlib.aclosing(self._claude(request, cancellation)) as source:
-            async for chunk in source:
-                if chunk.kind == "text" and chunk.text:
-                    emitted = True
-                if chunk.kind == "failed":
-                    failure = chunk.text
-                    break
-                yield chunk
+        standby = self._take_standby() if self._warm else None
+        for process in (standby, None) if standby is not None else (None,):
+            failure = ""
+            async with contextlib.aclosing(self._claude(request, cancellation, process)) as source:
+                async for chunk in source:
+                    if chunk.kind == "text" and chunk.text:
+                        emitted = True
+                    if chunk.kind == "failed":
+                        failure = chunk.text
+                        break
+                    yield chunk
+            if not failure or emitted or failure == "usage_limit":
+                break  # a dead standby (or one that failed silently) falls to a cold spawn
         if not failure:
             return
         if emitted:  # part of the reply is already out; end it rather than say it twice
@@ -156,16 +172,9 @@ class ClaudeChatModel:
         async for chunk in self._inner.stream(request, cancellation):
             yield chunk
 
-    async def _claude(
-        self, request: ModelRequest, cancellation: CancellationToken
-    ) -> AsyncIterator[ModelChunk]:
-        """Text chunks and a final ``finished``; ``failed`` (text = reason) on any error."""
-        binary = self._runner.binary
-        system, conversation = render(request)
-        self._dir.mkdir(parents=True, exist_ok=True)
-        system_file = self._dir / f"system-{uuid4().hex}.txt"
-        argv = [
-            str(binary),
+    def _argv(self) -> list[str]:
+        return [
+            str(self._runner.binary),
             "-p",
             "--model",
             self._model,
@@ -179,26 +188,80 @@ class ClaudeChatModel:
             "1",
             "--no-session-persistence",
         ]
-        if system:
+
+    async def _spawn(self, argv: list[str]) -> asyncio.subprocess.Process:
+        return await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(self._dir),
+            env=self._runner.environment,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=1 << 22,
+        )
+
+    def _take_standby(self) -> asyncio.subprocess.Process | None:
+        """The waiting standby if it is alive and fresh; a new one is started either way."""
+        standby, self._standby = self._standby, None
+        process = None
+        if standby is not None:
+            if standby[0].returncode is None and time.monotonic() - standby[1] < STANDBY_MAX_AGE:
+                process = standby[0]
+            else:
+                _kill(standby[0])
+        if self._spawning is None or self._spawning.done():
+            self._spawning = asyncio.create_task(self._prepare(), name="siro-chat-standby")
+        return process
+
+    async def _prepare(self) -> None:
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            system = self._dir / "warm-system.txt"
+            system.write_text(WARM_SYSTEM, encoding="utf-8")
+            argv = [
+                *self._argv(),
+                "--input-format",
+                "stream-json",
+                "--system-prompt-file",
+                workspace.windows_path(system),
+            ]
+            self._standby = (await self._spawn(argv), time.monotonic())
+        except OSError:
+            log.warning("warm chat standby not started", exc_info=True)
+
+    async def _claude(
+        self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+        standby: asyncio.subprocess.Process | None = None,
+    ) -> AsyncIterator[ModelChunk]:
+        """Text chunks and a final ``finished``; ``failed`` (text = reason) on any error.
+
+        With a warm ``standby`` the per-turn system prompt travels in the user message."""
+        system, conversation = render(request)
+        self._dir.mkdir(parents=True, exist_ok=True)
+        system_file = self._dir / f"system-{uuid4().hex}.txt"
+        argv = self._argv()
+        if system and standby is None:
             system_file.write_text(system, encoding="utf-8")
             argv += ["--system-prompt-file", workspace.windows_path(system_file)]
         started = time.perf_counter()
         first_at: float | None = None
         answered_by = ""
         usage: dict[str, object] = {}
-        process: asyncio.subprocess.Process | None = None
+        process: asyncio.subprocess.Process | None = standby
         try:
-            process = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=str(self._dir),
-                env=self._runner.environment,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=1 << 22,
-            )
+            if process is None:
+                payload = (conversation + INSTRUCTION).encode("utf-8")
+                process = await self._spawn(argv)
+            else:
+                text = (
+                    (f"【SIRO 設定】\n{system}\n\n" if system else "") + conversation + INSTRUCTION
+                )
+                message = {"type": "user", "message": {"role": "user", "content": text}}
+                payload = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
             assert process.stdin is not None and process.stdout is not None
-            process.stdin.write((conversation + INSTRUCTION).encode("utf-8"))
+            process.stdin.write(payload)
             await process.stdin.drain()
             process.stdin.close()
             streamed = ""
@@ -262,6 +325,7 @@ class ClaudeChatModel:
             self._record(
                 {
                     "route": "claude",
+                    "warm": standby is not None,
                     "model": answered_by or self._model,
                     "first_token_s": round(first_at or 0.0, 2),
                     "total_s": round(time.perf_counter() - started, 2),
@@ -269,7 +333,7 @@ class ClaudeChatModel:
                 }
             )
             yield ModelChunk("finished")
-        except OSError as error:
+        except (OSError, ConnectionError) as error:  # incl. a standby whose pipe is gone
             yield ModelChunk("failed", f"cannot_start: {type(error).__name__}")
         finally:
             if process is not None and process.returncode is None:
@@ -277,3 +341,9 @@ class ClaudeChatModel:
                     process.kill()
                 await process.wait()
             system_file.unlink(missing_ok=True)
+
+
+def _kill(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()

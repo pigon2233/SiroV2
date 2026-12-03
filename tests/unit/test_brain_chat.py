@@ -26,6 +26,8 @@ FAKE = r"""#!{python}
 import json, sys, time
 prompt = sys.stdin.read()
 args = sys.argv[1:]
+if "--input-format" in args:  # warm standby: one stream-json user message
+    prompt = json.loads(prompt.splitlines()[0])["message"]["content"]
 open({state!r}, "a", encoding="utf-8").write(json.dumps({{"args": args, "prompt": prompt}}, ensure_ascii=False) + "\n")
 system = ""
 if "--system-prompt-file" in args:
@@ -80,6 +82,7 @@ def build(tmp_path: Path, **env: str) -> tuple[ClaudeChatModel, Gemma, Path, Bra
     binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
     runner = BrainRunner(workspace.seed(tmp_path / "brain"), tmp_path / "data", {}, binary=binary)
     gemma = Gemma()
+    env = {"SIRO_CHAT_CLAUDE_WARM": "0", **env}
     return ClaudeChatModel(gemma, runner, tmp_path / "data", env), gemma, state, runner
 
 
@@ -174,3 +177,27 @@ async def test_background_requests_stay_on_gemma_and_are_logged(tmp_path: Path) 
         ("background", "local"),
         ("chat", "claude"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_warm_standby_carries_the_turn_context_and_is_replaced(tmp_path: Path) -> None:
+    model, gemma, state, _ = build(tmp_path, SIRO_CHAT_CLAUDE_WARM="1")
+    await collect(model, request("第一句"))  # cold: nothing is waiting yet
+    await model._spawning
+    assert model._standby is not None
+    text, _ = await collect(model, request("第二句"))
+    assert text == "嗨，我是 SIRO。" and gemma.calls == 0 and model.last_chat["warm"] is True
+    calls = [json.loads(x) for x in state.read_text("utf-8").splitlines()]
+    warm = calls[1]
+    assert "--input-format" in warm["args"] and "【SIRO 設定】" in warm["prompt"]
+    assert "你是 SIRO 的人設" in warm["prompt"] and "主人：第二句" in warm["prompt"]
+    assert "第一句" not in warm["prompt"]  # nothing carries over between replies
+    await model._spawning
+    standby = model._standby[0]
+    standby.kill()  # a dead standby falls back to a cold spawn, not to gemma
+    await standby.wait()
+    text, _ = await collect(model, request("第三句"))
+    assert text == "嗨，我是 SIRO。" and gemma.calls == 0 and model.last_chat["warm"] is False
+    await model._spawning
+    model._standby[0].kill()
+    await model._standby[0].wait()
