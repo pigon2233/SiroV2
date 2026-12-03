@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from siro.evolve import evolver, exam, friction, gaps, genome
+from siro.evolve import evolver, exam, friction, gaps, genome, trainer
 from siro.self_versions.store import DATABASE_NAME, data_dir
 from siro.services.hands.agent import JsonChat
 from siro.services.hands.client import HandsClient, binary_from_env
@@ -54,14 +54,60 @@ async def evolve_tonight(
     return await evolver.evolve(data, report, trial, idle=None if force else owner_away, today=day)
 
 
-def decide_from_env(values: Mapping[str, str] | None = None) -> JsonChat | None:
+async def train_tonight(
+    client: HandsClient,
+    data: Path,
+    decide: JsonChat,
+    outcome: dict[str, Any],
+    report: dict[str, Any],
+    now: datetime,
+) -> None:
+    """After exam + genome evolve: maybe train a candidate decider (score judged by the exam)."""
+    if not trainer.should_train(data)[0]:
+        return
+    score = float(outcome.get("result", report["score"]))  # the genome as it now stands
+    if outcome.get("kind") == "evolve" and not outcome.get("adopted"):
+        score = float(report["score"])
+    if score >= 1.0:  # a perfect exam cannot improve
+        return
+
+    async def owner_away() -> bool:
+        return float((await client.request("idle"))["idle_seconds"]) >= evolver.IDLE_MIN_SECONDS
+
+    async def trial() -> dict[str, Any]:
+        return await exam.run_exam(
+            client, decide, data, candidate=True, genome_loader=_loader(data)
+        )
+
+    await trainer.run(
+        data,
+        trainer.system_backend(data),
+        trial,
+        {"score": score},
+        idle=owner_away,
+        today=now.date().isoformat(),
+    )
+
+
+def genome_decider(data: Path, default: str, values: Mapping[str, str]) -> JsonChat:
+    """Decider whose model is re-read from the genome on every call (time machine rolls it back)."""
+    from siro.services.agent.tool_decision import ollama_json_chat
+
+    async def chat(system: str, user: str, schema: Mapping[str, Any], num_predict: int) -> str:
+        model = genome.resolve_model(data, default)
+        return await ollama_json_chat(model, values)(system, user, schema, num_predict)
+
+    return chat
+
+
+def decide_from_env(
+    values: Mapping[str, str] | None = None, data: Path | None = None
+) -> JsonChat | None:
     values = os.environ if values is None else values
     model = values.get("SIRO_HANDS_MODEL") or values.get("SIRO_OLLAMA_MODEL")
     if not model:
         return None
-    from siro.services.agent.tool_decision import ollama_json_chat
-
-    return ollama_json_chat(model, values)
+    return genome_decider(data or data_dir(), model, values)
 
 
 def refresh_day(data: Path, day: str) -> dict[str, object]:
@@ -125,9 +171,11 @@ def _tick(data: Path, decide: JsonChat | None, binary: Path, busy: threading.Loc
                     report = await exam.run_exam(client, decide, data, genome_loader=_loader(data))
                     refresh_day(data, now.date().isoformat())
                     if evolver.evolve_enabled():
-                        await evolve_tonight(
+                        outcome = await evolve_tonight(
                             client, data, decide, report, now.date().isoformat(), force=False
                         )
+                        if trainer.train_enabled() and outcome.get("kind") != "canary":
+                            await train_tonight(client, data, decide, outcome, report, now)
             finally:
                 await client.close()
 

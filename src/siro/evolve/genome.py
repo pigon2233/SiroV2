@@ -50,6 +50,8 @@ class Genome(BaseModel):
     app_hints: dict[str, list[str]] = Field(default_factory=dict)
     examples: list[Example] = Field(default_factory=list, max_length=MAX_EXAMPLES)
     history: list[str] = Field(default_factory=list)
+    # Ollama model for the hands decider; None -> SIRO_HANDS_MODEL / SIRO_OLLAMA_MODEL (E8b)
+    decider_model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:\-/]{1,80}$")
 
 
 def _bad_text(text: object) -> str | None:
@@ -188,6 +190,7 @@ def apply(genome: Genome, mutations: list[dict[str, Any]]) -> tuple[Genome, list
             app_hints=hints,
             examples=examples[-MAX_EXAMPLES:],
             history=genome.history,
+            decider_model=genome.decider_model,
         )
     except ValidationError as error:
         raise MutationError("超出上限") from error
@@ -205,3 +208,8 @@ def _text(value: object) -> str:
     if (reason := _bad_text(value)) is not None:
         raise MutationError(reason)
     return str(value).strip()
+
+
+def resolve_model(data_dir: Path, default: str) -> str:
+    """The decider model: the genome's choice if set, else ``default`` (read on every call)."""
+    return load(data_dir).decider_model or default

@@ -94,9 +94,9 @@ def from_env(
         model = values.get(MODEL_ENV) or values.get("SIRO_OLLAMA_MODEL")
         if not model:
             return None
-        from siro.services.agent.tool_decision import ollama_json_chat
+        from siro.evolve.http import genome_decider
 
-        decide = ollama_json_chat(model, values)
+        decide = genome_decider(data_dir, model, values)
     from siro.evolve import genome
     from siro.evolve.traces import TraceRecorder
 
