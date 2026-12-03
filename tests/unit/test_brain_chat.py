@@ -12,7 +12,7 @@ import pytest
 
 from siro.brain import service as brain_service
 from siro.brain import workspace
-from siro.brain.chat import ClaudeChatModel, render, route_is_claude
+from siro.brain.chat import ClaudeChatModel, SpokenText, render, route_is_claude
 from siro.brain.runner import BrainRunner
 from siro.ports.models import (
     CancellationToken,
@@ -201,3 +201,10 @@ async def test_warm_standby_carries_the_turn_context_and_is_replaced(tmp_path: P
     await model._spawning
     model._standby[0].kill()
     await model._standby[0].wait()
+
+
+def test_spoken_text_drops_tags_and_markdown_across_deltas() -> None:
+    spoken = SpokenText()
+    parts = ["<reason", "ing_effort>8</reasoning_", "effort>你好", "呀，**今天**", "還好嗎？1<2"]
+    out = "".join(spoken.feed(p) for p in parts) + spoken.flush()
+    assert out == "你好呀，今天還好嗎？1<2"

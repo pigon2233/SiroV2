@@ -14,6 +14,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime
@@ -35,7 +36,8 @@ WARM_SYSTEM = (
 STANDBY_MAX_AGE = 600.0  # a standby process older than this is recycled, not used
 INSTRUCTION = (
     "\n\n（以上是 SIRO 與主人的對話。請以 SIRO 的身分回覆主人最後一句話；"
-    "只輸出回覆本文，口語、簡短，不要加前綴或說明。）"
+    "只輸出回覆本文，口語、簡短，不要加前綴或說明。這段會被念出來：不要表情符號、"
+    "markdown、括號動作或標籤，英文能用中文說就用中文。）"
 )
 
 
@@ -61,6 +63,43 @@ def render(request: ModelRequest) -> tuple[str, str]:
         else:
             lines.append(f"（工具結果）{message.content}")
     return "\n\n".join(system), "\n".join(lines)
+
+
+_TAG = re.compile(r"<([A-Za-z_][\w-]*)>.*?</\1>|</?[A-Za-z_][\w-]*/?>", re.S)
+_MARKUP = re.compile(r"\*\*|__|`+|^#+\s*", re.M)
+_PAIR = re.compile(r"<([A-Za-z_][\w-]*)>.*?</\1>", re.S)
+_OPEN = re.compile(r"<([A-Za-z_][\w-]*)>")
+
+
+def _clean(text: str) -> str:
+    return _MARKUP.sub("", _TAG.sub("", text))
+
+
+class SpokenText:
+    """Streams Claude's text without what TTS would read as noise: stray tags such as
+    ``<reasoning_effort>8</reasoning_effort>`` and markdown symbols. A ``<`` that may still
+    open a tag is held back until it resolves (or proves to be plain text)."""
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def feed(self, text: str) -> str:
+        self._pending += text
+        pending = _PAIR.sub("", self._pending)
+        cut = len(pending)
+        opened = [
+            m for m in _OPEN.finditer(pending) if f"</{m.group(1)}>" not in pending[m.end() :]
+        ]
+        if opened and len(pending) - opened[-1].start() < 400:
+            cut = opened[-1].start()  # an open tag waiting for its close
+        elif (last := pending.rfind("<")) != -1 and re.fullmatch(r"</?[\w-]*", pending[last:]):
+            cut = last  # may still become a tag
+        self._pending = pending[cut:]
+        return _clean(pending[:cut])
+
+    def flush(self) -> str:
+        rest, self._pending = self._pending, ""
+        return _clean(rest)
 
 
 def request_source(request: ModelRequest) -> str:
@@ -265,6 +304,7 @@ class ClaudeChatModel:
             await process.stdin.drain()
             process.stdin.close()
             streamed = ""
+            spoken = SpokenText()
             final = ""
             errored = False
             while True:
@@ -292,8 +332,9 @@ class ClaudeChatModel:
                     if delta.get("type") == "text_delta" and delta.get("text"):
                         if first_at is None:
                             first_at = time.perf_counter() - started
-                        streamed += delta["text"]
-                        yield ModelChunk("text", delta["text"])
+                        if text := spoken.feed(delta["text"]):
+                            streamed += text
+                            yield ModelChunk("text", text)
                 elif kind == "assistant":
                     answered_by = str((event.get("message") or {}).get("model") or answered_by)
                 elif kind == "result":
@@ -304,6 +345,9 @@ class ClaudeChatModel:
                     models = event.get("modelUsage")
                     if isinstance(models, dict) and models:
                         answered_by = next(iter(models))
+            if tail := spoken.flush().rstrip():
+                streamed += tail
+                yield ModelChunk("text", tail)
             code = await process.wait()
             stderr = (
                 (await process.stderr.read()).decode("utf-8", "replace") if process.stderr else ""
@@ -316,9 +360,9 @@ class ClaudeChatModel:
                 else:
                     yield ModelChunk("failed", "cli_error: " + detail.strip()[:120])
                 return
-            if not streamed and final.strip():
+            if not streamed and (cleaned := _clean(final).strip()):
                 first_at = time.perf_counter() - started
-                yield ModelChunk("text", final.strip())
+                yield ModelChunk("text", cleaned)
             elif not streamed:
                 yield ModelChunk("failed", "empty_reply")
                 return
