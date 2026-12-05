@@ -294,6 +294,7 @@ class ClientChannel:
         self.normal: asyncio.Queue[dict[str, object]] = asyncio.Queue(normal_capacity)
         self.writer: asyncio.Task[None] | None = None
         self.closed = False
+        self.role = "web"
         self.terminal_fencing = terminal_fencing
         self._ended_streams: set[str] = set()
         self._ended_order: deque[str] = deque()
@@ -407,6 +408,24 @@ class GatewayHub:
     async def disconnect(self, channel: ClientChannel) -> None:
         self._clients.pop(channel.client_id, None)
         await channel.stop()
+        if channel.role == "pet":
+            await self.announce_speech_owner()
+
+    @property
+    def speech_owner(self) -> str:
+        """Only one client plays TTS: the desktop pet when connected, else the web page."""
+        return "pet" if any(c.role == "pet" for c in self._clients.values()) else "web"
+
+    async def set_role(self, channel: ClientChannel, role: object) -> None:
+        channel.role = "pet" if role == "pet" else "web"
+        if channel.role == "pet":
+            await self.announce_speech_owner()
+        elif self.speech_owner == "pet":
+            # Web is the default owner; only tell a web client when the pet holds speech.
+            channel.enqueue({"type": "speech_owner", "owner": "pet"}, urgent=True)
+
+    async def announce_speech_owner(self) -> None:
+        await self.broadcast({"type": "speech_owner", "owner": self.speech_owner}, urgent=True)
 
     async def broadcast(self, message: dict[str, object], *, urgent: bool = False) -> None:
         if self._terminal_fencing:
@@ -2250,6 +2269,7 @@ def create_app(
                 await websocket.close(code=1008, reason="invalid session token")
                 return
             channel = await gateway_hub.connect(websocket, current_snapshot())
+            await gateway_hub.set_role(channel, hello.get("client"))
             try:
                 while True:
                     message = await websocket.receive_json()

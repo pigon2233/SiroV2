@@ -521,3 +521,23 @@ def test_effective_config_reports_values_and_where_they_came_from() -> None:
     after = client.get("/v1/effective-config", headers=headers).json()
     assert after["kill_switches"]["cloud"] == {"value": False, "source": "ui"}
     assert after["kill_switches"]["tools"] == {"value": True, "source": "default"}
+
+
+def test_speech_owner_moves_to_pet_and_back_to_web() -> None:
+    client = TestClient(create_app(allowed_origins={ORIGIN}))
+
+    def next_speech_owner(socket: object) -> str:
+        for _ in range(20):
+            message = socket.receive_json()  # type: ignore[attr-defined]
+            if message["type"] == "speech_owner":
+                return str(message["owner"])
+        raise AssertionError("no speech_owner message")
+
+    with client.websocket_connect("/ws/control", headers={"origin": ORIGIN}) as web:
+        web.send_json({"type": "authenticate", "token": issue_token(client)})
+        assert web.receive_json()["type"] == "snapshot"
+        with client.websocket_connect("/ws/control", headers={"origin": ORIGIN}) as pet:
+            pet.send_json({"type": "authenticate", "token": issue_token(client), "client": "pet"})
+            assert next_speech_owner(web) == "pet"
+            assert next_speech_owner(pet) == "pet"
+        assert next_speech_owner(web) == "web"

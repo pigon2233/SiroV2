@@ -510,7 +510,7 @@
       const abandon = message => { retired = true; clearTimeout(timeout); controlAuthenticated = false; online = false; ready.reject(new Error(message)); };
       controlDispose = abandon;
       const timeout = setTimeout(() => { abandon("連線尚未完成，請再試一次。"); owner.close(); }, 5000);
-      owner.onopen = () => { if (!retired && socket === owner && epoch === controlEpoch) owner.send(JSON.stringify({type: "authenticate", token})); };
+      owner.onopen = () => { if (!retired && socket === owner && epoch === controlEpoch) owner.send(JSON.stringify({type: "authenticate", token, client: "pet"})); };
       owner.onmessage = event => {
         if (retired || owner.readyState !== 1 || socket !== owner || epoch !== controlEpoch) return;
         let data; try { data = JSON.parse(event.data); } catch { return; }

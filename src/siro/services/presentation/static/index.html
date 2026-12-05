@@ -390,7 +390,7 @@
       let submissionGeneration = 0, pendingSubmission;
       let improvementEpoch = 0, improvementController, improvementTimeout;
       let recorder, recordedChunks = [], ttsAudio;
-      let ttsController, ttsGeneration = 0, speechCancelled = false, liveSpeech;
+      let ttsController, ttsGeneration = 0, speechCancelled = false, liveSpeech, speechOwnerPet = false; // the desktop pet speaks when connected
       let lastSpeech;
       const headers = () => ({"Content-Type": "application/json"});
             function createSessionAccess({fetcher = fetch, now = () => performance.now(), origin = location.origin} = {}) {
@@ -1021,6 +1021,7 @@
         socket.onmessage = event => {
           if (retired || owner.readyState !== 1 || socket !== owner || epoch !== controlEpoch) return;
           const data = JSON.parse(event.data);
+          if (data.type === "speech_owner") { speechOwnerPet = data.owner === "pet"; if (speechOwnerPet) stopTts(); return; }
           if (!acceptRunEvent(data)) return;
           if (data.type === "assistant_terminal" && data.state !== "completed") settleRunningTools(data);
           if (!foregroundControl.event(data)) return;
@@ -1082,7 +1083,7 @@
               lastSpeech = {text: canonicalText, prosody: data.prosody || {}};
               document.querySelector("#replay-speech").disabled = false;
               if (liveSpeech?.started) { if (liveSpeech.current()) liveSpeech.finish(canonicalText, lastSpeech.prosody); }
-              else if (!speechCancelled) playTts(canonicalText, lastSpeech.prosody);
+              else if (!speechCancelled && !speechOwnerPet) playTts(canonicalText, lastSpeech.prosody);
             }
             assistantBubble = undefined; currentTurn = undefined; liveSpeech = undefined;
           }
@@ -1727,7 +1728,7 @@
         const live = {raw: "", final: undefined, prosody: {}, started: false, wake: undefined, current: () => false};
         live.push = text => {
           live.raw += text;
-          if (!live.started && speakablePrefix(live.raw)) { live.started = true; playTts(undefined, {}, live); }
+          if (!live.started && !speechOwnerPet && speakablePrefix(live.raw)) { live.started = true; playTts(undefined, {}, live); }
           live.wake?.();
         };
         live.finish = (text, prosody) => { live.final = text; live.prosody = prosody || {}; live.wake?.(); };
