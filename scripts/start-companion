@@ -16,7 +16,7 @@ if ! curl --fail --silent --max-time 2 "http://127.0.0.1:$port/health/ready" >/d
     exec scripts/start "$data_dir/companion-service.pid"
   ) >> "$log_dir/companion-service.log" 2>&1 </dev/null &
   ready=0
-  for ((attempt=0; attempt<60; attempt++)); do
+  for ((attempt=0; attempt<120; attempt++)); do
     if curl --fail --silent --max-time 1 "http://127.0.0.1:$port/health/ready" >/dev/null; then ready=1; break; fi
     sleep .5
   done
