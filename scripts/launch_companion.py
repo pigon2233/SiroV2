@@ -109,15 +109,19 @@ def main() -> None:
                 os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
     if not (
         os.environ.get("SIRO_OLLAMA_MODEL")
+        or os.environ.get("SIRO_BRAIN_CHAT") == "agy"
         or (os.environ.get("SIRO_OPENAI_MODEL") and os.environ.get("SIRO_OPENAI_API_KEY"))
     ):
         raise SystemExit(
             "尚未設定對話模型。請設定 .env.local 的模型連線。正式入口不使用固定回覆示範。"
         )
     if os.environ.get("SIRO_CONTEXT_TOKEN_BUDGET_ENABLED", "1") == "1" and not (
-        not os.environ.get("SIRO_OLLAMA_MODEL")
-        and os.environ.get("SIRO_OPENAI_MODEL") == "openai/gpt-oss-20b"
-        and "api.groq.com" in os.environ.get("SIRO_OPENAI_BASE_URL", "https://api.groq.com/openai")
+        os.environ.get("SIRO_OLLAMA_MODEL")
+        or os.environ.get("SIRO_BRAIN_CHAT") == "agy"
+        or (
+            os.environ.get("SIRO_OPENAI_MODEL") == "openai/gpt-oss-20b"
+            and "api.groq.com" in os.environ.get("SIRO_OPENAI_BASE_URL", "https://api.groq.com/openai")
+        )
     ):
         raise SystemExit(
             "此模型尚無已驗證的 token 預算設定。請使用已支援的 Groq GPT-OSS20b。"

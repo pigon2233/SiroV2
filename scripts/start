@@ -20,6 +20,9 @@ fi
 mkdir -p "$(dirname "$pid_file")"
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
+if ! command -v uv >/dev/null 2>&1 && [ -x "$HOME/.local/bin/uv" ]; then
+  export PATH="$HOME/.local/bin:$PATH"
+fi
 if [[ "$#" -eq 0 ]]; then
   uv run python scripts/launch_companion.py &
 elif [[ "$#" -eq 1 && "$1" == "--demo" ]]; then
