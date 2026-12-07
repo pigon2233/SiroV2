@@ -3285,10 +3285,15 @@ def _run_gateway(
 
     chat_model = model
     controller_privacy = privacy
-    if brain is not None and brain_service.chat_route_claude():
-        # Chat answers through Claude; prompts are built cloud-safe (memories not marked
-        # cloud_allowed stay out), and gemma takes over on any failure.
+    if brain is not None and (brain_service.chat_route_claude() or brain_service.chat_route_agy()):
+        # Chat answers through Claude or agy; prompts are built cloud-safe (memories not marked
+        # cloud_allowed stay out), and local model takes over on any failure.
         chat_model = brain.wrap_chat(
+            model, data_dir, cloud_enabled=lambda: bool(state.kill_switches.get("cloud", False))
+        )
+        controller_privacy = ModelPrivacy.CLOUD_ALLOWED
+    elif brain_service.chat_route_agy():
+        chat_model = brain_service.wrap_agy_chat(
             model, data_dir, cloud_enabled=lambda: bool(state.kill_switches.get("cloud", False))
         )
         controller_privacy = ModelPrivacy.CLOUD_ALLOWED

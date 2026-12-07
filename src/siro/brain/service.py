@@ -16,7 +16,8 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from siro.brain import workspace
-from siro.brain.chat import ClaudeChatModel, route_is_claude
+from siro.brain.agy_chat import AgyChatModel
+from siro.brain.chat import ClaudeChatModel, route_is_agy, route_is_claude
 from siro.brain.runner import BrainResult, BrainRunner, seed_workspace
 from siro.ports.models import LanguageModel, ToolDefinition
 from siro.services.tools.claude import claude_binary
@@ -60,6 +61,23 @@ def chat_route_claude() -> bool:
     return route_is_claude()
 
 
+def chat_route_agy() -> bool:
+    return route_is_agy()
+
+
+def wrap_agy_chat(
+    model: LanguageModel,
+    data_dir: Path,
+    env: Mapping[str, str] | None = None,
+    *,
+    cloud_enabled: Callable[[], bool] | None = None,
+) -> LanguageModel:
+    """Wrap the conversation model with ``AgyChatModel`` when ``SIRO_BRAIN_CHAT=agy``."""
+    if not route_is_agy(env):
+        return model
+    return AgyChatModel(model, data_dir, env, cloud_enabled=cloud_enabled)
+
+
 def available_now() -> bool:
     """Whether the tool-decision router may delegate to the brain right now."""
     return _SERVICE is not None and _SERVICE.runner.available()
@@ -76,7 +94,7 @@ class BrainService:
         self.deliver: Deliver | None = None  # set by the gateway once the controller exists
         self.pending_question: tuple[str, float] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
-        self.chat: ClaudeChatModel | None = None
+        self.chat: ClaudeChatModel | AgyChatModel | None = None
 
     @classmethod
     def from_env(cls, data_dir: Path, env: Mapping[str, str] | None = None) -> BrainService | None:
@@ -181,7 +199,10 @@ class BrainService:
         *,
         cloud_enabled: Callable[[], bool] | None = None,
     ) -> LanguageModel:
-        """The conversation model, answering through Claude when SIRO_BRAIN_CHAT=claude."""
+        """The conversation model, answering through Claude or agy per SIRO_BRAIN_CHAT."""
+        if route_is_agy(env):
+            self.chat = AgyChatModel(model, data_dir, env, cloud_enabled=cloud_enabled)
+            return self.chat
         if not route_is_claude(env):
             return model
         self.chat = ClaudeChatModel(model, self.runner, data_dir, env, cloud_enabled=cloud_enabled)
