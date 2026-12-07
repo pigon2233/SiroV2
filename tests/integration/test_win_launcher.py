@@ -66,6 +66,7 @@ def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
 def _install_fakes(tmp_path: Path) -> None:
     _executable(tmp_path / "bin/setsid", SETSID)
     _executable(tmp_path / "bin/curl", CURL)
+    _executable(tmp_path / "bin/uv", "#!/bin/bash\nexit 0\n")
 
 
 def _run(tmp_path: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:

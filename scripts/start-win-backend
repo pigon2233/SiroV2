@@ -28,7 +28,7 @@ else
   wrapper="${SIRO_COMPANION_WRAPPER:-$HOME/.local/bin/siro-companion-vrm}"
 fi
 launcher_pidfile="${SIRO_WIN_LAUNCHER_PID:-/tmp/siro-win-launcher.pid}"
-ready_attempts="${SIRO_READY_ATTEMPTS:-120}"
+ready_attempts="${SIRO_READY_ATTEMPTS:-180}"
 ready_pause="${SIRO_READY_PAUSE:-0.5}"
 
 ready() {

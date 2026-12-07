@@ -85,10 +85,6 @@ def main() -> None:
         "SIRO_SEARXNG_URL",
         "SIRO_MODEL_ROUTER",
         "SIRO_CHAT_ROUTE",
-        "SIRO_BRAIN_CHAT",
-        "SIRO_AGY_BIN",
-        "SIRO_CHAT_AGY_TIMEOUT",
-        "SIRO_CHAT_AGY_TOTAL_TIMEOUT",
         "SIRO_CLAUDE_BUDGET_CALLS",
         "SIRO_CLAUDE_RATE_LIMIT_COOLDOWN_SECONDS",
         "SIRO_CLAUDE_TIMEOUT_SECONDS",
@@ -109,7 +105,6 @@ def main() -> None:
                 os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
     if not (
         os.environ.get("SIRO_OLLAMA_MODEL")
-        or os.environ.get("SIRO_BRAIN_CHAT") == "agy"
         or (os.environ.get("SIRO_OPENAI_MODEL") and os.environ.get("SIRO_OPENAI_API_KEY"))
     ):
         raise SystemExit(
@@ -117,7 +112,6 @@ def main() -> None:
         )
     if os.environ.get("SIRO_CONTEXT_TOKEN_BUDGET_ENABLED", "1") == "1" and not (
         os.environ.get("SIRO_OLLAMA_MODEL")
-        or os.environ.get("SIRO_BRAIN_CHAT") == "agy"
         or (
             os.environ.get("SIRO_OPENAI_MODEL") == "openai/gpt-oss-20b"
             and "api.groq.com" in os.environ.get("SIRO_OPENAI_BASE_URL", "https://api.groq.com/openai")
