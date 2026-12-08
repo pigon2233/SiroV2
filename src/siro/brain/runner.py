@@ -266,24 +266,36 @@ class BrainRunner:
         combined = "\n".join(filter(None, (text, stderr, stdout if not payload else "")))
         usage = payload.get("usage")
         cost = payload.get("total_cost_usd")
-        base = {
-            "session_id": str(payload.get("session_id") or ""),
-            "cost_usd": float(cost) if isinstance(cost, int | float) else None,
-            "turns": payload.get("num_turns")
-            if isinstance(payload.get("num_turns"), int)
-            else None,
-            "usage": usage if isinstance(usage, dict) else {},
-        }
+        session_id = str(payload.get("session_id") or "")
+        cost_usd = float(cost) if isinstance(cost, int | float) else None
+        raw_turns = payload.get("num_turns")
+        turns = raw_turns if isinstance(raw_turns, int) else None
+        usage_dict: dict[str, object] = usage if isinstance(usage, dict) else {}
+
+        def _make(
+            kind: str, *, text: str = "", detail: str = "", question: str = ""
+        ) -> BrainResult:
+            return BrainResult(
+                kind,
+                text=text,
+                detail=detail,
+                question=question,
+                session_id=session_id,
+                cost_usd=cost_usd,
+                turns=turns,
+                usage=usage_dict,
+            )
+
         failed = returncode != 0 or payload.get("is_error") is True or not payload
         if failed:
             if LIMIT.search(combined) or payload.get("api_error_status") in {429, 529}:
-                return BrainResult("limit", detail=combined[:500], **base)
-            return BrainResult("error", detail=combined[:500] or f"exit {returncode}", **base)
+                return _make("limit", detail=combined[:500])
+            return _make("error", detail=combined[:500] or f"exit {returncode}")
         if payload.get("subtype") == "error_max_turns" or not text:
-            return BrainResult("error", detail="no final answer (max turns?)", **base)
+            return _make("error", detail="no final answer (max turns?)")
         if match := NEEDS_OWNER.match(text):
-            return BrainResult("needs_owner", text=text, question=match.group(1).strip(), **base)
-        return BrainResult("done", text=text, **base)
+            return _make("needs_owner", text=text, question=match.group(1).strip())
+        return _make("done", text=text)
 
     def _finish(self, task: str, started: float, result: BrainResult) -> BrainResult:
         result.duration = round(self._clock() - started, 2)

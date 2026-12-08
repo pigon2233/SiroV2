@@ -832,8 +832,8 @@ class IntegratedCompanion:
         # Hands-free: only lines meant for her are answered; "verified" lines may be learned from.
         verified_speech = False
         if input_mode == "speech" and addressee_enabled():
-            reply, verified_speech = await self._hear_speech(session_id, text)
-            if not reply:
+            should_reply, verified_speech = await self._hear_speech(session_id, text)
+            if not should_reply:
                 return
         if self._runtime_profile == "candidate" and session_id in self._run_ids:
             await self._finish_candidate(
@@ -1228,8 +1228,8 @@ class IntegratedCompanion:
             )
             tools, capability_context = self._model_capabilities()
             tools = await route_tools(text, tools, recent_user_texts(recent_messages))
-            if (hint := unavailable_hint(text, tools)) is not None:
-                verified_preferences += (hint,)
+            if (tool_hint := unavailable_hint(text, tools)) is not None:
+                verified_preferences += (tool_hint,)
             decided = await self._decide_tool(session_id, text, tools, recent_messages, privacy)
             with decided_tool_call(decided):
                 result = await self._core.respond(

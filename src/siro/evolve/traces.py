@@ -51,7 +51,7 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def chat_verified(status: str, steps: list[Any]) -> bool:
-    """A chat run counts as a success only if it said done AND its last action changed the screen."""
+    """Count a chat run as a success only if done and its last action changed the screen."""
     if status != "done" or not steps:
         return False
     last = steps[-1]

@@ -80,7 +80,7 @@ def _sqlite_copy(source: Path, destination: Path) -> None:
 def _integrity_ok(path: Path) -> bool:
     connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
-        return connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        return bool(connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
     finally:
         connection.close()
 

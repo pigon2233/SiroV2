@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import sys
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 import httpx
@@ -20,7 +21,7 @@ from siro.self_versions.store import data_dir
 from siro.services.agent.tool_decision import NUM_CTX, _ollama_base
 
 
-def ollama_ask_from_env():  # type: ignore[no-untyped-def]
+def ollama_ask_from_env() -> Callable[[str], Awaitable[str | None]] | None:
     model = os.environ.get("SIRO_OLLAMA_MODEL") or os.environ.get("SIRO_HANDS_MODEL")
     if not model:
         return None

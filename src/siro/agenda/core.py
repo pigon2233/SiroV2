@@ -184,7 +184,7 @@ class Agenda:
 
     # ---- speaking ------------------------------------------------------------------------
     def items(self) -> list[dict[str, Any]]:
-        return store.load(self.data)["items"]
+        return list(store.load(self.data)["items"])
 
     async def preview(self, now: datetime, kind: str | None = None) -> dict[str, Any]:
         """The next item (or the next of ``kind``, due or not) and the sentence she would say;

@@ -225,7 +225,7 @@ class HandsAgent:
         if not isinstance(element_id, int):
             return None
         for element in tree.get("elements", []):
-            if element.get("id") == element_id:
+            if isinstance(element, Mapping) and element.get("id") == element_id:
                 return element
         return None
 

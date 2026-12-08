@@ -51,6 +51,7 @@ packages = ["src/siro"]
 
 [tool.pytest.ini_options]
 addopts = "-ra --strict-config --strict-markers"
+pythonpath = ["src", "."]
 testpaths = ["tests"]
 markers = [
   "real_provider: opt-in test that calls a configured external or local model backend",
@@ -71,6 +72,8 @@ known-first-party = ["siro"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
+mypy_path = ["src", "."]
+explicit_package_bases = true
 files = ["src", "tests"]
 plugins = ["pydantic.mypy"]
 

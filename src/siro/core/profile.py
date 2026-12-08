@@ -36,7 +36,8 @@ PROMPT = (
 
 
 class Reply(Protocol):
-    text: str
+    @property
+    def text(self) -> str: ...
 
 
 class Completer(Protocol):

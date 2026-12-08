@@ -210,7 +210,9 @@ async def _safe(awaitable: Awaitable[Any]) -> None:
         log.warning("cleanup step failed", exc_info=True)
 
 
-async def _gate_machine(backend: Backend, idle: IdleCheck | None, values: Mapping[str, str]) -> None:
+async def _gate_machine(
+    backend: Backend, idle: IdleCheck | None, values: Mapping[str, str]
+) -> None:
     if idle is not None:
         try:
             away = await idle()
@@ -237,7 +239,7 @@ def default_prepare(smoke: bool) -> Callable[[Path], None]:
         script = Path(__file__).resolve().parents[3] / "scripts" / "lora" / "synth_exam.py"
         out = traces.train_dir(data) / "work" / "synth"
         shutil.rmtree(out, ignore_errors=True)
-        subprocess.run(  # noqa: S603
+        subprocess.run(
             [sys.executable, "-I", str(script), str(out), "12"], check=True, timeout=300
         )
         for name in (dataset.TRAIN, dataset.EVAL):
@@ -252,8 +254,8 @@ def default_prepare(smoke: bool) -> Callable[[Path], None]:
 # ---- real backend ----------------------------------------------------------------------
 def _sh(script: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     """SIRO's backend runs inside WSL, where the siro-lora venv and Ollama live."""
-    return subprocess.run(  # noqa: S603
-        ["bash", "-lc", script],  # noqa: S607
+    return subprocess.run(
+        ["bash", "-lc", script],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -280,7 +282,7 @@ def system_backend(data: Path, values: Mapping[str, str] | None = None) -> Backe
         try:
             out = await asyncio.to_thread(
                 subprocess.run,
-                ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],  # noqa: S607
+                ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -370,7 +372,9 @@ def system_backend(data: Path, values: Mapping[str, str] | None = None) -> Backe
     def cleanup(tag: str) -> None:
         shutil.rmtree(work / tag, ignore_errors=True)
 
-    return Backend(free_vram_mb, free_ram_mb, unload_gpu, train, merge_and_create, remove_model, cleanup)
+    return Backend(
+        free_vram_mb, free_ram_mb, unload_gpu, train, merge_and_create, remove_model, cleanup
+    )
 
 
 def _last_json(text: str) -> dict[str, Any]:

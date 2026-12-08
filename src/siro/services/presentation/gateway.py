@@ -1304,10 +1304,11 @@ def create_app(
         connection and the client must discard the partial audio."""
         require_origin(request.headers.get("origin"))
         require_token(authorization)
-        if not speech_stream_enabled():
+        render_stream = getattr(text_to_speech, "render_stream", None)
+        if not speech_stream_enabled() or render_stream is None:
             raise HTTPException(status_code=501, detail="streaming speech is unavailable")
         started = time.monotonic()
-        chunks = text_to_speech.render_stream(body.text)
+        chunks = render_stream(body.text)
 
         async def disconnected() -> None:
             while not await request.is_disconnected():
@@ -2329,7 +2330,10 @@ def create_app(
                     ):
                         continue
                     # The reply runs beside the socket: a slow model never holds up the renderer.
-                    touch_task = asyncio.create_task(on_body_touch(*touch))
+                    async def _run_touch(touch_args: tuple[str, int] = touch) -> None:
+                        await on_body_touch(*touch_args)
+
+                    touch_task = asyncio.create_task(_run_touch())
                     touch_task.add_done_callback(_log_touch_failure)
             except WebSocketDisconnect:
                 pass
