@@ -1,0 +1,7 @@
+# Example /etc/gdm3/custom.conf snippet (Option A: GDM auto-login for `siro` user).
+# Your personal Ubuntu account remains selectable on the GDM login screen after logout
+# or by switching TTY (Ctrl+Alt+F3).
+[daemon]
+AutomaticLoginEnable=true
+AutomaticLogin=siro
+WaylandEnable=true

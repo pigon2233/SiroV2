@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Launch SIRO fullscreen Kiosk mode using cage (Wayland) + Google Chrome on the AMD iGPU.
+# Keeps the NVIDIA RTX 3050 asleep/free for voice inference via WLR_DRM_DEVICES.
+set -euo pipefail
+
+dry_run=0
+if [[ "${1:-}" == "--dry-run" ]]; then
+  dry_run=1
+fi
+
+port="${SIRO_GATEWAY_PORT:-8000}"
+if [[ ! "$port" =~ ^[0-9]+$ ]] || ((port < 1024 || port > 65535)); then
+  echo "SIRO_GATEWAY_PORT must be 1024..65535" >&2
+  exit 2
+fi
+url="${SIRO_KIOSK_URL:-http://127.0.0.1:${port}/kiosk}"
+
+detect_igpu_drm() {
+  if [[ -n "${WLR_DRM_DEVICES:-}" ]]; then
+    printf '%s\n' "$WLR_DRM_DEVICES"
+    return 0
+  fi
+  local card driver vendor
+  for card in /sys/class/drm/card[0-9]; do
+    [[ -d "$card" ]] || continue
+    driver="$(basename "$(readlink -f "$card/device/driver" 2>/dev/null || true)" 2>/dev/null || true)"
+    vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
+    if [[ "$driver" == "amdgpu" || "$vendor" == "0x1002" || "$driver" == "i915" || "$driver" == "xe" ]]; then
+      printf '/dev/dri/%s\n' "$(basename "$card")"
+      return 0
+    fi
+  done
+  return 1
+}
+
+detect_browser() {
+  if [[ -n "${SIRO_KIOSK_BROWSER:-}" && -x "${SIRO_KIOSK_BROWSER}" ]]; then
+    printf '%s\n' "$SIRO_KIOSK_BROWSER"
+    return 0
+  fi
+  local candidate
+  for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      command -v "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+igpu_drm="$(detect_igpu_drm || true)"
+browser="$(detect_browser || true)"
+profile_dir="${SIRO_KIOSK_PROFILE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/siro-kiosk-chrome}"
+
+if [[ -n "$igpu_drm" ]]; then
+  export WLR_DRM_DEVICES="$igpu_drm"
+fi
+
+if ((dry_run == 1)); then
+  echo "WLR_DRM_DEVICES=${WLR_DRM_DEVICES:-<auto>}"
+  echo "BROWSER=${browser:-<missing>}"
+  echo "URL=${url}"
+  echo "PROFILE_DIR=${profile_dir}"
+  exit 0
+fi
+
+if ! command -v cage >/dev/null 2>&1; then
+  echo "cage is required; install with: sudo apt install -y cage" >&2
+  exit 2
+fi
+if [[ -z "$browser" ]]; then
+  echo "Chrome/Chromium not found; install google-chrome or chromium" >&2
+  exit 2
+fi
+
+# Wait briefly for siro-gateway.service to become ready on cold boot.
+for _ in $(seq 1 60); do
+  if curl --fail --silent --max-time 1 "http://127.0.0.1:${port}/health/ready" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+mkdir -p "$profile_dir"
+exec cage -s -- "$browser" \
+  --kiosk \
+  --no-first-run \
+  --no-default-browser-check \
+  --noerrdialogs \
+  --disable-infobars \
+  --disable-session-crashed-bubble \
+  --autoplay-policy=no-user-gesture-required \
+  --ozone-platform=wayland \
+  --enable-features=UseOzonePlatform \
+  --user-data-dir="$profile_dir" \
+  "$url"

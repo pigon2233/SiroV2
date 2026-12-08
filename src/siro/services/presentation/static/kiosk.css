@@ -1,0 +1,68 @@
+/* Fullscreen Kiosk presentation overrides on top of pet.css. */
+html.siro-kiosk-root,
+body.siro-kiosk {
+  width: 100vw;
+  height: 100vh;
+  margin: 0;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 35%, #232033 0%, #14121d 60%, #0b0a10 100%);
+  color: #f3f1f8;
+}
+
+body.siro-kiosk #pet-stage {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+}
+
+body.siro-kiosk #companion {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  border: 0;
+  background: transparent;
+}
+
+body.siro-kiosk #pet-state {
+  position: fixed;
+  top: 20px;
+  left: 24px;
+  z-index: 20;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(18, 16, 28, 0.72);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+body.siro-kiosk #pet-controls {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 25;
+}
+
+body.siro-kiosk #desktop-bubble {
+  position: fixed;
+  left: 50%;
+  top: 28px;
+  transform: translateX(-50%);
+  max-width: min(680px, 84vw);
+  z-index: 22;
+}
+
+body.siro-kiosk #pet-chat:not([hidden]) {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  bottom: 92px;
+  width: min(420px, 38vw);
+  z-index: 30;
+  border-radius: 18px;
+  background: rgba(18, 16, 28, 0.86);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}

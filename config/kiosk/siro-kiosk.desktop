@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=SIRO Kiosk
+Comment=Fullscreen SIRO companion on Wayland (cage + Chrome, AMD iGPU)
+Exec=/home/siro/siro/current/scripts/start-kiosk
+Type=Application
+DesktopNames=SIRO-Kiosk

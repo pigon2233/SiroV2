@@ -628,6 +628,30 @@ def create_app(
         # The pet is its own page. The console stays at / and /?view=control.
         return render_pet()
 
+    @app.get("/kiosk", response_class=HTMLResponse)
+    async def kiosk_index() -> HTMLResponse:
+        """Fullscreen Wayland/Chrome kiosk layout reusing pet.js with kiosk.css overrides."""
+        if vrm_dist is not None:
+            renderer_path = "/vrm/?presentation=desktop"
+        elif live2d_dist is not None:
+            renderer_path = "/live2d/?presentation=desktop"
+        else:
+            renderer_path = "/body"
+        page = Path(__file__).with_name("static") / "pet.html"
+        html = (
+            page.read_text(encoding="utf-8")
+            .replace("__SIRO_RENDERER_PATH__", renderer_path)
+            .replace('class="siro-desktop-root"', 'class="siro-desktop-root siro-kiosk-root"', 1)
+            .replace('class="siro-desktop"', 'class="siro-desktop siro-kiosk"', 1)
+            .replace(
+                '<link rel="stylesheet" href="/static/pet.css">',
+                '<link rel="stylesheet" href="/static/pet.css">\n'
+                '    <link rel="stylesheet" href="/static/kiosk.css">',
+                1,
+            )
+        )
+        return HTMLResponse(html)
+
     def pet_asset(name: str, media_type: str) -> Response:
         asset = Path(__file__).with_name("static") / name
         return Response(asset.read_text(encoding="utf-8"), media_type=media_type)
@@ -635,6 +659,10 @@ def create_app(
     @app.get("/static/pet.css")
     async def pet_styles() -> Response:
         return pet_asset("pet.css", "text/css")
+
+    @app.get("/static/kiosk.css")
+    async def kiosk_styles() -> Response:
+        return pet_asset("kiosk.css", "text/css")
 
     @app.get("/static/pet.js")
     async def pet_script() -> Response:
