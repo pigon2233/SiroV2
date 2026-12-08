@@ -8,8 +8,9 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use siro_deploy::{
-    Layout, http_health_ready, latest_backup, perform_rollback, run_cmd, smoke_test_release,
-    switch_with_auto_rollback, validate_tag, wait_health_ready, write_auto_update_units,
+    Layout, http_health_ready, latest_backup, perform_rollback, preserve_model_assets, run_cmd,
+    smoke_test_release, switch_with_auto_rollback, validate_tag, wait_health_ready,
+    write_auto_update_units,
 };
 
 fn default_base() -> PathBuf {
@@ -212,6 +213,16 @@ fn cmd_deploy(args: &[String]) -> Result<(), String> {
     let target_release = layout.release_dir(tag);
     println!("Deploying tag '{tag}' -> {}", target_release.display());
     checkout_tag(&repo, tag, &target_release)?;
+    match preserve_model_assets(&layout, &target_release) {
+        Ok(copied) if !copied.is_empty() => {
+            println!(
+                "Carried over model assets from current: {}",
+                copied.join(", ")
+            );
+        }
+        Ok(_) => {}
+        Err(err) => eprintln!("warning: could not carry over model assets: {err}"),
+    }
     backup_before_deploy(&layout)?;
 
     if !skip_build {

@@ -377,6 +377,57 @@ pub fn smoke_test_release(release_dir: &Path, smoke_port: u16) -> Result<(), Str
     }
 }
 
+/// Recursively copy a directory tree (used to carry over built/LFS model assets across releases).
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Carry over `models/vrm-renderer` and Git-LFS `models/siro-gsv-v3` weights from the previous
+/// `current` release when the new release checkout lacks them (or only has LFS pointer stubs).
+pub fn preserve_model_assets(layout: &Layout, target_release: &Path) -> io::Result<Vec<String>> {
+    let Some(prev) = layout.current_target() else {
+        return Ok(Vec::new());
+    };
+    if prev == target_release || !prev.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut copied = Vec::new();
+
+    let prev_vrm = prev.join("models").join("vrm-renderer");
+    let dst_vrm = target_release.join("models").join("vrm-renderer");
+    if prev_vrm.join("index.html").is_file() && !dst_vrm.join("index.html").is_file() {
+        copy_dir_recursive(&prev_vrm, &dst_vrm)?;
+        copied.push("models/vrm-renderer".to_string());
+    }
+
+    let prev_gsv = prev.join("models").join("siro-gsv-v3");
+    let dst_gsv = target_release.join("models").join("siro-gsv-v3");
+    let prev_ckpt_len = fs::metadata(prev_gsv.join("siro_v3-e12.ckpt"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let dst_ckpt_len = fs::metadata(dst_gsv.join("siro_v3-e12.ckpt"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if prev_ckpt_len >= 1024 && dst_ckpt_len < 1024 {
+        copy_dir_recursive(&prev_gsv, &dst_gsv)?;
+        copied.push("models/siro-gsv-v3".to_string());
+    }
+
+    Ok(copied)
+}
+
 /// Write optional quiet-hours auto-update systemd user units (disabled by default; tags only).
 pub fn write_auto_update_units(
     unit_dir: &Path,
@@ -520,5 +571,45 @@ mod tests {
         });
         assert!(http_health_ready(port, Duration::from_secs(2)));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn preserve_model_assets_copies_vrm_and_replaces_lfs_pointers() {
+        let layout = temp_layout("preserve-models");
+        let r1 = layout.release_dir("v0.1.0");
+        let r2 = layout.release_dir("v0.2.0");
+        fs::create_dir_all(r1.join("models/vrm-renderer")).unwrap();
+        fs::write(
+            r1.join("models/vrm-renderer/index.html"),
+            "<html>vrm</html>",
+        )
+        .unwrap();
+        fs::create_dir_all(r1.join("models/siro-gsv-v3")).unwrap();
+        fs::write(
+            r1.join("models/siro-gsv-v3/siro_v3-e12.ckpt"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+
+        fs::create_dir_all(r2.join("models/siro-gsv-v3")).unwrap();
+        fs::write(
+            r2.join("models/siro-gsv-v3/siro_v3-e12.ckpt"),
+            "version https://git-lfs.github.com/spec/v1\n",
+        )
+        .unwrap();
+
+        atomic_switch_symlink(&layout.current_link(), &r1).unwrap();
+
+        let copied = preserve_model_assets(&layout, &r2).unwrap();
+        assert_eq!(copied, vec!["models/vrm-renderer", "models/siro-gsv-v3"]);
+        assert!(r2.join("models/vrm-renderer/index.html").is_file());
+        assert_eq!(
+            fs::metadata(r2.join("models/siro-gsv-v3/siro_v3-e12.ckpt"))
+                .unwrap()
+                .len(),
+            4096
+        );
+
+        let _ = fs::remove_dir_all(&layout.base);
     }
 }

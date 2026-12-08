@@ -10,6 +10,7 @@ PartOf=siro-gateway.service
 [Service]
 Type=simple
 WorkingDirectory=__SIRO_ROOT__/current
+EnvironmentFile=-__SIRO_ROOT__/config/.env.local
 Environment=SIRO_HOST=laptop
 ExecStart=__SIRO_ROOT__/current/.venv/bin/python __SIRO_ROOT__/current/scripts/launch_telegram.py
 Restart=on-failure
