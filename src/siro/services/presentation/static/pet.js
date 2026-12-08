@@ -1081,11 +1081,49 @@
     bridge.postMessage(JSON.stringify(message));
     return true;
   }
+  function isKiosk() {
+    return document.body.classList.contains("siro-kiosk");
+  }
+  function closeKioskConsole() {
+    const overlay = document.getElementById("kiosk-console-overlay");
+    if (overlay) overlay.remove();
+  }
+  function openKioskConsole(url) {
+    let overlay = document.getElementById("kiosk-console-overlay");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = "kiosk-console-overlay";
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-label", "SIRO 控制台");
+      const bar = document.createElement("div");
+      bar.className = "kiosk-console-bar";
+      const title = document.createElement("span");
+      title.textContent = "SIRO 控制台";
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.id = "kiosk-console-close";
+      closeBtn.textContent = "✕ 返回 SIRO (Esc)";
+      closeBtn.addEventListener("click", closeKioskConsole);
+      bar.append(title, closeBtn);
+      const frame = document.createElement("iframe");
+      frame.className = "kiosk-console-frame";
+      frame.title = "SIRO 控制台";
+      overlay.append(bar, frame);
+      document.body.append(overlay);
+    }
+    const frame = overlay.querySelector("iframe");
+    if (frame) frame.src = url;
+  }
   function openControl(page) {
     const message = page ? {type: "desktop.console", page} : {type: "desktop.console"};
     if (nativeCommand(message)) return;
     const hash = page === "activity" ? "#/activity" : "#/chat";
-    window.open(`/?view=control${hash}`, "siro-control");
+    const target = `/?view=control${hash}`;
+    if (isKiosk()) {
+      openKioskConsole(target);
+      return;
+    }
+    window.open(target, "siro-control");
   }
   function setChat(open) {
     chatOpen = Boolean(open);
@@ -1375,7 +1413,14 @@
     bind("#desktop-larger", () => nativeCommand({type: "desktop.scale", step: 1}));
     bind("#desktop-console", () => openControl());
     bind("#desktop-hide", () => nativeCommand({type: "desktop.hide"}));
-    bind("#desktop-quit", () => nativeCommand({type: "desktop.quit"}));
+    bind("#desktop-quit", () => {
+      if (!nativeCommand({type: "desktop.quit"}) && isKiosk()) window.close();
+    });
+    if (isKiosk()) {
+      document.addEventListener("keydown", event => {
+        if (event.key === "Escape") closeKioskConsole();
+      });
+    }
     const gestures = document.createElement("div");
     gestures.id = "pet-gestures";
     gestures.setAttribute("role", "group");
