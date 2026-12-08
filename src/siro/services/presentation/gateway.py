@@ -2725,11 +2725,13 @@ def _run_gateway(
         text_to_speech = EdgeNeuralTTS()
         state.routes["tts"] = "edge:zh-TW-HsiaoChenNeural"
     # SIRO_TTS_ENGINE=melo (default): the fine-tuned MeloTTS voice, with the voice chosen
-    # above kept as an automatic fallback. SIRO_TTS_ENGINE=qwen restores the previous voice.
+    # above kept as an automatic fallback. SIRO_TTS_ENGINE=gsv selects the fine-tuned
+    # GPT-SoVITS v2ProPlus voice (SIRO v3), falling back to MeloTTS and then the base voice.
+    # SIRO_TTS_ENGINE=qwen restores the previous voice.
     tts_engine = os.environ.get("SIRO_TTS_ENGINE", "melo")
-    if tts_engine not in {"melo", "qwen"}:
-        raise ValueError("SIRO_TTS_ENGINE must be melo or qwen")
-    if tts_engine == "melo":
+    if tts_engine not in {"gsv", "melo", "qwen"}:
+        raise ValueError("SIRO_TTS_ENGINE must be gsv, melo, or qwen")
+    if tts_engine in {"gsv", "melo"}:
         from siro.services.audio.melo_tts import FallbackTTS, melo_from_env
 
         melo = melo_from_env(Path.home(), project_root)

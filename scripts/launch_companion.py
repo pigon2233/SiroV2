@@ -95,6 +95,14 @@ def main() -> None:
         "SIRO_MELO_SPEAKER_MIX",
         "SIRO_MELO_DEVICE",
         "SIRO_MELO_CHECKPOINT",
+        "SIRO_GSV_PYTHON",
+        "SIRO_GSV_ROOT",
+        "SIRO_GSV_GPT_WEIGHTS",
+        "SIRO_GSV_SOVITS_WEIGHTS",
+        "SIRO_GSV_REF_AUDIO",
+        "SIRO_GSV_REF_TEXT",
+        "SIRO_GSV_VERSION",
+        "SIRO_GSV_DEVICE",
     }
     if settings.is_file():
         for line in settings.read_text().splitlines():
