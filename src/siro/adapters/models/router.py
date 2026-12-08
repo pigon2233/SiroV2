@@ -49,7 +49,9 @@ LOCAL_CALL_MAX_TOKENS = 512
 _LONG_TEXT = 480
 TaskKind = Literal["local", "chat", "reason"]
 ChatRoute = Literal["local", "groq"]
-BudgetReason = Literal["ok", "budget", "rate_limit", "unreadable", "disabled"]
+BudgetReason = Literal["ok", "budget", "daily_budget", "rate_limit", "unreadable", "disabled"]
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 _SENSITIVE = re.compile(
     r"(?:密碼|密码|身分證|身份证|信用卡號|信用卡号|私鑰|私钥|"
@@ -149,7 +151,7 @@ class BudgetView:
 
 @dataclass(frozen=True, slots=True)
 class RouteProvider:
-    kind: Literal["local", "groq", "claude"]
+    kind: Literal["local", "groq", "gemini", "claude"]
     label: str
     model: LanguageModel
 
@@ -162,19 +164,23 @@ class RouteStatus:
 
 
 class ClaudeBudget:
-    """Rolling 5-hour Claude call count, persisted so a restart does not reset it."""
+    """Rolling 5-hour (and optional daily) Claude call count, persisted across restarts."""
 
     def __init__(
         self,
         path: Path,
         *,
         limit: int = DEFAULT_BUDGET,
+        daily_limit: int | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not 0 <= limit <= 200:
             raise ValueError("Claude budget must be between 0 and 200 calls")
+        if daily_limit is not None and not 0 <= daily_limit <= 1000:
+            raise ValueError("Claude daily budget must be between 0 and 1000 calls")
         self._path = path
         self._limit = limit
+        self._daily_limit = daily_limit
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lock = asyncio.Lock()
 
@@ -182,17 +188,33 @@ class ClaudeBudget:
     def limit(self) -> int:
         return self._limit
 
+    @property
+    def daily_limit(self) -> int | None:
+        return self._daily_limit
+
     def peek(self) -> BudgetView:
         now = self._clock()
         calls, rate_until, problem = self._load(now)
         if problem == "unreadable":
             return BudgetView(False, 0, self._limit, None, "unreadable")
-        if self._limit == 0:
+        if self._limit == 0 or self._daily_limit == 0:
             return BudgetView(False, 0, 0, None, "disabled")
-        remaining = self._limit - len(calls)
+        window_calls = [call for call in calls if now < call + WINDOW]
+        remaining = self._limit - len(window_calls)
         blockers: list[tuple[BudgetReason, datetime]] = []
-        if remaining <= 0 and calls:
-            blockers.append(("budget", min(calls) + WINDOW))
+        if remaining <= 0 and window_calls:
+            blockers.append(("budget", min(window_calls) + WINDOW))
+        if self._daily_limit is not None:
+            local_now = now.astimezone()
+            today = local_now.date()
+            day_calls = [call for call in calls if call.astimezone().date() == today]
+            day_remaining = self._daily_limit - len(day_calls)
+            remaining = min(remaining, day_remaining)
+            if day_remaining <= 0:
+                next_midnight = (local_now + timedelta(days=1)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                blockers.append(("daily_budget", next_midnight.astimezone(UTC)))
         if rate_until is not None and rate_until > now:
             blockers.append(("rate_limit", rate_until))
         if not blockers:
@@ -262,7 +284,8 @@ class ClaudeBudget:
             if rate_until.tzinfo is None:
                 rate_until = rate_until.replace(tzinfo=UTC)
             rate_until = rate_until.astimezone(UTC)
-        active = [call for call in calls if now < call + WINDOW]
+        retain = timedelta(days=2) if self._daily_limit is not None else WINDOW
+        active = [call for call in calls if now < call + retain]
         return active, rate_until, ""
 
     def _write(self, calls: list[datetime], rate_until: datetime | None) -> None:
@@ -285,6 +308,8 @@ class ClaudeBudget:
 def _provider_phrase(label: str) -> str:
     if label.startswith("ollama:"):
         return "本機模型"
+    if label.startswith("gemini:"):
+        return "Gemini"
     if label.startswith("groq:"):
         return "Groq"
     if label.startswith("cloud:"):
@@ -301,6 +326,9 @@ def _when(moment: datetime | None) -> str:
 def fallback_notice(reason: str, label: str, available_at: datetime | None, *, limit: int) -> str:
     target = _provider_phrase(label)
     when = _when(available_at)
+    if reason == "daily_budget":
+        follow = f"預計 {when} 隔天自動恢復。" if when else ""
+        return f"今天的大腦額度用完了，改用備援（{target}）。{follow}"  # noqa: RUF001
     if reason == "budget":
         follow = f"Claude 預計 {when} 可以再用。" if when else ""
         return (
@@ -453,6 +481,7 @@ class ModelRouter:
         self, decision: TaskKind, cloud_open: bool, secret: bool
     ) -> tuple[list[RouteProvider], str, bool]:
         local = self._by_kind.get("local")
+        gemini = self._by_kind.get("gemini")
         groq = self._by_kind.get("groq")
         claude = self._by_kind.get("claude")
         if secret and local is None:
@@ -465,6 +494,8 @@ class ModelRouter:
                 return [local], "", False
             if not cloud_open:
                 return [], "", False
+            if gemini is not None:
+                return [gemini], "", False
             if groq is not None:
                 return [groq], "", False
             if claude is not None:
@@ -482,6 +513,8 @@ class ModelRouter:
                 skip = view.reason
         elif claude is not None:
             chain.append(claude)
+        if gemini is not None:
+            chain.append(gemini)
         if groq is not None:
             chain.append(groq)
         if local is not None:
@@ -557,6 +590,9 @@ class ModelRouter:
         view = self._budget.peek()
         when = _when(view.available_at)
         limit = self._budget.limit
+        if skip_reason == "daily_budget":
+            follow = f"預計 {when} 隔天自動恢復。" if when else ""
+            return f"今天的大腦額度用完了，目前沒有其他模型可以接手。{follow}"  # noqa: RUF001
         if skip_reason == "budget":
             follow = f"Claude 預計 {when} 可以再用。" if when else ""
             return (
@@ -678,6 +714,19 @@ def choose_conversation_model(
         providers.append(RouteProvider("groq", label, adapter))
         measurement = adapter
         cloud_model = configured_cloud
+    gemini_key = env.get("SIRO_GEMINI_API_KEY")
+    if gemini_key:
+        from siro.adapters.models.openai_compatible import OpenAICompatibleAdapter
+
+        gemini_base = env.get("SIRO_GEMINI_BASE_URL") or DEFAULT_GEMINI_BASE_URL
+        gemini_model = env.get("SIRO_GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+        gemini_adapter = OpenAICompatibleAdapter(
+            base_url=gemini_base, api_key=gemini_key, model=gemini_model
+        )
+        providers.append(RouteProvider("gemini", f"gemini:{gemini_model}", gemini_adapter))
+        if measurement is None:
+            measurement = gemini_adapter
+            cloud_model = gemini_model
     claude_on = _flag(env, "SIRO_CLAUDE_ENABLED")
     if claude_on and claude_binary is not None and claude_binary.is_file():
         model_name = claude_model_name or env.get("SIRO_CLAUDE_MODEL") or "claude-haiku-5-5"
@@ -695,12 +744,17 @@ def choose_conversation_model(
     if len(providers) < 2 and not claude_only:
         return _legacy_choice(env)
     limit = _bounded_int(env, "SIRO_CLAUDE_BUDGET_CALLS", DEFAULT_BUDGET, 0, 200)
+    daily_limit: int | None = None
+    if env.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS"):
+        daily_limit = _bounded_int(env, "SIRO_CLAUDE_DAILY_BUDGET_CALLS", 30, 0, 1000)
     cooldown = _bounded_int(
         env, "SIRO_CLAUDE_RATE_LIMIT_COOLDOWN_SECONDS", DEFAULT_COOLDOWN_SECONDS, 0, 5 * 60 * 60
     )
     budget = None
     if any(item.kind == "claude" for item in providers):
-        budget = ClaudeBudget(data_dir / "claude-budget.json", limit=limit, clock=clock)
+        budget = ClaudeBudget(
+            data_dir / "claude-budget.json", limit=limit, daily_limit=daily_limit, clock=clock
+        )
     router = ModelRouter(
         tuple(providers),
         budget=budget,

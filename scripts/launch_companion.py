@@ -73,6 +73,9 @@ _ALLOWED_ENV_KEYS = frozenset(
         "SIRO_OPENAI_BASE_URL",
         "SIRO_OPENAI_MODEL",
         "SIRO_OPENAI_API_KEY",
+        "SIRO_GEMINI_BASE_URL",
+        "SIRO_GEMINI_MODEL",
+        "SIRO_GEMINI_API_KEY",
         "SIRO_OLLAMA_MODEL",
         "SIRO_OLLAMA_GPU_LAYERS",
         "SIRO_OLLAMA_KEEP_ALIVE",
@@ -87,6 +90,7 @@ _ALLOWED_ENV_KEYS = frozenset(
         "SIRO_MODEL_ROUTER",
         "SIRO_CHAT_ROUTE",
         "SIRO_CLAUDE_BUDGET_CALLS",
+        "SIRO_CLAUDE_DAILY_BUDGET_CALLS",
         "SIRO_CLAUDE_RATE_LIMIT_COOLDOWN_SECONDS",
         "SIRO_CLAUDE_TIMEOUT_SECONDS",
         "SIRO_CLAUDE_MODEL",
@@ -160,6 +164,7 @@ def main() -> None:
     load_host_env(root)
     if not (
         os.environ.get("SIRO_OLLAMA_MODEL")
+        or os.environ.get("SIRO_GEMINI_API_KEY")
         or (os.environ.get("SIRO_OPENAI_MODEL") and os.environ.get("SIRO_OPENAI_API_KEY"))
     ):
         raise SystemExit(
