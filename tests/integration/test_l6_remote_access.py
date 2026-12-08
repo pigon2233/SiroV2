@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -162,3 +164,29 @@ def test_configuration_validation() -> None:
 )
 def test_remote_detection(headers: list[tuple[bytes, bytes]], remote: bool) -> None:
     assert is_remote_request({"type": "http", "headers": headers}) is remote
+
+
+def test_launcher_loads_l6_remote_and_telegram_keys_from_env_local(tmp_path: Path) -> None:
+    import importlib.util
+
+    repo_root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "launch_companion_l6_check", repo_root / "scripts" / "launch_companion.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    (tmp_path / ".env.local").write_text(
+        "SIRO_REMOTE_PASSWORD=synthetic-long-passphrase\n"
+        "SIRO_REMOTE_ORIGINS=https://siro.tail1234.ts.net\n"
+        "SIRO_TELEGRAM_BOT_TOKEN=123456:synthetic-token\n"
+        "SIRO_TELEGRAM_ALLOWED_CHAT_IDS=111222333\n",
+        encoding="utf-8",
+    )
+    env: dict[str, str] = {}
+    module.load_host_env(tmp_path, env)
+    assert env["SIRO_REMOTE_PASSWORD"] == "synthetic-long-passphrase"
+    assert env["SIRO_REMOTE_ORIGINS"] == "https://siro.tail1234.ts.net"
+    assert env["SIRO_TELEGRAM_BOT_TOKEN"] == "123456:synthetic-token"
+    assert env["SIRO_TELEGRAM_ALLOWED_CHAT_IDS"] == "111222333"

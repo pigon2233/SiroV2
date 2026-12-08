@@ -114,6 +114,12 @@ _ALLOWED_ENV_KEYS = frozenset(
         "SIRO_GSV_REF_TEXT",
         "SIRO_GSV_VERSION",
         "SIRO_GSV_DEVICE",
+        "SIRO_REMOTE_PASSWORD",
+        "SIRO_REMOTE_ORIGINS",
+        "SIRO_TELEGRAM_BOT_TOKEN",
+        "SIRO_TELEGRAM_ALLOWED_CHAT_IDS",
+        "SIRO_GATEWAY_URL",
+        "SIRO_GATEWAY_PORT",
     }
 )
 
