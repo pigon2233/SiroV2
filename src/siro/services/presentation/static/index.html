@@ -2297,7 +2297,7 @@
       }
       function attentionMode() {
         const voice = document.querySelector("#voice-status")?.textContent || "";
-        if (/正在聆聽|免手動聆聽/.test(voice)) return "listening";
+        if (/正在聆聽/.test(voice)) return "listening";
         if (researchTools.size) return "research";
         if (currentTurn) return "thinking";
         return "idle";

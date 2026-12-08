@@ -7,7 +7,7 @@
   let reconnectTimer, reconnectAttempts = 0, pageClosing = false, online = false, detached = false;
   let submissionGeneration = 0, pendingSubmission, recorder, ttsAudio, ttsController;
   let ttsGeneration = 0, speechCancelled = false, liveSpeech, lastSpeech, speechStream = false;
-  let speechEnabled = true, listening = false, recognizing = false, speaking = false, lastError = "";
+  let speechEnabled = true, listening = false, activelyListening = false, recognizing = false, speaking = false, lastError = "";
   let replyGlanced = false;
   let openStream = null;
   const parkedAside = [];
@@ -43,6 +43,7 @@
   });
   const voiceStatus = makeStatus(text => {
     listening = /正在聆聽|免手動聆聽/.test(text);
+    activelyListening = /正在聆聽/.test(text);
     recognizing = /辨識中/.test(text);
     if (/無法使用麥克風|語音失敗|沒有辨識到|麥克風開關未確認|請先|沒聽清楚/.test(text)) lastError = text;
     else if (/辨識：|麥克風待命|麥克風已關閉|錄音與辨識已停止|免手動已關閉|直接說話/.test(text) && /麥克風|語音|辨識|聽清楚/.test(lastError)) lastError = "";
@@ -73,7 +74,7 @@
     postAttention(attentionMode());
   }
   function attentionMode() {
-    if (listening) return "listening";
+    if (activelyListening) return "listening";
     if (researchTools.size) return "research";
     if (recognizing || currentTurn || pendingSubmission || runningTools.size) return "thinking";
     return "idle";
@@ -1319,7 +1320,7 @@
         clearTimeout(capture.timer); stream.getTracks().forEach(track => track.stop());
         if (microphoneCapture === capture) microphoneCapture = undefined;
         setVoiceRecording(false);
-        listening = false; publishState();
+        listening = false; activelyListening = false; publishState();
         try { await transcribeRecording(chunks, epoch); }
         catch (error) { if (epoch === microphoneEpoch && !pageClosing) { voiceStatus.textContent = `語音失敗：${error.message}`; voiceStatus.className = "warn"; } }
       };
