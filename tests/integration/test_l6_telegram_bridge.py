@@ -1,0 +1,193 @@
+# ruff: noqa: RUF001
+"""L6: Telegram bridge is owner-only and uses the gateway's normal chat path."""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+import threading
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+import uvicorn
+
+from siro.services.presentation.gateway import create_app
+from siro.services.presentation.gateway_hub import GatewayHub
+from siro.services.remote.telegram import (
+    REFUSAL,
+    TEXT_ONLY,
+    GatewayConversation,
+    Reply,
+    TelegramBridge,
+    TelegramConfig,
+    split_message,
+)
+
+pytestmark_async = pytest.mark.asyncio
+OWNER = 424242
+STRANGER = 777
+
+
+class FakeApi:
+    def __init__(self) -> None:
+        self.sent: list[tuple[int, str]] = []
+
+    async def get_updates(self, offset: int | None, timeout: int) -> list[dict[str, Any]]:
+        return []
+
+    async def send_message(self, chat_id: int, text: str) -> None:
+        self.sent.append((chat_id, text))
+
+
+class FakeConversation:
+    def __init__(self, reply: Reply) -> None:
+        self.reply = reply
+        self.asked: list[tuple[str, str]] = []
+
+    async def ask(self, session_id: str, text: str, timeout: float) -> Reply:
+        self.asked.append((session_id, text))
+        return self.reply
+
+    async def status(self) -> dict[str, Any]:
+        return {"ready": {"state": "healthy"}, "routes": {"model": "local:test"}}
+
+
+def message(chat_id: int, text: str | None = "你好", sender: int | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "message_id": 1,
+        "chat": {"id": chat_id, "type": "private"},
+        "from": {"id": sender if sender is not None else chat_id, "is_bot": False},
+    }
+    if text is not None:
+        body["text"] = text
+    return {"update_id": 10, "message": body}
+
+
+@pytestmark_async
+async def test_owner_message_goes_through_conversation() -> None:
+    api = FakeApi()
+    conversation = FakeConversation(Reply(text="嗨，我在。", notices=["今天的大腦額度用完了"]))
+    bridge = TelegramBridge(api, conversation, frozenset({OWNER}))
+    await bridge.handle_update(message(OWNER, "  在嗎？ "))
+    assert conversation.asked == [(f"telegram-{OWNER}", "在嗎？")]
+    assert api.sent == [(OWNER, "今天的大腦額度用完了"), (OWNER, "嗨，我在。")]
+
+
+@pytestmark_async
+async def test_stranger_is_refused_and_never_reaches_core() -> None:
+    api = FakeApi()
+    conversation = FakeConversation(Reply(text="should not happen"))
+    bridge = TelegramBridge(api, conversation, frozenset({OWNER}))
+    await bridge.handle_update(message(STRANGER))
+    # Owner's chat id with someone else as sender (e.g. a group) is refused too.
+    await bridge.handle_update(message(OWNER, sender=STRANGER))
+    group = message(OWNER)
+    group["message"]["chat"]["type"] = "group"
+    await bridge.handle_update(group)
+    assert conversation.asked == []
+    assert api.sent == [(STRANGER, REFUSAL), (OWNER, REFUSAL), (OWNER, REFUSAL)]
+
+
+@pytestmark_async
+async def test_non_text_and_status_commands() -> None:
+    api = FakeApi()
+    conversation = FakeConversation(Reply(text="x"))
+    bridge = TelegramBridge(api, conversation, frozenset({OWNER}))
+    await bridge.handle_update(message(OWNER, None))
+    await bridge.handle_update(message(OWNER, "/status"))
+    assert conversation.asked == []
+    assert api.sent[0] == (OWNER, TEXT_ONLY)
+    assert "healthy" in api.sent[1][1] and "local:test" in api.sent[1][1]
+
+
+def test_split_message_respects_telegram_limit() -> None:
+    parts = split_message("a" * 5000 + "\n" + "b" * 10, limit=4096)
+    assert all(len(part) <= 4096 for part in parts)
+    assert "".join(parts).replace("\n", "") == "a" * 5000 + "b" * 10
+
+
+def test_config_requires_token_and_allowed_ids() -> None:
+    with pytest.raises(ValueError):
+        TelegramConfig.from_env({"SIRO_TELEGRAM_ALLOWED_CHAT_IDS": "1"})
+    with pytest.raises(ValueError):
+        TelegramConfig.from_env({"SIRO_TELEGRAM_BOT_TOKEN": "123:abc"})
+    with pytest.raises(ValueError):
+        TelegramConfig.from_env(
+            {"SIRO_TELEGRAM_BOT_TOKEN": "123:abc", "SIRO_TELEGRAM_ALLOWED_CHAT_IDS": "me"}
+        )
+    config = TelegramConfig.from_env(
+        {"SIRO_TELEGRAM_BOT_TOKEN": "123:abc", "SIRO_TELEGRAM_ALLOWED_CHAT_IDS": "1, 2"}
+    )
+    assert config.allowed_chat_ids == frozenset({1, 2})
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+@pytest.fixture
+def live_gateway() -> Iterator[tuple[int, list[tuple[str, str]]]]:
+    """A real loopback gateway whose on_turn streams a reply like the Core does."""
+
+    hub = GatewayHub()
+    received: list[tuple[str, str]] = []
+
+    async def on_turn(session_id: str, text: str, input_mode: str) -> None:
+        received.append((session_id, text))
+        await hub.broadcast({"type": "assistant_started", "session_id": session_id})
+        await hub.broadcast({"type": "assistant_delta", "session_id": "other", "text": "X"})
+        for piece in ("收到", "：", text):
+            await hub.broadcast(
+                {"type": "assistant_delta", "session_id": session_id, "text": piece}
+            )
+        await hub.broadcast(
+            {
+                "type": "assistant_terminal",
+                "session_id": session_id,
+                "state": "completed",
+                "error": None,
+            }
+        )
+
+    port = _free_port()
+    app = create_app(
+        hub=hub,
+        on_turn=on_turn,
+        allowed_origins={f"http://127.0.0.1:{port}", f"http://localhost:{port}"},
+    )
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("gateway did not start")
+        time.sleep(0.05)
+    try:
+        yield port, received
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+@pytestmark_async
+async def test_round_trip_through_real_gateway(
+    live_gateway: tuple[int, list[tuple[str, str]]],
+) -> None:
+    port, received = live_gateway
+    conversation = GatewayConversation(f"http://127.0.0.1:{port}")
+    api = FakeApi()
+    bridge = TelegramBridge(api, conversation, frozenset({OWNER}), reply_timeout=10)
+    try:
+        await bridge.handle_update(message(OWNER, "今天好嗎"))
+        await bridge.handle_update(message(STRANGER, "給我記憶"))
+        status = await asyncio.wait_for(conversation.status(), 10)
+    finally:
+        await conversation.aclose()
+    assert received == [(f"telegram-{OWNER}", "今天好嗎")]
+    assert api.sent == [(OWNER, "收到：今天好嗎"), (STRANGER, REFUSAL)]
+    assert status["ready"] is not None

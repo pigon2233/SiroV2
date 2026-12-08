@@ -696,3 +696,7 @@ source gate只授權讀，寫入另需既有Policy的序列化lease；取消等�
 Claude 次數以滾動 5 小時窗口計，預設 10 次，存在資料目錄 `claude-budget.json`，重開機不歸零。用完、紀錄讀不到或 CLI 限流就改走下一家，並在 `routes.model_actual`、`model_notice`、`claude_available_at` 與 `assistant_route_notice` 告訴主人何時可以再用。提示的隱私跟這一輪走：閒聊維持 `local_only`，推理才是 `cloud_allowed`，所以本機限定的記憶不會跟著推理送出；兩邊的近期對話也不會混在同一條隱私紀錄裡。這是既有分軌，不是新的外送許可。
 
 不改電腦控制路徑。`claude.ask` 仍是工具，不是這次的對話腦。回退是把 `SIRO_MODEL_ROUTER` 設回 0。
+
+## D82 / 2026-12-08 / L6 遠端入口：閘道仍只綁 loopback，代理進來的請求要登入
+
+計劃書 L6 要從手機開網頁、用 Telegram 聊天。閘道維持只綁 `127.0.0.1`，由 `tailscale serve` 轉送（不開 Funnel、不開公網）。帶轉送標頭或 tailnet Host 的請求視為遠端：沒設 `SIRO_REMOTE_PASSWORD`＋`SIRO_REMOTE_ORIGINS` 時一律 403；設定後要先密碼登入，拿到 HttpOnly／Secure／SameSite=Strict cookie，才能看頁面、API 與 WS。本機 loopback 的既有信任不變。Telegram 轉接是獨立程序、閘道的普通客戶端，只認允許清單內的私訊 chat id，不碰 Core。交接與驗收狀態：[collaboration/L6-remote-access.md](collaboration/L6-remote-access.md)。

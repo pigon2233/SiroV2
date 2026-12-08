@@ -203,6 +203,7 @@ from siro.services.presentation.gateway_schemas import (
 from siro.services.presentation.gateway_schemas import (
     WorkContextSharedInput as WorkContextSharedInput,
 )
+from siro.services.presentation.remote_access import RemoteAccess, RemoteAccessMiddleware
 from siro.services.presentation.routes_audio import register_audio_routes
 from siro.services.presentation.routes_memory_curation import register_memory_curation_routes
 from siro.services.presentation.system_stats import read_system_stats
@@ -439,12 +440,15 @@ def create_app(
     evolve_router: APIRouter | None = None,
     agenda_router: APIRouter | None = None,
     brain_router: APIRouter | None = None,
+    remote_access: RemoteAccess | None = None,
 ) -> FastAPI:
     if (vrm_dist is None) != (vrm_model is None):
         raise ValueError("vrm_dist and vrm_model must be configured together")
     if esp32_relay_token is not None and len(esp32_relay_token) < 32:
         raise ValueError("ESP32 relay token must contain at least 32 characters")
     allowed = allowed_origins or {"http://127.0.0.1:8000", "http://localhost:8000"}
+    if remote_access is not None:
+        allowed = set(allowed) | set(remote_access.origins)
     gateway_state = state or GatewayState()
     gateway_hub = hub or GatewayHub()
     session_tokens = tokens or SessionTokens()
@@ -564,6 +568,8 @@ def create_app(
     app.state.body_transport = renderer_transport
 
     app.add_middleware(_UncachedImprovementResponses)
+    # Outermost: tailnet visitors proxied by `tailscale serve` must log in first (L6).
+    app.add_middleware(RemoteAccessMiddleware, remote_access=remote_access)
 
     def require_origin(origin: str | None) -> None:
         if origin not in allowed:
@@ -3155,6 +3161,7 @@ def _run_gateway(
             evolve_router=evolve_router_from_env(),
             agenda_router=agenda_router_for(agenda) if agenda is not None else None,
             brain_router=brain_service.build_router(brain_service.current()),
+            remote_access=RemoteAccess.from_env(os.environ),
         ),
         host="127.0.0.1",
         port=port,

@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-08 — L6 遠端入口：Telegram、Tailscale 網頁登入、SSH（PARTIAL，等真機驗收）
+
+- 新增遠端登入中介層（`remote_access.py`，代理請求需密碼登入，未設定一律 403）、Telegram 轉接器（`services/remote/telegram.py`，只認主人私訊，經閘道同一條聊天路徑）、`scripts/setup-remote-access`（預設只印指令）、sshd 只用金鑰的 drop-in 與 Telegram user unit 範本。決策 D82。
+- 驗證：L6 測試 21 passed（含真 uvicorn 閘道 HTTP＋WS 來回）；全套 3832 passed／14 failed／10 skipped，14 個失敗在 L6 前的 `901b2ba` 同樣重現，屬既有問題；`ruff`／`mypy src` 通過。
+- 未做：真 Telegram、Tailscale、SSH 三條驗收需你放 token／設存取規則後實測。詳 [collaboration/L6-remote-access.md](collaboration/L6-remote-access.md)。LOCAL_ONLY／NOT PUSHED。
+
 ## 2026-12-08 — SIRO v3 語音整合（GPT-SoVITS v2ProPlus）與痛點 2／3／4 收斂
 
 - **SIRO v3 語音（`3735b68`）**：新增常駐推論 worker `scripts/gsv_tts_worker.py`（關閉 `CUDAGraph=0`、內建繁轉簡 `opencc t2s` 與跨 WSL→Windows 路徑轉換）與 `src/siro/services/audio/gsv_tts.py`（`GsvLocalTTS`、`gsv_from_env`）。`gateway.py` 支援 `SIRO_TTS_ENGINE=gsv`（自動備援 `GSV → MeloTTS → Qwen/Kokoro/Edge`），`launch_companion.py` 白名單新增 `SIRO_GSV_*`；本機 `~/.local/bin/siro-companion-vrm` 已啟用 `SIRO_TTS_ENGINE=gsv` 與 `SIRO_OLLAMA_GPU_LAYERS=42`（備份於 `.bak-before-gsv-v3`）。

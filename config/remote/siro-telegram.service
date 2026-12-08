@@ -1,0 +1,21 @@
+# L6 Telegram bridge (systemd --user). Copy to ~/.config/systemd/user/ and replace
+# __SIRO_ROOT__ with the deploy root holding `current` (SIRO_LAPTOP_ROOT, default ~/siro).
+# Secrets (SIRO_TELEGRAM_BOT_TOKEN, SIRO_TELEGRAM_ALLOWED_CHAT_IDS) stay in .env.local.
+[Unit]
+Description=SIRO Telegram bridge (owner-only remote chat)
+After=siro-gateway.service network-online.target
+Wants=network-online.target
+PartOf=siro-gateway.service
+
+[Service]
+Type=simple
+WorkingDirectory=__SIRO_ROOT__/current
+Environment=SIRO_HOST=laptop
+ExecStart=__SIRO_ROOT__/current/.venv/bin/python __SIRO_ROOT__/current/scripts/launch_telegram.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

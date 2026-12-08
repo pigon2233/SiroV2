@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# L6: print (default) or apply the laptop's remote-entry setup: Tailscale HTTPS proxy
+# to the loopback gateway, key-only SSH reachable only over the tailnet, and the
+# Telegram bridge user service. Nothing here opens a public port.
+#
+#   scripts/setup-remote-access            # print the commands, change nothing
+#   scripts/setup-remote-access --apply    # run them (needs sudo for SSH/ufw)
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+port="${SIRO_GATEWAY_PORT:-8000}"
+deploy_root="${SIRO_LAPTOP_ROOT:-$HOME/siro}"
+apply=0
+[[ "${1:-}" == "--apply" ]] && apply=1
+
+run() {
+  printf '+ %s\n' "$*"
+  if (( apply )); then "$@"; fi
+}
+
+echo "# 1) Web: tailnet-only HTTPS -> loopback gateway (no Funnel, no public port)"
+run tailscale serve --bg --https=443 "http://127.0.0.1:${port}"
+echo "#    Then in .env.local (never in Git):"
+echo "#      SIRO_REMOTE_ORIGINS=https://<machine>.<tailnet>.ts.net"
+echo "#      SIRO_REMOTE_PASSWORD=<at least 12 characters>"
+echo "#    and restart: systemctl --user restart siro-gateway"
+
+echo "# 2) SSH: key-only, reachable only on tailscale0"
+run sudo install -m 0644 "$root/config/remote/sshd-siro.conf" /etc/ssh/sshd_config.d/50-siro.conf
+run sudo sshd -t
+run sudo systemctl reload ssh
+run sudo ufw allow in on tailscale0 to any port 22 proto tcp
+run sudo ufw deny 22/tcp
+echo "#    From Windows first: ssh-copy-id (or append your public key to ~/.ssh/authorized_keys)"
+
+echo "# 3) Telegram bridge (needs SIRO_TELEGRAM_BOT_TOKEN and SIRO_TELEGRAM_ALLOWED_CHAT_IDS)"
+unit_dir="$HOME/.config/systemd/user"
+if (( apply )); then
+  mkdir -p "$unit_dir"
+  sed "s#__SIRO_ROOT__#${deploy_root}#g" "$root/config/remote/siro-telegram.service" \
+    > "$unit_dir/siro-telegram.service"
+fi
+echo "+ sed s#__SIRO_ROOT__#${deploy_root}#g config/remote/siro-telegram.service > $unit_dir/siro-telegram.service"
+run systemctl --user daemon-reload
+run systemctl --user enable --now siro-telegram.service
