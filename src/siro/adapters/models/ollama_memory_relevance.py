@@ -279,7 +279,7 @@ class OllamaMemoryRelevance:
                                 else {"num_gpu": layers}
                             ),
                         },
-                        "keep_alive": ollama_options.keep_alive(default="5m"),
+                        "keep_alive": ollama_options.keep_alive(),
                     },
                 )
                 response.raise_for_status()

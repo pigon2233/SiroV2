@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import time
 from collections.abc import AsyncIterator
 from typing import cast
 
+from siro.adapters.models import ollama_options
 from siro.adapters.models.http import (
     HttpxStreamingTransport,
     JsonTransport,
@@ -77,8 +77,8 @@ class OllamaAdapter:
         configured = (
             keep_alive if keep_alive is not None else os.environ.get("SIRO_OLLAMA_KEEP_ALIVE")
         )
-        if configured is not None and not re.fullmatch(r"-?\d+|\d+[smh]", configured):
-            raise ValueError("keep_alive must be seconds or a duration such as 30m")
+        if configured is not None:
+            ollama_options.validate_keep_alive(configured)
         self._keep_alive = configured or None
         # Layers kept on the GPU; unset lets Ollama decide. On the 8 GB card 42 of gemma4:e4b's
         # layers measured 3.4 GB instead of 4.6 GB at 45 instead of 53 tok/s (same weights).

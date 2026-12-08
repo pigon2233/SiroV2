@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from siro.adapters.models import ollama_options
 from siro.ports.embeddings import EmbeddingProfile, RetrievalUnavailable, normalized
 
 
@@ -68,16 +69,21 @@ class OllamaEmbedder:
                 transport=self._transport,
             ) as client:
                 await self._verify(client)
-                response = await client.post(
-                    f"{self._url}/api/embed",
-                    json={
-                        "model": self.profile.model,
-                        "input": inputs,
-                        "truncate": False,
-                        "dimensions": self.profile.dimensions,
-                        "keep_alive": "5m",
-                    },
+                embed_payload: dict[str, object] = {
+                    "model": self.profile.model,
+                    "input": inputs,
+                    "truncate": False,
+                    "dimensions": self.profile.dimensions,
+                    "keep_alive": ollama_options.keep_alive(
+                        None, default="5m", override="SIRO_OLLAMA_EMBED_KEEP_ALIVE"
+                    ),
+                }
+                layers = ollama_options.gpu_layers(
+                    None, self.profile.model, override="SIRO_OLLAMA_EMBED_GPU_LAYERS"
                 )
+                if layers is not None:
+                    embed_payload["options"] = {"num_gpu": layers}
+                response = await client.post(f"{self._url}/api/embed", json=embed_payload)
                 response.raise_for_status()
                 body = response.json()
                 vectors = body["embeddings"]
