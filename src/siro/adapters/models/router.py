@@ -10,7 +10,9 @@ same 8GB GPU the 4B model already shares with speech, and it would add a
 round trip before every reply. Keywords, length, privacy and tool history are
 enough to keep small talk local and send coding, planning and tool
 continuations upward. Ambiguous text stays local so Claude's budget is not
-spent on companionship.
+spent on companionship. `SIRO_CHAT_ROUTE=claude` opts out of that: ordinary chat
+also takes the Claude-first chain, so the logged-in CLI is the main brain and can
+call SIRO tools; empty and sensitive text still stay local.
 """
 
 from __future__ import annotations
@@ -48,7 +50,7 @@ DEFAULT_COOLDOWN_SECONDS = 900
 LOCAL_CALL_MAX_TOKENS = 512
 _LONG_TEXT = 480
 TaskKind = Literal["local", "chat", "reason"]
-ChatRoute = Literal["local", "groq"]
+ChatRoute = Literal["local", "groq", "claude"]
 BudgetReason = Literal["ok", "budget", "daily_budget", "rate_limit", "unreadable", "disabled"]
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
@@ -94,7 +96,9 @@ def chat_route(env: Mapping[str, str]) -> ChatRoute:
         return "local"
     if value == "groq":
         return "groq"
-    raise ValueError("SIRO_CHAT_ROUTE must be local or groq")
+    if value == "claude":
+        return "claude"
+    raise ValueError("SIRO_CHAT_ROUTE must be local, groq or claude")
 
 
 def _bounded_int(env: Mapping[str, str], name: str, default: int, low: int, high: int) -> int:
@@ -359,8 +363,8 @@ class ModelRouter:
         clock: Callable[[], datetime] | None = None,
         chat_route: ChatRoute = "local",
     ) -> None:
-        if chat_route not in {"local", "groq"}:
-            raise ValueError("chat_route must be local or groq")
+        if chat_route not in {"local", "groq", "claude"}:
+            raise ValueError("chat_route must be local, groq or claude")
         if not providers:
             raise ValueError("at least one routed provider is required")
         if len({item.kind for item in providers}) != len(providers):
@@ -388,7 +392,7 @@ class ModelRouter:
         kind = classify_user_text(text)
         if kind == "local":
             return Privacy.LOCAL_ONLY
-        if kind == "chat" and not self._chat_to_groq():
+        if kind == "chat" and not (self._chat_to_groq() or self._chat_to_claude()):
             return Privacy.LOCAL_ONLY
         return Privacy.CLOUD_ALLOWED
 
@@ -407,6 +411,13 @@ class ModelRouter:
         if self._chat_route != "groq" or "groq" not in self._by_kind:
             return False
         return self._groq_until is None or self._clock() >= self._groq_until
+
+    def _chat_to_claude(self) -> bool:
+        """`SIRO_CHAT_ROUTE=claude`: ordinary chat takes the Claude-first chain (main brain).
+
+        The prompt is cloud-safe like any reasoning turn; local_only memories stay out.
+        """
+        return self._chat_route == "claude" and "claude" in self._by_kind
 
     def claude_available_at(self) -> str | None:
         if self._budget is None:
@@ -489,6 +500,8 @@ class ModelRouter:
         if decision == "chat" and cloud_open and self._chat_to_groq() and groq is not None:
             # Chat never reserves Claude budget: Groq first, local as the fallback.
             return [groq] if local is None else [groq, local], "", False
+        if decision == "chat" and cloud_open and self._chat_to_claude():
+            decision = "reason"  # Claude first, then the cloud tiers, then local
         if decision != "reason" or not cloud_open:
             if local is not None:
                 return [local], "", False

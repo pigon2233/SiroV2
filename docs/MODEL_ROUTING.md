@@ -18,8 +18,9 @@ SIRO_CLAUDE_BUDGET_CALLS=10
 SIRO_CHAT_ROUTE=groq
 ```
 
-`SIRO_CHAT_ROUTE` 決定一般閒聊走哪裡：`local`（預設，維持原本只用本機）或 `groq`
-（先 Groq，失敗再本機）。其他值會在啟動時報錯。Groq 模型沿用
+`SIRO_CHAT_ROUTE` 決定一般閒聊走哪裡：`local`（預設，維持原本只用本機）、`groq`
+（先 Groq，失敗再本機）或 `claude`（D83：Claude 當主腦，一般請求也先 Claude、再 Gemini／Groq、
+最後本機）。其他值會在啟動時報錯。Groq 模型沿用
 `openai/gpt-oss-20b`，因為啟動器的 token 預算只驗證過這個模型；換更大的模型要另外處理
 `SIRO_CONTEXT_TOKEN_BUDGET_ENABLED` 與 tokenizer。
 
@@ -45,6 +46,11 @@ Claude 用這台電腦已經登入的 `claude` 指令，不另存 API 金鑰。�
   `groq` 時先 Groq、再本機，提示改成 `cloud_allowed`。閒聊從不排 Claude，也不扣 Claude 額度。
   Groq 回 429 時這句改用本機並顯示一句提示；每日額度用完（或限流沒寫恢復時間）後，
   冷卻期間閒聊直接走本機，不會每句先打一次 Groq。其他錯誤（逾時、5xx）只退回本機。
+- `SIRO_CHAT_ROUTE=claude`（D83，筆電預設）：一般閒聊與日常請求也走下一條的 Claude 優先順序，
+  每輪扣 Claude 額度（工具續答再扣），所以 `laptop.env` 把額度放寬為 5 小時 120 次、每日 400 次。
+  提示是 `cloud_allowed`，本機限定的記憶不放進去；不做 Groq 那條「叫出本機記憶就整輪留本機」的分流，
+  與推理輪相同。空白、敏感字樣與 ≤512 token 的內部短呼叫仍只用本機（沒有本機模型時走 Gemini／Groq）。
+  額度用完、限流或 CLI 失敗會依序退回 Gemini／Groq／本機並顯示提示。
 - 寫程式、規劃、除錯、很長的題目，或這輪已經在呼叫工具：Claude，還有額度就用；
   否則 Groq；再不行才本機。
 - 雲端開關關掉之後，有本機就全部留在本機。

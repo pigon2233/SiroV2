@@ -392,8 +392,9 @@ def _three(
 def test_chat_route_flag_is_validated(tmp_path: Path) -> None:
     assert chat_route({}) == "local"
     assert chat_route({"SIRO_CHAT_ROUTE": "groq"}) == "groq"
+    assert chat_route({"SIRO_CHAT_ROUTE": "claude"}) == "claude"
     with pytest.raises(ValueError, match="SIRO_CHAT_ROUTE"):
-        chat_route({"SIRO_CHAT_ROUTE": "claude"})
+        chat_route({"SIRO_CHAT_ROUTE": "gemini"})
     with pytest.raises(ValueError, match="SIRO_CHAT_ROUTE"):
         choose_conversation_model(
             {"SIRO_MODEL_ROUTER": "1", "SIRO_CHAT_ROUTE": "GROQ"}, data_dir=tmp_path
@@ -425,6 +426,46 @@ def test_chat_goes_to_groq_then_local_and_never_claude(tmp_path: Path) -> None:
     assert claude.calls == 0
     # Reasoning keeps the Claude-first order.
     assert _collect(router, _request("幫我寫一個 python 函式"))[-2].text == "claude"
+
+
+def test_chat_route_claude_makes_claude_the_main_brain(tmp_path: Path) -> None:
+    budget = ClaudeBudget(tmp_path / "budget.json", limit=3)
+    claude, groq, local = Script("claude"), Script("groq"), Script("local")
+    router = _three(local, groq, claude, budget, chat_route="claude")
+    assert router.turn_privacy("幫我看一下磁碟空間") is Privacy.CLOUD_ALLOWED
+    assert _collect(router, _request("幫我看一下磁碟空間"))[-2].text == "claude"
+    assert budget.peek().remaining == 2
+    chain, _skip, reserved = asyncio.run(router._chain("chat", True, False))
+    assert [item.kind for item in chain] == ["claude", "groq", "local"]
+    assert reserved is True
+    # Groq-bound chat bookkeeping (local-memory diversion) is not used for Claude.
+    assert router.chat_turn_to_groq("今天過得怎麼樣") is False
+    # Sensitive text, short internal calls and local_only turns never leave the machine.
+    assert router.turn_privacy("我的密碼是 hunter2") is Privacy.LOCAL_ONLY
+    _collect(router, _request("我的密碼是 hunter2"))
+    _collect(router, _request("今天過得怎麼樣", tokens=512))
+    _collect(router, _request("今天過得怎麼樣", privacy=Privacy.LOCAL_ONLY))
+    assert local.calls == 3
+    assert claude.calls == 1
+
+
+def test_chat_route_claude_falls_back_when_budget_is_spent(tmp_path: Path) -> None:
+    budget = ClaudeBudget(tmp_path / "budget.json", limit=1)
+    claude, groq, local = Script("claude"), Script("groq"), Script("local")
+    router = _three(local, groq, claude, budget, chat_route="claude")
+    assert _collect(router, _request("你好"))[-2].text == "claude"
+    assert _collect(router, _request("你好"))[-2].text == "groq"
+    assert claude.calls == 1
+
+
+def test_chat_route_claude_without_claude_keeps_chat_local(tmp_path: Path) -> None:
+    groq, local = Script("groq"), Script("local")
+    router = ModelRouter(
+        (RouteProvider("local", "ollama:q", local), RouteProvider("groq", "groq:oss", groq)),
+        chat_route="claude",
+    )
+    assert router.turn_privacy("你好") is Privacy.LOCAL_ONLY
+    assert _collect(router, _request("你好"))[-2].text == "local"
 
 
 def test_chat_turn_to_groq_marks_only_groq_bound_chat(tmp_path: Path) -> None:
@@ -507,3 +548,18 @@ def test_groq_429_falls_back_locally_and_cools_down_chat(tmp_path: Path) -> None
     now["at"] += timedelta(seconds=21)
     _collect(short, _request("你好"))
     assert minute.calls == 2
+
+
+def test_claude_system_prompt_lets_the_main_brain_act() -> None:
+    from siro.adapters.models.claude_cli import _system_prompt
+
+    schema = {"type": "object", "properties": {}, "additionalProperties": False}
+    plain = _system_prompt(_request("你好"))
+    assert "不要修改檔案" not in plain
+    assert "brain.task" not in plain
+    tools = (ToolDefinition("computer.execute", "run", schema),)
+    no_brain = _system_prompt(ModelRequest("x", "g", Privacy.CLOUD_ALLOWED, tools=tools))
+    assert "直接去做" in no_brain and "brain.task" not in no_brain
+    with_brain = (*tools, ToolDefinition("brain.task", "delegate", schema))
+    prompt = _system_prompt(ModelRequest("x", "g", Privacy.CLOUD_ALLOWED, tools=with_brain))
+    assert "用 brain.task" in prompt

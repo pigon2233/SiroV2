@@ -137,10 +137,19 @@ def _system_prompt(request: ModelRequest) -> str:
     base = (
         "你是 SIRO。用繁體中文直接回答主人。"
         "需要推理時先把步驟想清楚，再給可以執行的答案。"  # noqa: RUF001
-        "不要聲稱已經做了你沒有做的事，也不要修改檔案。"  # noqa: RUF001
+        "不要聲稱已經做了你沒有做的事。"
     )
+    # Owner policy still gates every SIRO tool call; this CLI has no tools of its own.
+    # The old "never modify files" line made the main brain refuse owner requests that a
+    # tool (brain.task) is offered for, and ask for permission it already had.
     if not request.tools:
         return base
+    action = (
+        "主人要你動手做的事（寫檔、改檔、執行腳本、多步驟工作）就用下面的工具直接去做，"  # noqa: RUF001
+        "不要只說做不到，也不要先反問要不要做。"  # noqa: RUF001
+    )
+    if any(tool.name == "brain.task" for tool in request.tools):
+        action += "需要寫檔、改檔或多步驟時用 brain.task。"
     offered = [
         {
             "name": tool.name,
@@ -151,6 +160,7 @@ def _system_prompt(request: ModelRequest) -> str:
     ]
     return (
         base
+        + action
         + " 若需要工具，只回一個 JSON 物件，不要加說明："  # noqa: RUF001
         + '{"tool_calls":[{"name":"工具名稱","arguments":{}}]}。'
         + "工具名稱必須是下面其中一個。不需要工具就直接用文字回答。可用工具："  # noqa: RUF001

@@ -1,5 +1,10 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-09 — 筆電改以 Claude CLI 為主腦（D83，PARTIAL，待 sudo 部署）
+
+- 查明「只會聊天」：線上一般請求由 Groq `gpt-oss-20b` 回答，`brain.task` 可用但從未被叫過；Claude 只在寫程式／規劃字樣才排入。新增 `SIRO_CHAT_ROUTE=claude`（router）、Claude 提示不再禁止寫檔並要求直接用工具／`brain.task`，`laptop.env` 改用它並放寬額度。
+- 驗證：router／隱私／brain chat 測試通過，ruff／mypy 通過；隔離閘道真 Claude 實測查磁碟、寫腳本並執行（經 `brain.task`）、上網查版本皆成功。未部署到 `siro` 線上服務。詳 [collaboration/LAPTOP-CLAUDE-BRAIN-20261209.md](collaboration/LAPTOP-CLAUDE-BRAIN-20261209.md)。LOCAL_ONLY／NOT PUSHED。
+
 ## 2026-12-08 — L6 遠端入口：Telegram、Tailscale 網頁登入、SSH（PARTIAL，等真機驗收）
 
 - 新增遠端登入中介層（`remote_access.py`，代理請求需密碼登入，未設定一律 403）、Telegram 轉接器（`services/remote/telegram.py`，只認主人私訊，經閘道同一條聊天路徑）、`scripts/setup-remote-access`（預設只印指令）、sshd 只用金鑰的 drop-in 與 Telegram user unit 範本。決策 D82。

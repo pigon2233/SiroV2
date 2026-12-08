@@ -700,3 +700,18 @@ Claude 次數以滾動 5 小時窗口計，預設 10 次，存在資料目錄 `c
 ## D82 / 2026-12-08 / L6 遠端入口：閘道仍只綁 loopback，代理進來的請求要登入
 
 計劃書 L6 要從手機開網頁、用 Telegram 聊天。閘道維持只綁 `127.0.0.1`，由 `tailscale serve` 轉送（不開 Funnel、不開公網）。帶轉送標頭或 tailnet Host 的請求視為遠端：沒設 `SIRO_REMOTE_PASSWORD`＋`SIRO_REMOTE_ORIGINS` 時一律 403；設定後要先密碼登入，拿到 HttpOnly／Secure／SameSite=Strict cookie，才能看頁面、API 與 WS。本機 loopback 的既有信任不變。Telegram 轉接是獨立程序、閘道的普通客戶端，只認允許清單內的私訊 chat id，不碰 Core。交接與驗收狀態：[collaboration/L6-remote-access.md](collaboration/L6-remote-access.md)。
+
+## D83 / 2026-12-09 / 筆電以 Claude CLI 為主腦（`SIRO_CHAT_ROUTE=claude`）
+
+主人回報筆電上的 SIRO「只會聊天」。實查（2026-12-09）：線上 `routes.model=cloud:router`（沒有本機 provider），
+一般請求被分類成閒聊、由 Groq `gpt-oss-20b` 回答；`brain.task` 在工具清單且可用，但 `last_run=null`，從沒被叫過；
+Claude 只在寫程式／規劃字樣時才排入。`SIRO_BRAIN_CHAT=claude` 不能拿來當主腦：那條路徑以 `--tools ""`、
+`--max-turns 1` 只產生文字，並丟掉 `request.tools`，開了反而完全不會叫工具。
+
+決定：router 新增 `SIRO_CHAT_ROUTE=claude`，一般請求走既有的 Claude 優先鏈（Claude→Gemini→Groq→本機），
+Claude 透過既有 JSON 工具協定呼叫 SIRO 工具，仍由 Policy／orchestrator 執行。敏感、空白與內部短呼叫維持本機。
+`ClaudeCliModel` 系統提示刪掉「不要修改檔案」（CLI 本身沒有工具，這句只會讓主腦拒絕主人要求並反問），
+改為有工具時直接用工具、需要寫檔或多步驟時用 `brain.task`。`laptop.env` 設 `SIRO_CHAT_ROUTE=claude`、
+額度放寬到 5 小時 120 次／每日 400 次（實測每輪約 2 次）。預設值（`local`）與其他主機不變。
+回退：`SIRO_CHAT_ROUTE=local` 或 `groq`。代價：每輪多一次 Claude CLI 冷啟動（實測閒聊整輪約 2–3 秒）。
+
