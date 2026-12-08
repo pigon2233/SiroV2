@@ -8,21 +8,18 @@ import logging
 import os
 import re
 import secrets
-import time
-from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-import httpx
 from fastapi import (
     APIRouter,
     FastAPI,
@@ -33,10 +30,8 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from siro.adapters.body.assets import verified_vrm_model
 from siro.adapters.body.web import WebSocketBodyTransport
@@ -93,13 +88,12 @@ from siro.services.audio.protocol import (
     AudioRingBuffer,
     PlaybackOwnership,
 )
-from siro.services.audio.stt import SpeechToText, Transcript
+from siro.services.audio.stt import SpeechToText
 from siro.services.audio.tts import (
     EdgeNeuralTTS,
     KokoroLocalTTS,
     QwenReferenceTTS,
     QwenVoiceProfile,
-    plan_speech,
 )
 from siro.services.computer_use import tool as computer_tool
 from siro.services.computer_use.http import router_from_env as computer_router_from_env
@@ -121,6 +115,95 @@ from siro.services.presentation.desktop_settings import (
     load_desktop_settings,
     save_desktop_settings,
 )
+from siro.services.presentation.gateway_hub import (
+    _RUN_PROGRESS_EVENTS as _RUN_PROGRESS_EVENTS,
+)
+from siro.services.presentation.gateway_hub import (
+    ClientChannel as ClientChannel,
+)
+from siro.services.presentation.gateway_hub import (
+    Esp32HttpEventHandler as Esp32HttpEventHandler,
+)
+from siro.services.presentation.gateway_hub import (
+    GatewayHub as GatewayHub,
+)
+from siro.services.presentation.gateway_hub import (
+    GatewayState as GatewayState,
+)
+from siro.services.presentation.gateway_hub import (
+    JsonSocket as JsonSocket,
+)
+from siro.services.presentation.gateway_hub import (
+    SessionTokens as SessionTokens,
+)
+from siro.services.presentation.gateway_hub import (
+    SpeechSynthesizer as SpeechSynthesizer,
+)
+from siro.services.presentation.gateway_hub import (
+    _UncachedImprovementResponses as _UncachedImprovementResponses,
+)
+from siro.services.presentation.gateway_schemas import (
+    CancelInput as CancelInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    CurationModeBody as CurationModeBody,
+)
+from siro.services.presentation.gateway_schemas import (
+    DesktopPositionInput as DesktopPositionInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    DesktopSettingsInput as DesktopSettingsInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    GoalPathsInput as GoalPathsInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    GoalRevisionInput as GoalRevisionInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    KillSwitchInput as KillSwitchInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    MemoryConfirmBody as MemoryConfirmBody,
+)
+from siro.services.presentation.gateway_schemas import (
+    MemoryCorrectionInput as MemoryCorrectionInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    SelfActivityPauseInput as SelfActivityPauseInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    SkillActivationInput as SkillActivationInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    SkillCandidateInput as SkillCandidateInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    SkillInstallInput as SkillInstallInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    SpeechInput as SpeechInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    SpeechPlanInput as SpeechPlanInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    ToolApprovalInput as ToolApprovalInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    TurnInput as TurnInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    WorkContextAppInput as WorkContextAppInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    WorkContextScopeInput as WorkContextScopeInput,
+)
+from siro.services.presentation.gateway_schemas import (
+    WorkContextSharedInput as WorkContextSharedInput,
+)
+from siro.services.presentation.routes_audio import register_audio_routes
+from siro.services.presentation.routes_memory_curation import register_memory_curation_routes
 from siro.services.presentation.system_stats import read_system_stats
 from siro.services.presentation.tool_catalog import build_tool_catalog, tool_readiness
 from siro.services.tools.claude import (
@@ -150,443 +233,6 @@ from siro.services.tools.skill_candidates import (
 )
 from siro.services.tools.web_search import WEB_SEARCH_DEFINITION, WEB_SEARCH_TOOL, WebSearch
 from siro.services.tools.workspace import WorkspaceRuntime
-
-
-class JsonSocket(Protocol):
-    async def send_json(self, data: object) -> None: ...
-
-    async def close(self, code: int = 1000, reason: str | None = None) -> None: ...
-
-
-class Esp32HttpEventHandler(Protocol):
-    async def __call__(self, payload: bytes, *, now: datetime) -> None: ...
-
-
-class _UncachedImprovementResponses:
-    """Keep the explicit source-derived views uncached without owning work."""
-
-    def __init__(self, app: ASGIApp) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not (
-            re.fullmatch(r"/v1/conversations/[^/]+/improvement-proposal", scope["path"])
-            or scope["path"].startswith("/v1/goal-tasks/")
-        ):
-            await self.app(scope, receive, send)
-            return
-
-        async def uncached_send(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                message = {
-                    **message,
-                    "headers": [
-                        (key, value)
-                        for key, value in message.get("headers", [])
-                        if key.lower() != b"cache-control"
-                    ]
-                    + [(b"cache-control", b"no-store")],
-                }
-            await send(message)
-
-        await self.app(scope, receive, uncached_send)
-
-
-class SpeechSynthesizer(Protocol):
-    async def render(self, text: str, *, rate: float, pitch: float, energy: float) -> bytes: ...
-
-
-class SessionTokens:
-    class CapacityExceeded(RuntimeError):
-        """All retained session tokens are still valid."""
-
-    def __init__(
-        self,
-        *,
-        ttl_seconds: float = 300,
-        max_tokens: int = 128,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        if max_tokens < 1:
-            raise ValueError("session token capacity must be positive")
-        self._ttl = ttl_seconds
-        self._max_tokens = max_tokens
-        self._clock = clock
-        self._tokens: dict[str, float] = {}
-
-    def issue(self) -> tuple[str, float]:
-        now = self._clock()
-        self._tokens = {token: expiry for token, expiry in self._tokens.items() if expiry > now}
-        if len(self._tokens) >= self._max_tokens:
-            raise self.CapacityExceeded("session token capacity reached")
-        token = secrets.token_urlsafe(32)
-        expires_at = now + self._ttl
-        self._tokens[token] = expires_at
-        return token, self._ttl
-
-    def valid(self, token: str) -> bool:
-        expires_at = self._tokens.get(token)
-        if expires_at is None:
-            return False
-        if self._clock() >= expires_at:
-            self._tokens.pop(token, None)
-            return False
-        return True
-
-
-@dataclass(slots=True)
-class GatewayState:
-    identity: dict[str, str] = field(
-        default_factory=lambda: {"identity_id": "siro", "name": "SIRO"}
-    )
-    active_turns: dict[str, dict[str, str]] = field(default_factory=dict)
-    health: dict[str, str] = field(default_factory=lambda: {"core": "healthy"})
-    routes: dict[str, str] = field(
-        default_factory=lambda: {"model": "local", "audio": "disabled", "body": "disabled"}
-    )
-    kill_switches: dict[str, bool] = field(
-        default_factory=lambda: {"cloud": True, "tools": True, "microphone": True}
-    )
-    authorization_mode: str = "full"
-    # Where a setting last came from ("env" or "ui"); anything absent is still its default.
-    setting_sources: dict[str, str] = field(default_factory=dict)
-
-    def snapshot(self) -> dict[str, object]:
-        return {
-            "type": "snapshot",
-            "identity": dict(self.identity),
-            "active_turns": dict(self.active_turns),
-            "health": dict(self.health),
-            "routes": dict(self.routes),
-            "kill_switches": dict(self.kill_switches),
-            "authorization_mode": self.authorization_mode,
-        }
-
-
-_RUN_PROGRESS_EVENTS = frozenset(
-    {
-        "assistant_retry_wait",
-        "assistant_route_notice",
-        "assistant_started",
-        "assistant_delta",
-        "affect_state",
-        "agent_step",
-        "tool_proposal",
-        "tool_started",
-        "tool_result",
-    }
-)
-
-
-class ClientChannel:
-    def __init__(
-        self,
-        client_id: str,
-        socket: JsonSocket,
-        *,
-        urgent_capacity: int,
-        normal_capacity: int,
-        terminal_fencing: bool = False,
-    ) -> None:
-        self.client_id = client_id
-        self.socket = socket
-        self.urgent: asyncio.Queue[dict[str, object]] = asyncio.Queue(urgent_capacity)
-        self.normal: asyncio.Queue[dict[str, object]] = asyncio.Queue(normal_capacity)
-        self.writer: asyncio.Task[None] | None = None
-        self.closed = False
-        self.role = "web"
-        self.terminal_fencing = terminal_fencing
-        self._ended_streams: set[str] = set()
-        self._ended_order: deque[str] = deque()
-        self._fence_capacity = 5 * (urgent_capacity + normal_capacity) + 2
-
-    def start(self) -> None:
-        self.writer = asyncio.create_task(
-            self._write_loop(), name=f"gateway-writer-{self.client_id}"
-        )
-
-    def enqueue(self, message: dict[str, object], *, urgent: bool = False) -> bool:
-        queue = self.urgent if urgent else self.normal
-        try:
-            queue.put_nowait(message)
-        except asyncio.QueueFull:
-            return False
-        return True
-
-    async def stop(self, *, code: int = 1000, reason: str = "") -> None:
-        if self.closed:
-            return
-        self.closed = True
-        if self.writer is not None:
-            self.writer.cancel()
-            await asyncio.gather(self.writer, return_exceptions=True)
-        # The peer may already be gone; cleanup remains idempotent.
-        with contextlib.suppress(Exception):
-            await self.socket.close(code=code, reason=reason or None)
-
-    async def _write_loop(self) -> None:
-        urgent_burst = 0
-        while True:
-            if not self.urgent.empty() and (urgent_burst < 4 or self.normal.empty()):
-                message = await self.urgent.get()
-                urgent_burst += 1
-            elif not self.normal.empty():
-                message = await self.normal.get()
-                urgent_burst = 0
-            else:
-                urgent_get = asyncio.create_task(self.urgent.get())
-                normal_get = asyncio.create_task(self.normal.get())
-                done, pending = await asyncio.wait(
-                    {urgent_get, normal_get}, return_when=asyncio.FIRST_COMPLETED
-                )
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                if urgent_get in done and normal_get in done:
-                    # Both gets may complete in the same loop tick. Preserve the
-                    # normal item instead of silently dropping it.
-                    self.normal.put_nowait(normal_get.result())
-                    selected = urgent_get
-                else:
-                    selected = done.pop()
-                message = selected.result()
-                urgent_burst = 1 if selected is urgent_get else 0
-            stream_id = message.get("stream_id")
-            kind = message.get("type")
-            if (
-                self.terminal_fencing
-                and isinstance(stream_id, str)
-                and stream_id in self._ended_streams
-                and (kind in _RUN_PROGRESS_EVENTS or kind == "assistant_terminal")
-            ):
-                continue
-            await self.socket.send_json(message)
-            # Only this writer sends frames: after this await, no later frame from
-            # this stream may resurrect it, regardless of queue arbitration.
-            if (
-                self.terminal_fencing
-                and isinstance(stream_id, str)
-                and kind == "assistant_terminal"
-            ):
-                self._ended_streams.add(stream_id)
-                self._ended_order.append(stream_id)
-                if len(self._ended_order) > self._fence_capacity:
-                    self._ended_streams.discard(self._ended_order.popleft())
-
-
-class GatewayHub:
-    def __init__(self, *, urgent_capacity: int = 32, normal_capacity: int = 256) -> None:
-        self._urgent_capacity = urgent_capacity
-        self._normal_capacity = normal_capacity
-        self._clients: dict[str, ClientChannel] = {}
-        self._closing_tasks: set[asyncio.Task[None]] = set()
-        self._terminal_fencing = False
-        self._proposal_streams: dict[str, str] = {}
-
-    def enable_terminal_fencing(self) -> None:
-        self._terminal_fencing = True
-        for channel in self._clients.values():
-            channel.terminal_fencing = True
-
-    @property
-    def client_count(self) -> int:
-        return len(self._clients)
-
-    async def connect(self, socket: JsonSocket, snapshot: dict[str, object]) -> ClientChannel:
-        channel = ClientChannel(
-            str(uuid4()),
-            socket,
-            urgent_capacity=self._urgent_capacity,
-            normal_capacity=self._normal_capacity,
-            terminal_fencing=self._terminal_fencing,
-        )
-        self._clients[channel.client_id] = channel
-        channel.start()
-        channel.enqueue(snapshot, urgent=True)
-        return channel
-
-    async def disconnect(self, channel: ClientChannel) -> None:
-        self._clients.pop(channel.client_id, None)
-        await channel.stop()
-        if channel.role == "pet":
-            await self.announce_speech_owner()
-
-    @property
-    def speech_owner(self) -> str:
-        """Only one client plays TTS: the desktop pet when connected, else the web page."""
-        return "pet" if any(c.role == "pet" for c in self._clients.values()) else "web"
-
-    async def set_role(self, channel: ClientChannel, role: object) -> None:
-        channel.role = "pet" if role == "pet" else "web"
-        if channel.role == "pet":
-            await self.announce_speech_owner()
-        elif self.speech_owner == "pet":
-            # Web is the default owner; only tell a web client when the pet holds speech.
-            channel.enqueue({"type": "speech_owner", "owner": "pet"}, urgent=True)
-
-    async def announce_speech_owner(self) -> None:
-        await self.broadcast({"type": "speech_owner", "owner": self.speech_owner}, urgent=True)
-
-    async def broadcast(self, message: dict[str, object], *, urgent: bool = False) -> None:
-        if self._terminal_fencing:
-            stream_id, proposal_id = message.get("stream_id"), message.get("proposal_id")
-            if not isinstance(stream_id, str) and isinstance(proposal_id, str):
-                stream_id = self._proposal_streams.get(proposal_id)
-                if stream_id is not None:
-                    message = {**message, "stream_id": stream_id}
-            if isinstance(stream_id, str):
-                if message.get("type") == "tool_proposal" and isinstance(proposal_id, str):
-                    self._proposal_streams[proposal_id] = stream_id
-                elif message.get("type") == "assistant_terminal":
-                    self._proposal_streams = {
-                        key: value
-                        for key, value in self._proposal_streams.items()
-                        if value != stream_id
-                    }
-        overflowed: list[ClientChannel] = []
-        for channel in tuple(self._clients.values()):
-            if not channel.enqueue(message, urgent=urgent):
-                self._clients.pop(channel.client_id, None)
-                overflowed.append(channel)
-        for channel in overflowed:
-            task = asyncio.create_task(
-                channel.stop(code=1013, reason="client queue capacity exceeded")
-            )
-            self._closing_tasks.add(task)
-            task.add_done_callback(self._closing_tasks.discard)
-
-    async def shutdown(self) -> None:
-        channels = tuple(self._clients.values())
-        self._clients.clear()
-        await asyncio.gather(
-            *(channel.stop(code=1012, reason="service shutdown") for channel in channels),
-            return_exceptions=True,
-        )
-        if self._closing_tasks:
-            await asyncio.gather(*self._closing_tasks, return_exceptions=True)
-
-
-class MemoryConfirmBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    keep: bool
-
-
-class CurationModeBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    mode: Literal["dry-run", "apply"]
-
-
-class TurnInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=32_768)
-    input_mode: Literal["text", "speech"] = "text"
-
-
-class GoalPathsInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    paths: tuple[str, ...] = Field(min_length=1, max_length=5)
-
-
-class GoalRevisionInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    revision: int = Field(ge=1, strict=True)
-
-
-class CancelInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    reason: str = Field(default="user", min_length=1, max_length=512)
-
-
-class SelfActivityPauseInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    paused: bool
-
-
-class WorkContextScopeInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    app_metadata: bool | None = None
-    screen: bool | None = None
-
-
-class WorkContextSharedInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=200)
-    ttl_minutes: int = Field(default=240, ge=1, le=720)
-
-
-class WorkContextAppInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    app_name: str = Field(min_length=1, max_length=128)
-    window_title: str = Field(default="", max_length=512)
-    locked: bool = False
-    fullscreen: bool = False
-    focus_mode: bool = False
-
-
-class DesktopPositionInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    x: int = Field(ge=-20000, le=20000)
-    y: int = Field(ge=-20000, le=20000)
-
-
-class DesktopSettingsInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    gpu: bool
-    position: DesktopPositionInput | None = None
-
-
-class KillSwitchInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    enabled: bool
-
-
-class MemoryCorrectionInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=32_768)
-    reason: str = Field(default="owner correction", min_length=1, max_length=512)
-
-
-class SpeechInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=4_000)
-    rate: float = Field(default=1.0, ge=0.5, le=2.0)
-    pitch: float = Field(default=0.0, ge=-1.0, le=1.0)
-    energy: float = Field(default=0.5, ge=0.0, le=1.0)
-
-
-class SpeechPlanInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=16_000)
-
-
-class ToolApprovalInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    approved: bool
-
-
-class SkillCandidateInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    capability: str = Field(strict=True, min_length=1, max_length=128)
-
-
-class SkillActivationInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    package_hash: str = Field(
-        strict=True,
-        min_length=86,
-        max_length=86,
-        pattern=r"^siro-skill-package-v1:[0-9a-f]{64}$",
-    )
-
-
-class SkillInstallInput(SkillActivationInput):
-    review_id: str = Field(
-        strict=True,
-        min_length=36,
-        max_length=36,
-        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    )
-
 
 _URL = re.compile(r"https?://[^\s<>]+")
 _APPLICATION_ALIASES = {
@@ -1119,235 +765,15 @@ def create_app(
             raise HTTPException(status_code=429, detail="too many active sessions") from error
         return {"token": token, "expires_in_seconds": ttl}
 
-    @app.post("/v1/audio/transcriptions")
-    async def transcribe_audio(
-        request: Request,
-        language: str | None = Query(default="zh"),
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, object]:
-        require_origin(request.headers.get("origin"))
-        require_token(authorization)
-        if not gateway_state.kill_switches.get("microphone", False):
-            raise HTTPException(status_code=403, detail="microphone is disabled")
-        if speech_to_text is None:
-            raise HTTPException(status_code=503, detail="speech recognition is unavailable")
-        recognizer: SpeechToText = speech_to_text
-        cloud_active = [bool(getattr(recognizer, "is_cloud", False))]
-
-        def recognition_allowed() -> bool:
-            return gateway_state.kill_switches.get("microphone", False) and (
-                not cloud_active[0] or gateway_state.kill_switches.get("cloud", False)
-            )
-
-        if cloud_active[0] and not gateway_state.kill_switches.get("cloud", False):
-            if fallback_speech_to_text is None:
-                raise HTTPException(status_code=403, detail="cloud speech recognition is disabled")
-            recognizer = fallback_speech_to_text
-            cloud_active[0] = False
-        audio = await request.body()
-        if not audio or len(audio) > 10 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="audio must be between 1 byte and 10 MiB")
-        recognition_finished = asyncio.Event()
-
-        async def input_closed() -> int:
-            while not recognition_finished.is_set() and recognition_allowed():
-                if await request.is_disconnected():
-                    return 499
-                await asyncio.sleep(0.05)
-            return 403
-
-        fell_back = [False]
-
-        async def recognize() -> Transcript:
-            if not cloud_active[0]:
-                return await recognizer.transcribe(audio, language=language)
-            try:
-                return await recognizer.transcribe(audio, language=language)
-            except Exception as error:
-                logging.getLogger(__name__).warning(
-                    "cloud speech recognition failed: %s", type(error).__name__
-                )
-                if fallback_speech_to_text is None:
-                    if isinstance(error, httpx.TransportError):
-                        return await recognizer.transcribe(audio, language=language)
-                    raise
-                cloud_active[0] = False
-                fell_back[0] = True
-                return await fallback_speech_to_text.transcribe(audio, language=language)
-
-        transcription = asyncio.create_task(recognize())
-        disconnected = asyncio.create_task(input_closed())
-        try:
-            done, _ = await asyncio.wait(
-                (transcription, disconnected), return_when=asyncio.FIRST_COMPLETED
-            )
-            if disconnected in done:
-                raise HTTPException(status_code=disconnected.result(), detail="capture cancelled")
-            transcript = transcription.result()
-            if not recognition_allowed():
-                raise HTTPException(status_code=403, detail="microphone is disabled")
-        except HTTPException:
-            raise
-        except Exception as error:
-            logging.getLogger(__name__).warning(
-                "speech recognition failed: %s", type(error).__name__
-            )
-            raise HTTPException(status_code=502, detail="speech recognition failed") from error
-        finally:
-            recognition_finished.set()
-            for task in (transcription, disconnected):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(transcription, disconnected, return_exceptions=True)
-        result: dict[str, object] = {
-            "text": transcript.text,
-            "language": transcript.language,
-            "final": transcript.final,
-        }
-        if fell_back[0]:
-            result["fallback"] = "local"
-        return result
-
-    @app.post("/v1/audio/speech/plan")
-    async def prepare_speech_plan(
-        body: SpeechPlanInput,
-        request: Request,
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, object]:
-        require_origin(request.headers.get("origin"))
-        require_token(authorization)
-        try:
-            plan = plan_speech(body.text)
-            logging.getLogger(__name__).info(
-                "speech planned chars=%d spoken=%d segments=%d",
-                len(body.text),
-                len(str(plan["spoken_text"])),
-                len(cast(list[str], plan["segments"])),
-            )
-            return plan
-        except OverflowError as error:
-            raise HTTPException(status_code=413, detail=str(error)) from error
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-
-    async def render_owned_speech(body: SpeechInput, request: Request) -> bytes:
-        assert text_to_speech is not None
-        render = asyncio.create_task(
-            text_to_speech.render(body.text, rate=body.rate, pitch=body.pitch, energy=body.energy)
-        )
-
-        async def disconnected() -> None:
-            while not await request.is_disconnected():
-                await asyncio.sleep(0.05)
-
-        disconnect = asyncio.create_task(disconnected())
-        try:
-            done, _ = await asyncio.wait({render, disconnect}, return_when=asyncio.FIRST_COMPLETED)
-            if disconnect in done:
-                raise asyncio.CancelledError("speech client disconnected")
-            return await render
-        finally:
-            render.cancel()
-            disconnect.cancel()
-            await asyncio.gather(render, disconnect, return_exceptions=True)
-
-    @app.post("/v1/audio/speech")
-    async def synthesize_speech(
-        body: SpeechInput,
-        request: Request,
-        authorization: str | None = Header(default=None),
-    ) -> Response:
-        require_origin(request.headers.get("origin"))
-        require_token(authorization)
-        if gateway_state.routes.get("tts", "").startswith(
-            "edge:"
-        ) and not gateway_state.kill_switches.get("cloud", False):
-            raise HTTPException(status_code=403, detail="cloud speech is disabled")
-        if text_to_speech is None:
-            raise HTTPException(status_code=503, detail="speech synthesis is unavailable")
-        started = time.monotonic()
-        try:
-            if isinstance(text_to_speech, QwenReferenceTTS) and text_to_speech.lifecycle_enabled:
-                audio = await render_owned_speech(body, request)
-            else:
-                audio = await text_to_speech.render(
-                    body.text, rate=body.rate, pitch=body.pitch, energy=body.energy
-                )
-            logging.getLogger(__name__).info(
-                "speech synthesized route=%s chars=%d bytes=%d seconds=%.2f",
-                gateway_state.routes.get("tts"),
-                len(body.text),
-                len(audio),
-                time.monotonic() - started,
-            )
-        except Exception as error:
-            logging.getLogger(__name__).warning("speech synthesis failed: %s", type(error).__name__)
-            raise HTTPException(status_code=502, detail="speech synthesis failed") from error
-        media_type = "audio/wav" if audio.startswith(b"RIFF") else "audio/mpeg"
-        return Response(audio, media_type=media_type)
-
-    def speech_stream_enabled() -> bool:
-        return (
-            isinstance(text_to_speech, QwenReferenceTTS)
-            and text_to_speech.lifecycle_enabled
-            and os.environ.get("SIRO_TTS_STREAM", "1") != "0"
-        )
-
-    @app.post("/v1/audio/speech/stream")
-    async def synthesize_speech_stream(
-        body: SpeechInput,
-        request: Request,
-        authorization: str | None = Header(default=None),
-    ) -> Response:
-        """Mono PCM16 as it decodes. The first chunk is awaited here so a failure that
-        happens before any audio still returns a normal error; a later failure aborts the
-        connection and the client must discard the partial audio."""
-        require_origin(request.headers.get("origin"))
-        require_token(authorization)
-        render_stream = getattr(text_to_speech, "render_stream", None)
-        if not speech_stream_enabled() or render_stream is None:
-            raise HTTPException(status_code=501, detail="streaming speech is unavailable")
-        started = time.monotonic()
-        chunks = render_stream(body.text)
-
-        async def disconnected() -> None:
-            while not await request.is_disconnected():
-                await asyncio.sleep(0.05)
-
-        first = asyncio.create_task(anext(chunks))
-        disconnect = asyncio.create_task(disconnected())
-        try:
-            done, _ = await asyncio.wait({first, disconnect}, return_when=asyncio.FIRST_COMPLETED)
-            if disconnect in done:
-                raise asyncio.CancelledError("speech client disconnected")
-            pcm, rate = await first
-        except Exception as error:
-            logging.getLogger(__name__).warning("speech stream failed: %s", type(error).__name__)
-            raise HTTPException(status_code=502, detail="speech synthesis failed") from error
-        finally:
-            disconnect.cancel()
-            if not first.done():
-                first.cancel()
-            await asyncio.gather(first, disconnect, return_exceptions=True)
-            if first.cancelled() or first.exception() is not None:
-                await chunks.aclose()
-        logging.getLogger(__name__).info(
-            "speech stream first chunk chars=%d seconds=%.2f",
-            len(body.text),
-            time.monotonic() - started,
-        )
-
-        async def pieces() -> AsyncIterator[bytes]:
-            try:
-                yield pcm
-                async for data, chunk_rate in chunks:
-                    if chunk_rate != rate:
-                        raise RuntimeError("speech stream changed sample rate")
-                    yield data
-            finally:
-                await chunks.aclose()
-
-        return StreamingResponse(pieces(), media_type=f"audio/L16;rate={rate};channels=1")
+    speech_stream_enabled = register_audio_routes(
+        app,
+        gateway_state=gateway_state,
+        require_origin=require_origin,
+        require_token=require_token,
+        speech_to_text=speech_to_text,
+        fallback_speech_to_text=fallback_speech_to_text,
+        text_to_speech=text_to_speech,
+    )
 
     @app.get("/v1/runtime")
     async def runtime_configuration(
@@ -1627,108 +1053,15 @@ def create_app(
         owner = task_access(session_id, authorization)
         return {"removed": await task_result(owner.remove(session_id, goal_id, body.revision))}
 
-    @app.get("/v1/memory-curation")
-    async def memory_curation_records(
-        limit: int = Query(default=100, ge=1, le=500),
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, object]:
-        """D80 P2a: what the write gate would have done. Nothing here changes memories."""
-        require_token(authorization)
-        if memory_curation is None:
-            return {
-                "available": False,
-                "dry_run": True,
-                "mode": "dry-run",
-                "backfill": "unavailable",
-                "records": [],
-            }
-        return {
-            "available": True,
-            "dry_run": memory_curation.mode != "apply",
-            "mode": memory_curation.mode,
-            "backfill": memory_curation.backfill_state,
-            "records": await memory_curation.records(limit),
-        }
-
-    @app.get("/v1/reflection")
-    async def reflection_records(
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, object]:
-        """D80 D7 B: habits SIRO inferred across several messages (inferred, not owner-stated)."""
-        require_token(authorization)
-        if reflection is None:
-            return {"available": False, "state": "unavailable", "records": []}
-        records = await asyncio.to_thread(reflection.records)
-        return {"available": True, "state": reflection.state, "records": records}
-
-    @app.post("/v1/reflection/run")
-    async def reflection_run(authorization: str | None = Header(default=None)) -> dict[str, object]:
-        require_token(authorization)
-        if reflection is None:
-            raise HTTPException(status_code=503, detail="reflection is unavailable")
-        if reflection.state == "running":
-            return {"started": False, "state": "running"}
-        task = asyncio.create_task(reflection.run(force=True))
-        background_reflection.add(task)
-        task.add_done_callback(background_reflection.discard)
-        return {"started": True, "state": "running"}
-
-    @app.put("/v1/memory-curation/mode")
-    async def memory_curation_mode(
-        body: CurationModeBody, authorization: str | None = Header(default=None)
-    ) -> dict[str, object]:
-        """Owner switch: apply invalidates duplicates and superseded memories (undoable)."""
-        require_token(authorization)
-        if memory_curation is None:
-            raise HTTPException(status_code=503, detail="memory curation is unavailable")
-        await memory_curation.set_mode(body.mode)
-        return {"mode": memory_curation.mode}
-
-    @app.post("/v1/memory-curation/{record_id}/undo")
-    async def memory_curation_undo(
-        record_id: str, authorization: str | None = Header(default=None)
-    ) -> dict[str, object]:
-        require_token(authorization)
-        if memory_curation is None:
-            raise HTTPException(status_code=503, detail="memory curation is unavailable")
-        return {"reopened": await memory_curation.undo(record_id)}
-
-    @app.post("/v1/memory-curation/backfill")
-    async def memory_curation_backfill(
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, object]:
-        require_token(authorization)
-        if memory_curation is None:
-            raise HTTPException(status_code=503, detail="memory curation is unavailable")
-        if memory_curation.backfill_state == "running":
-            return {"started": False, "backfill": "running"}
-        task = asyncio.create_task(memory_curation.backfill())
-        background_curation.add(task)
-        task.add_done_callback(background_curation.discard)
-        return {"started": True, "backfill": "running"}
-
-    @app.get("/v1/memory-organization")
-    async def organization_status(
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, object]:
-        require_token(authorization)
-        if memory_organizer is None:
-            return {"enabled": False, "state": "unavailable", "groups": []}
-        return await memory_organizer.snapshot()
-
-    @app.post("/v1/memory-organization")
-    async def organization_control(
-        enabled: bool = Query(),
-        refresh: bool = Query(default=False),
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, object]:
-        require_token(authorization)
-        if memory_organizer is None:
-            raise HTTPException(status_code=503, detail="memory organization unavailable")
-        await memory_organizer.configure(enabled)
-        if refresh and enabled:
-            memory_organizer.request()
-        return await memory_organizer.snapshot()
+    register_memory_curation_routes(
+        app,
+        require_token=require_token,
+        memory_curation=memory_curation,
+        reflection=reflection,
+        memory_organizer=memory_organizer,
+        background_curation=background_curation,
+        background_reflection=background_reflection,
+    )
 
     @app.get("/v1/snapshot")
     async def snapshot(authorization: str | None = Header(default=None)) -> dict[str, object]:
@@ -2745,6 +2078,14 @@ def _run_gateway(
                 f"local:melo-mix-v2:siro-mix{os.environ.get('SIRO_MELO_SPEAKER_MIX', '0.8')}"
                 f"+fallback:{state.routes['tts']}"
             )
+    if tts_engine == "gsv":
+        from siro.services.audio.gsv_tts import gsv_from_env
+        from siro.services.audio.melo_tts import FallbackTTS
+
+        gsv = gsv_from_env(Path.home(), project_root)
+        if gsv is not None:
+            text_to_speech = FallbackTTS(gsv, text_to_speech)
+            state.routes["tts"] = f"local:gsv-v2proplus:siro-v3+fallback:{state.routes['tts']}"
     state.routes["audio"] = (
         "local:faster-whisper-small"
         if local_whisper

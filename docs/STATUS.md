@@ -1,5 +1,17 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-08 — SIRO v3 語音整合（GPT-SoVITS v2ProPlus）與痛點 2／3／4 收斂
+
+- **SIRO v3 語音（`3735b68`）**：新增常駐推論 worker `scripts/gsv_tts_worker.py`（關閉 `CUDAGraph=0`、內建繁轉簡 `opencc t2s` 與跨 WSL→Windows 路徑轉換）與 `src/siro/services/audio/gsv_tts.py`（`GsvLocalTTS`、`gsv_from_env`）。`gateway.py` 支援 `SIRO_TTS_ENGINE=gsv`（自動備援 `GSV → MeloTTS → Qwen/Kokoro/Edge`），`launch_companion.py` 白名單新增 `SIRO_GSV_*`；本機 `~/.local/bin/siro-companion-vrm` 已啟用 `SIRO_TTS_ENGINE=gsv` 與 `SIRO_OLLAMA_GPU_LAYERS=42`（備份於 `.bak-before-gsv-v3`）。
+  - 驗證：`pytest tests/unit/test_gsv_tts.py tests/unit/test_melo_tts.py tests/integration/test_win_launcher.py` 25 passed；`ruff`／`mypy` 通過；跨 WSL→Windows CUDA 實機煙霧測試熱機 `RTF = 0.64`（4.32s 音檔耗時 2.76s、32 kHz、顯存約 1.8 GB）。
+- **痛點 3 — Ollama `keep_alive`／`num_gpu` 統一（`49ed859`）**：`ollama_options.py` 新增 `validate_keep_alive` 與 `override` 參數；`ollama.py` 共用驗證；`ollama_embeddings.py` 改讀 `SIRO_OLLAMA_EMBED_KEEP_ALIVE`／`SIRO_OLLAMA_EMBED_GPU_LAYERS` 與全域 `keep_alive`；`ollama_memory_relevance.py` 改用統一預設（不再把聊天模型壓回 `5m`）；`launch_companion.py` 補上 embed 白名單。
+  - 驗證：新增 `tests/unit/test_ollama_options.py`，Ollama 相關單元與契約測試 139 passed，`ruff`／`mypy` 通過。
+- **痛點 4 — 工具鏈阻塞修復與 `src/` 靜態債清理（`81480fe`）**：`pyproject.toml` 補上 `pythonpath = ["src", "."]` 與 `mypy_path = ["src", "."]`、`explicit_package_bases = true`，解除原先 `mypy` 重複模組名阻塞與 `pytest` 預設收集錯誤；清理 `src/` 全數 8 筆 ruff 錯誤與 38 筆 mypy 錯誤（`gateway.py`、`integrated.py`、`brain/runner.py`、`core/profile.py`、`core/touch.py`、`agenda/`、`evolve/`、`self_versions/`、`hands/`、`system_stats.py`）。
+  - 驗證：不設 `PYTHONPATH` 直接 `pytest --collect-only` 收集 3,821 tests（0 收集錯誤）；`ruff check src` 0 errors（247 檔）；`mypy src` 僅餘 1 筆位於使用者未提交變更檔 `src/siro/brain/chat.py:195`（未動）；受影響測試 65 passed。
+- **痛點 2 — `gateway.py` 拆檔第一刀**：從 `gateway.py`（3,795 行 → 約 3,125 行）抽出 `gateway_hub.py`（331 行）、`gateway_schemas.py`（129 行）、`routes_audio.py`（264 行）、`routes_memory_curation.py`（120 行）並維持既有匯入相容。
+  - 驗證：`ruff check src/siro/services/presentation/` 與 `mypy src/siro/services/presentation/` 全數 10 檔 0 errors；gateway／audio／desktop／curation 測試通過（`test_gateway_main.py` 2 筆環境既有失敗除外）。
+- 所有 commit 皆為 `LOCAL_ONLY / NOT PUSHED`，未碰工作區內使用者其他未提交變更。
+
 ## 2026-11-10 — 桌寵快捷列改成側邊圓鈕與一塊面板（UI-PET-03）
 
 桌寵快捷不再是鋪在角色身上的文字膠囊。滑過或聚焦時，角色旁邊（視窗靠螢幕哪一側，就放在另一側，沿用 `screenSide()`）出現一條直的圓鈕：說話、聊聊、更多；回覆、工具或朗讀進行時，停止鈕出現在說話上面，整條留在畫面上。更多是同一塊磨砂卡片：語音用按下／沒按下表示開關，大小是 －／百分比／＋，動作預設收合，視窗四個小鈕裡退出比較淡。右鍵仍只開這一個選單，Esc 或點角色外面會收起。頁面背景維持透明。
