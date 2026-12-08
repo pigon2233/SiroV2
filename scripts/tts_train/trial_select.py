@@ -42,7 +42,9 @@ def main() -> int:
     corpus = Path(args.corpus_dir).expanduser()
     meta = dict(
         line.split("|", 1)
-        for line in (corpus / "siro-sweet-b-v1" / "metadata.csv").read_text(encoding="utf-8").splitlines()
+        for line in (corpus / "siro-sweet-b-v1" / "metadata.csv")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line
     )
     rewrites = {

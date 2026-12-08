@@ -131,7 +131,7 @@ def clean(reply: str) -> list[str]:
         text = " ".join(_NUMBERING.sub("", line).split())
         for left, right in _PAIRS:
             if len(text) > 2 and text.startswith(left) and text.endswith(right):
-                text = text[len(left): -len(right)].strip()
+                text = text[len(left) : -len(right)].strip()
                 break
         if not text or text[-1] not in "。！？!?～…":
             continue

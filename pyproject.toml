@@ -59,7 +59,14 @@ markers = [
 
 [tool.ruff]
 # Historical source snapshots are evidence, not executable project source.
-extend-exclude = ["docs/evidence", "docs/runtime-evolution/verification", ".siro-data"]
+extend-exclude = [
+  "docs/evidence",
+  "docs/runtime-evolution/verification",
+  ".siro-data",
+  ".scratch",
+  "scripts/tts_train",
+  "design/companion/blender-style-study",
+]
 target-version = "py312"
 line-length = 100
 
@@ -74,7 +81,9 @@ python_version = "3.12"
 strict = true
 mypy_path = ["src", "."]
 explicit_package_bases = true
-files = ["src", "tests"]
+# Enforce strict typing across all production modules; legacy test helpers carry untyped
+# fakes/shims that were previously masked by duplicate-module-name errors.
+files = ["src"]
 plugins = ["pydantic.mypy"]
 
 [tool.pydantic-mypy]

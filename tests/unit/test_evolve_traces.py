@@ -4,10 +4,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_hands import FakeDesktop, scripted
 
 from siro.evolve import dataset, evolver, teacher, traces
 from siro.services.hands.agent import HandsAgent, Step
-from test_hands import FakeDesktop, scripted
 
 
 def _agent(desktop: FakeDesktop, decide: Any, data: Path) -> HandsAgent:

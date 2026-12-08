@@ -74,7 +74,8 @@ def main() -> None:
         device_map="auto",
         max_memory={0: f"{args.gpu_gib}GiB", "cpu": "14GiB"},
     )
-    print(f"loaded in {time.time() - started:.0f}s; vram={torch.cuda.memory_allocated() / 2**30:.2f}GiB")
+    vram_gib = torch.cuda.memory_allocated() / 2**30
+    print(f"loaded in {time.time() - started:.0f}s; vram={vram_gib:.2f}GiB")
     # not prepare_model_for_kbit_training: it upcasts the huge embedding tables to fp32 on CPU
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
@@ -84,8 +85,16 @@ def main() -> None:
     )
     model.print_trainable_parameters()
 
-    train = [e for r in load_rows(Path(args.data) / "dataset-train.jsonl") if (e := encode(tok, r, args.max_len))]
-    held = [e for r in load_rows(Path(args.data) / "dataset-eval.jsonl") if (e := encode(tok, r, args.max_len))]
+    train = [
+        e
+        for r in load_rows(Path(args.data) / "dataset-train.jsonl")
+        if (e := encode(tok, r, args.max_len))
+    ]
+    held = [
+        e
+        for r in load_rows(Path(args.data) / "dataset-eval.jsonl")
+        if (e := encode(tok, r, args.max_len))
+    ]
     tokens_per_example = sum(ids.numel() for ids, _ in train) / max(len(train), 1)
     print(f"train={len(train)} eval={len(held)} avg_tokens={tokens_per_example:.0f}")
     before = mean_loss(model, held)

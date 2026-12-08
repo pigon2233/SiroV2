@@ -45,16 +45,6 @@ SCENES = frozenset(
 )
 
 
-
-
-
-
-
-
-
-
-
-
 def _int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -193,7 +183,8 @@ _JSON_SHAPE = (
     '"expect":"visible change to verify","reason":"why","confidence":0.8,"evidence":""}}'
 )
 
-DECISION_PROMPT = """Screenshot is attached ({w}x{h} px). It covers desktop rect {image_rect} (left,top,width,height).
+DECISION_PROMPT = (
+    """Screenshot is attached ({w}x{h} px). It covers desktop rect {image_rect} (left,top,width,height).
 Click/move x,y are SCREENSHOT pixels only: 0 <= x < {w}, 0 <= y < {h}. Never desktop coords.
 Yellow/cyan grid labels on the image are screenshot pixel coords — read them when aiming.
 Main-menu / centered lists (单人模式, Resume, etc.): click near horizontal center x≈{cx} unless the label is clearly elsewhere. Do not guess far-left x.
@@ -216,9 +207,12 @@ Hard rules:
 - Combat with 0 energy / no affordable cards → click End Turn / 结束回合 (bottom-right).
 - Pause menu → click Resume/继续. Shop and not buying → click Leave/Proceed.
 JSON only:
-""" + _JSON_SHAPE  # noqa: E501
+"""  # noqa: E501
+    + _JSON_SHAPE
+)
 
-CLAUDE_DECISION_PROMPT = """Read {image} (only tool: Read). Screenshot is {w}x{h} px covering desktop rect {image_rect}.
+CLAUDE_DECISION_PROMPT = (
+    """Read {image} (only tool: Read). Screenshot is {w}x{h} px covering desktop rect {image_rect}.
 Click/move x,y are SCREENSHOT pixels only: 0 <= x < {w}, 0 <= y < {h}. Grid labels are screenshot coords.
 Centered menus: prefer x≈{cx}. After an ineffective click, change x,y by ≥80px.
 
@@ -235,18 +229,16 @@ Hard rules:
 - No repeats after ineffective. Never ask. Never spam Escape.
 - 0 energy → End Turn. Pause → Resume. Shop leave → Leave/Proceed. Defeat → click continue once.
 JSON only:
-""" + _JSON_SHAPE  # noqa: E501
-
-
-
-
+"""  # noqa: E501
+    + _JSON_SHAPE
+)
 
 
 VERIFY_PROMPT = (
-    'Screenshot is attached ({w}x{h} px), desktop rect {image_rect}.\nPrevio'
-    'us action expected: {expect}\nPrevious description: {before_seen}\n\nJudg'
-    'e ONLY whether that expectation is visibly true now (e.g. main menu go'
-    'ne, character select shown, combat started, shop closed).\nPixel motion'
+    "Screenshot is attached ({w}x{h} px), desktop rect {image_rect}.\nPrevio"
+    "us action expected: {expect}\nPrevious description: {before_seen}\n\nJudg"
+    "e ONLY whether that expectation is visibly true now (e.g. main menu go"
+    "ne, character select shown, combat started, shop closed).\nPixel motion"
     ' alone is not enough.\nJSON only:\n{{"status":"confirmed|denied|unknown"'
     ',"seen":"what is on screen now","scene":"map|combat|shop|event|reward|'
     'pause|defeat|menu|unknown","detail":"short why"}}'
@@ -267,8 +259,7 @@ def _history_text(history: Sequence[StepRecord]) -> str:
     fails = [
         r
         for r in history
-        if r.outcome
-        in {"ineffective", "unconfirmed", "visual_change"}
+        if r.outcome in {"ineffective", "unconfirmed", "visual_change"}
         or r.outcome.startswith(("invalid", "denied"))
         or (r.outcome in {"sent", "ok"} and r.screen_changed is False)
     ]

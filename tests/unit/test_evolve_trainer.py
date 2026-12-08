@@ -1,13 +1,14 @@
-# ruff: noqa: RUF001
 import asyncio
 import json
 from pathlib import Path
 from typing import Any
 
-from siro.evolve import evolver, genome, trainer, traces
+from siro.evolve import evolver, genome, traces, trainer
 
 
-def _backend(calls: list[str], *, vram: int | None = 6000, ram: int | None = 20000) -> trainer.Backend:
+def _backend(
+    calls: list[str], *, vram: int | None = 6000, ram: int | None = 20000
+) -> trainer.Backend:
     async def free_vram() -> int | None:
         return vram
 
@@ -125,9 +126,7 @@ def test_failed_exam_restores_genome(tmp_path: Path) -> None:
         raise RuntimeError("exam crashed")
 
     entry = asyncio.run(
-        trainer.run(
-            tmp_path, _backend(calls), boom, {"score": 0.0}, prepare_data=lambda d: None
-        )
+        trainer.run(tmp_path, _backend(calls), boom, {"score": 0.0}, prepare_data=lambda d: None)
     )
     assert entry is not None and "exam crashed" in entry["aborted"]
     assert genome.load(tmp_path).decider_model is None

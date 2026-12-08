@@ -123,9 +123,7 @@ class Script:
         self.calls += 1
         return self.policy(observation, history)
 
-    async def verify(
-        self, expect: str, before_seen: str, observation: Observation
-    ) -> VerifyResult:
+    async def verify(self, expect: str, before_seen: str, observation: Observation) -> VerifyResult:
         if self._verify is not None:
             return self._verify(expect, before_seen, observation)
         # Unit games change FakeDesktop.scene on successful clicks — treat as confirmed.
@@ -1320,9 +1318,9 @@ async def test_visual_change_needs_verify_before_effective() -> None:
         )
 
     # Pixels move but verifier refuses to confirm the expect.
-    script_verify = lambda expect, before, obs: VerifyResult(
-        "denied", "still main menu", seen="main menu", scene="menu"
-    )
+    def script_verify(expect: str, before: str, obs: Observation) -> VerifyResult:
+        return VerifyResult("denied", "still main menu", seen="main menu", scene="menu")
+
     bridge = ComputerBridge(ControlGate(screen=(0, 0, 1920, 1080), enabled=True))
     desktop = FakeDesktop(bridge)
     setup(desktop, bridge)
@@ -1344,7 +1342,9 @@ async def test_visual_change_needs_verify_before_effective() -> None:
         await desktop.close()
     assert any(s.outcome == "ineffective" for s in report.steps)
     assert not any(s.outcome == "effective" for s in report.steps)
-    assert any("expect not met" in (s.detail or "") or s.outcome == "ineffective" for s in report.steps)
+    assert any(
+        "expect not met" in (s.detail or "") or s.outcome == "ineffective" for s in report.steps
+    )
 
 
 @pytest.mark.asyncio

@@ -71,15 +71,22 @@ def main() -> int:
     )
     fast.warmup(prefill_len=100)
     voice = base.create_voice_clone_prompt(
-        ref_audio=profile["reference_wav"], ref_text=profile["reference_text"], x_vector_only_mode=False
+        ref_audio=profile["reference_wav"],
+        ref_text=profile["reference_text"],
+        x_vector_only_mode=False,
     )
-    settings = {"temperature": args.temperature, "top_k": args.top_k, "voice": profile.get("voice_id")}
+    settings = {
+        "temperature": args.temperature,
+        "top_k": args.top_k,
+        "voice": profile.get("voice_id"),
+    }
     (out / "settings.json").write_text(json.dumps(settings, ensure_ascii=False), encoding="utf-8")
 
     k_per = int(plan["candidates_per_variant"])
-    with (out / "candidates.jsonl").open("a", encoding="utf-8") as cand, (out / "progress.jsonl").open(
-        "a", encoding="utf-8"
-    ) as prog:
+    with (
+        (out / "candidates.jsonl").open("a", encoding="utf-8") as cand,
+        (out / "progress.jsonl").open("a", encoding="utf-8") as prog,
+    ):
         for item in plan["items"]:
             for variant in plan["variants"]:
                 text = item[f"text_{variant}"]

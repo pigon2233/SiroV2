@@ -1663,6 +1663,7 @@ def create_app(
                         )
                     ):
                         continue
+
                     # The reply runs beside the socket: a slow model never holds up the renderer.
                     async def _run_touch(touch_args: tuple[str, int] = touch) -> None:
                         await on_body_touch(*touch_args)

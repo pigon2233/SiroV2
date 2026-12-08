@@ -24,7 +24,9 @@ from pathlib import Path
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--threshold", type=float, default=0.08, help="best W+S CER above this is suspicious")
+    ap.add_argument(
+        "--threshold", type=float, default=0.08, help="best W+S CER above this is suspicious"
+    )
     ap.add_argument("--max-suspicious", type=int, default=200)
     ap.add_argument("--random", type=int, default=50)
     ap.add_argument("--seed", type=int, default=5)
@@ -35,7 +37,11 @@ def main() -> int:
     best = {r["sentence"]: r for r in rows if r["best_of_variant"] == "True"}
     err = {s: float(r["whisper_cer"]) + float(r["sensevoice_cer"]) for s, r in best.items()}
     (out / "auto_choice.json").write_text(
-        json.dumps({"version": 1, "choice": {s: r["id"] for s, r in best.items()}}, ensure_ascii=False, indent=1),
+        json.dumps(
+            {"version": 1, "choice": {s: r["id"] for s, r in best.items()}},
+            ensure_ascii=False,
+            indent=1,
+        ),
         encoding="utf-8",
     )
     suspicious = sorted((s for s in best if err[s] > args.threshold), key=lambda s: -err[s])
@@ -58,7 +64,9 @@ def main() -> int:
         ),
         "items": chosen,
     }
-    (out / "spot_plan.json").write_text(json.dumps(spot, ensure_ascii=False, indent=1), encoding="utf-8")
+    (out / "spot_plan.json").write_text(
+        json.dumps(spot, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
     print(
         f"best picked for {len(best)} sentences; suspicious {len(suspicious)} "
         f"({len(suspicious) / max(1, len(best)):.0%}), page shows {len(shown_susp)} + random {len(sample)}"

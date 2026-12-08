@@ -33,7 +33,9 @@ def main() -> int:
     corpus = out.parent
     rows = list(csv.DictReader(open(out / "trial_quality.csv", encoding="utf-8")))
     best = [r for r in rows if r["best_of_variant"] == "True"]
-    keep = [r for r in best if float(r["whisper_cer"]) + float(r["sensevoice_cer"]) <= args.threshold]
+    keep = [
+        r for r in best if float(r["whisper_cer"]) + float(r["sensevoice_cer"]) <= args.threshold
+    ]
     sel = [
         {
             "id": r["sentence"],
@@ -62,8 +64,17 @@ def main() -> int:
         with wave.open(wav) as w:
             dur = w.getnframes() / w.getframerate()
         sel.append(
-            {"id": r["sentence"], "source": f"owner-{r['source']}", "clip": r["clip"], "wav": wav,
-             "text": r["text"], "text_fed": fed, "whisper_cer": "", "sensevoice_cer": "", "dur": round(dur, 3)}
+            {
+                "id": r["sentence"],
+                "source": f"owner-{r['source']}",
+                "clip": r["clip"],
+                "wav": wav,
+                "text": r["text"],
+                "text_fed": fed,
+                "whisper_cer": "",
+                "sensevoice_cer": "",
+                "dur": round(dur, 3),
+            }
         )
     sel.sort(key=lambda r: r["id"])
     with (out / "selected.csv").open("w", encoding="utf-8", newline="") as f:

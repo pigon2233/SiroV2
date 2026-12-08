@@ -239,9 +239,7 @@ def default_prepare(smoke: bool) -> Callable[[Path], None]:
         script = Path(__file__).resolve().parents[3] / "scripts" / "lora" / "synth_exam.py"
         out = traces.train_dir(data) / "work" / "synth"
         shutil.rmtree(out, ignore_errors=True)
-        subprocess.run(
-            [sys.executable, "-I", str(script), str(out), "12"], check=True, timeout=300
-        )
+        subprocess.run([sys.executable, "-I", str(script), str(out), "12"], check=True, timeout=300)
         for name in (dataset.TRAIN, dataset.EVAL):
             extra = (out / name).read_text(encoding="utf-8")
             with (traces.train_dir(data) / name).open("a", encoding="utf-8") as handle:

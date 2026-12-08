@@ -54,7 +54,9 @@ def cmd_build(args) -> int:
     csmsc = Path(args.csmsc).expanduser().read_text(encoding="utf-8").splitlines(keepends=True)
     lines += csmsc
     (out / "metadata.list").write_text("".join(lines), encoding="utf-8")
-    print(f"siro {n_siro} ({siro_sec / 3600:.2f} h) + csmsc {len(csmsc)} -> {out / 'metadata.list'}")
+    print(
+        f"siro {n_siro} ({siro_sec / 3600:.2f} h) + csmsc {len(csmsc)} -> {out / 'metadata.list'}"
+    )
     return 0
 
 
@@ -65,7 +67,9 @@ def cmd_oversample(args) -> int:
     siro = [line for line in train if line.split("|")[1] == "siro"]
     other = [line for line in train if line.split("|")[1] != "siro"]
     (out / "train.list").write_text("".join(other + siro * args.factor), encoding="utf-8")
-    print(f"train.list: csmsc {len(other)}, siro {len(siro)} x{args.factor} = {len(siro) * args.factor}")
+    print(
+        f"train.list: csmsc {len(other)}, siro {len(siro)} x{args.factor} = {len(siro) * args.factor}"
+    )
     return 0
 
 
@@ -77,7 +81,9 @@ def main() -> int:
     b.add_argument("--selected", default="~/siro-voice/corpus/siro-sweet-b-v2/selected.csv")
     b.add_argument("--csmsc", default="~/siro-voice/data/csmsc/melo/metadata.list")
     b.add_argument("--sr", type=int, default=44100)
-    b.add_argument("--siro-wavs", default=None, help="folder of <id>.wav replacing selected.csv's clips")
+    b.add_argument(
+        "--siro-wavs", default=None, help="folder of <id>.wav replacing selected.csv's clips"
+    )
     o = sub.add_parser("oversample")
     o.add_argument("--out", required=True)
     o.add_argument("--factor", type=int, default=2)

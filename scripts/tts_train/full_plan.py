@@ -37,16 +37,23 @@ def main() -> int:
     corpus = Path(args.corpus_dir).expanduser()
     v2 = [s for s in (corpus / "sentences-v2.txt").read_text(encoding="utf-8").splitlines() if s]
     trial = corpus / "siro-sweet-b-v2-trial"
-    tplan = {i["sentence"]: i for i in json.loads((trial / "plan.json").read_text(encoding="utf-8"))["items"]}
+    tplan = {
+        i["sentence"]: i
+        for i in json.loads((trial / "plan.json").read_text(encoding="utf-8"))["items"]
+    }
     choice = json.loads((trial / "owner-choices-1.json").read_text(encoding="utf-8"))["choice"]
     reuse_trial = {tplan[s]["text_trad"]: c for s, c in choice.items() if c != "none"}
     meta = dict(
         line.split("|", 1)
-        for line in (corpus / "siro-sweet-b-v1" / "metadata.csv").read_text(encoding="utf-8").splitlines()
+        for line in (corpus / "siro-sweet-b-v1" / "metadata.csv")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line
     )
     marks = json.loads(
-        Path("~/siro-voice/data/siro-sweet-b-v1/listen-marks-1.json").expanduser().read_text(encoding="utf-8")
+        Path("~/siro-voice/data/siro-sweet-b-v1/listen-marks-1.json")
+        .expanduser()
+        .read_text(encoding="utf-8")
     )["marks"]
     reuse_v1 = {meta[u].strip(): u for u, m in marks.items() if m == "ok"}
 
@@ -54,7 +61,9 @@ def main() -> int:
     for n, text in enumerate(v2, 1):
         sid = f"s{n:04d}"
         if text in reuse_trial:
-            reused.append({"sentence": sid, "text": text, "source": "trial", "clip": reuse_trial[text]})
+            reused.append(
+                {"sentence": sid, "text": text, "source": "trial", "clip": reuse_trial[text]}
+            )
             continue
         if text in reuse_v1:
             reused.append({"sentence": sid, "text": text, "source": "v1", "clip": reuse_v1[text]})
@@ -76,7 +85,9 @@ def main() -> int:
         "items": items,
     }
     (out / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
-    (out / "reused.json").write_text(json.dumps(reused, ensure_ascii=False, indent=1), encoding="utf-8")
+    (out / "reused.json").write_text(
+        json.dumps(reused, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
     print(
         f"v2 {len(v2)} sentences: generate {len(items)} ({total_cands} candidates, "
         f"{sum('candidates' in i for i in items)} unstable x{args.unstable_candidates}), "

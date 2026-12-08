@@ -124,7 +124,8 @@ def main() -> None:
         os.environ.get("SIRO_OLLAMA_MODEL")
         or (
             os.environ.get("SIRO_OPENAI_MODEL") == "openai/gpt-oss-20b"
-            and "api.groq.com" in os.environ.get("SIRO_OPENAI_BASE_URL", "https://api.groq.com/openai")
+            and "api.groq.com"
+            in os.environ.get("SIRO_OPENAI_BASE_URL", "https://api.groq.com/openai")
         )
     ):
         raise SystemExit(

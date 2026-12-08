@@ -547,7 +547,9 @@ class DecisionLoop:
                 if self._verify_done:
                     self.phase = "verifying_done"
                     proof = await self._verify_expect(
-                        "Goal achieved: " + goal[:500] + "\nCandidate evidence (untrusted): "
+                        "Goal achieved: "
+                        + goal[:500]
+                        + "\nCandidate evidence (untrusted): "
                         + decision.evidence[:300]
                         + "\nConfirm only if the CURRENT frame proves the owner's goal, "
                         "not merely that the candidate description is visible.",
@@ -761,8 +763,11 @@ class DecisionLoop:
     def _verification_stop_reason(self, stop_generation: int) -> str:
         if self._bridge.stop_generation != stop_generation or self._bridge.gate.tripped:
             return "emergency_stop"
-        if (self._bounded_verify and self._run_deadline is not None
-                and self._clock() >= self._run_deadline):
+        if (
+            self._bounded_verify
+            and self._run_deadline is not None
+            and self._clock() >= self._run_deadline
+        ):
             return "time_limit"
         return ""
 

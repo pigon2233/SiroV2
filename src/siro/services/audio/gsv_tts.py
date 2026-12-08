@@ -184,9 +184,7 @@ def gsv_from_env(home: Path, project_root: Path) -> GsvLocalTTS | None:
             str(default_work / "SoVITS_weights" / "siro_v3_e8_s7248.pth"),
         )
     )
-    ref_audio = Path(
-        os.environ.get("SIRO_GSV_REF_AUDIO", str(default_work / "wavs" / "s0002.wav"))
-    )
+    ref_audio = Path(os.environ.get("SIRO_GSV_REF_AUDIO", str(default_work / "wavs" / "s0002.wav")))
     worker = project_root / "scripts" / "gsv_tts_worker.py"
     required = (python, worker, gsv_root, gpt_weights, sovits_weights, ref_audio)
     if not all(p.exists() for p in required):

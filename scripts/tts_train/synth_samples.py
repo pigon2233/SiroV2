@@ -33,7 +33,9 @@ def synth(run: Path, ckpt: Path, speaker: str) -> None:
     t2s = opencc.OpenCC("t2s").convert
     out = run / "samples" / ckpt.stem
     out.mkdir(parents=True, exist_ok=True)
-    tts = TTS(language="ZH", device="cpu", config_path=str(run / "config.json"), ckpt_path=str(ckpt))
+    tts = TTS(
+        language="ZH", device="cpu", config_path=str(run / "config.json"), ckpt_path=str(ckpt)
+    )
     sid = tts.hps.data.spk2id[speaker]
     for i, text in enumerate(SENTENCES, 1):
         tts.tts_to_file(t2s(text), sid, str(out / f"{i}.wav"), quiet=True)
@@ -59,8 +61,13 @@ def log_dnsmos(run: Path, out: Path) -> None:
     if not py.exists():
         return
     env = {**os.environ, "PATH": "/usr/bin:/bin", "CUDA_VISIBLE_DEVICES": ""}
-    r = subprocess.run([str(py), "-c", DNSMOS_CODE, *(str(out / f"{i}.wav") for i in (1, 2, 3))],
-                       capture_output=True, text=True, env=env, cwd="/tmp")
+    r = subprocess.run(
+        [str(py), "-c", DNSMOS_CODE, *(str(out / f"{i}.wav") for i in (1, 2, 3))],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd="/tmp",
+    )
     score = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "error"
     with (run / "samples" / "dnsmos.tsv").open("a", encoding="utf-8") as f:
         f.write(f"{out.name}\t{score}\n")
@@ -91,12 +98,17 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001 - keep watching; training must not depend on this
                 print(f"sample synthesis failed for {ckpt.name}: {exc!r}", flush=True)
         log = run / "console.log"
-        finished = log.exists() and log.read_text(errors="replace").rstrip().splitlines()[-1:] and \
-            log.read_text(errors="replace").rstrip().splitlines()[-1].startswith("=== exit 0")
+        finished = (
+            log.exists()
+            and log.read_text(errors="replace").rstrip().splitlines()[-1:]
+            and log.read_text(errors="replace").rstrip().splitlines()[-1].startswith("=== exit 0")
+        )
         if not args.watch:
             return 0
         if finished:
-            newest = max(run.glob("G_*.pth"), key=lambda p: int(re.findall(r"\d+", p.stem)[0]), default=None)
+            newest = max(
+                run.glob("G_*.pth"), key=lambda p: int(re.findall(r"\d+", p.stem)[0]), default=None
+            )
             if newest and not (run / "samples" / newest.stem / "3.wav").exists():
                 synth(run, newest, args.speaker)
             return 0

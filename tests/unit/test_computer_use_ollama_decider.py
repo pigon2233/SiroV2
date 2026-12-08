@@ -51,7 +51,9 @@ async def test_ollama_vision_decider_parses_chat_content() -> None:
             }
             return httpx.Response(200, json=body)
 
-    decider = OllamaVisionDecider(client=Client(), model="gemma4:e4b", base_url="http://ollama.test")
+    decider = OllamaVisionDecider(
+        client=Client(), model="gemma4:e4b", base_url="http://ollama.test"
+    )
     decision = await decider.decide("win", [], _obs())
     assert decision.kind == "act"
     assert decision.action is not None
@@ -106,9 +108,12 @@ def test_parse_decision_requires_expect_for_act() -> None:
 
 
 def test_parse_verify_statuses() -> None:
-    assert parse_verify(
-        '{"status":"confirmed","seen":"character select","scene":"menu","detail":"menu gone"}'
-    ).status == "confirmed"
+    assert (
+        parse_verify(
+            '{"status":"confirmed","seen":"character select","scene":"menu","detail":"menu gone"}'
+        ).status
+        == "confirmed"
+    )
     assert parse_verify('{"status":"nope"}').status == "unknown"
 
 
@@ -129,7 +134,9 @@ async def test_ollama_soft_recovers_persistent_bad_kind() -> None:
             body = {"message": {"role": "assistant", "content": '{"kind":"nope","confidence":0.5}'}}
             return httpx.Response(200, json=body)
 
-    decider = OllamaVisionDecider(client=Client(), model="gemma4:e4b", base_url="http://ollama.test")
+    decider = OllamaVisionDecider(
+        client=Client(), model="gemma4:e4b", base_url="http://ollama.test"
+    )
     decision = await decider.decide("win", [], _obs())
     assert decision.kind == "wait"
     assert "decider_soft" in decision.reason

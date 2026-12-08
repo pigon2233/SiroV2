@@ -59,9 +59,16 @@ def main() -> int:
     (out.parent / "settings.json").write_text(
         json.dumps({"lambd": args.lambd, "tau": args.tau, "nfe": args.nfe}), encoding="utf-8"
     )
-    state = {"stage": f"語音增強（{args.tag}）", "done": 0, "total": len(rows), "errors": 0,
-             "last_error": None, "started": datetime.now(TPE).isoformat(timespec="seconds"),
-             "finished": False, "failed": None}
+    state = {
+        "stage": f"語音增強（{args.tag}）",
+        "done": 0,
+        "total": len(rows),
+        "errors": 0,
+        "last_error": None,
+        "started": datetime.now(TPE).isoformat(timespec="seconds"),
+        "finished": False,
+        "failed": None,
+    }
     write_progress(state)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     last = 0.0
@@ -71,9 +78,16 @@ def main() -> int:
             try:
                 wav, sr = torchaudio.load(r["wav"])
                 wav = wav.mean(dim=0)
-                hwav, new_sr = enhance(wav, sr, device, nfe=args.nfe, solver="midpoint",
-                                       lambd=args.lambd, tau=args.tau,
-                                       run_dir=Path(args.run_dir).expanduser())
+                hwav, new_sr = enhance(
+                    wav,
+                    sr,
+                    device,
+                    nfe=args.nfe,
+                    solver="midpoint",
+                    lambd=args.lambd,
+                    tau=args.tau,
+                    run_dir=Path(args.run_dir).expanduser(),
+                )
                 sf.write(dst, hwav.cpu().numpy().clip(-1, 32767 / 32768), new_sr, subtype="PCM_16")
             except Exception as exc:  # noqa: BLE001 - record and continue
                 state["errors"] += 1

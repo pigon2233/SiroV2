@@ -241,28 +241,41 @@ def as_json(s: dict, run: str) -> dict:
     unc = lambda p: "\\\\wsl.localhost\\" + distro + p.replace("/", "\\")  # noqa: E731
     state = s["state"]
     if not os.path.exists(os.path.join(run, "train.log")):
-        prep = subprocess.run(["pgrep", "-f", "[p]reprocess_text.py|[p]repare_mix.py"], capture_output=True)
+        prep = subprocess.run(
+            ["pgrep", "-f", "[p]reprocess_text.py|[p]repare_mix.py"], capture_output=True
+        )
         state = "資料準備中" if prep.returncode == 0 else "尚未開始"
     samples = []
-    for d in sorted(glob.glob(os.path.join(run, "samples", "G_*")),
-                    key=lambda d: int(re.findall(r"\d+", os.path.basename(d))[-1]), reverse=True):
+    for d in sorted(
+        glob.glob(os.path.join(run, "samples", "G_*")),
+        key=lambda d: int(re.findall(r"\d+", os.path.basename(d))[-1]),
+        reverse=True,
+    ):
         try:
             texts = open(os.path.join(d, "sentences.txt"), encoding="utf-8").read().splitlines()
         except OSError:
             texts = []
         files = [os.path.join(d, f"{i}.wav") for i in (1, 2, 3)]
         if all(os.path.exists(f) for f in files):
-            samples.append({"step": int(re.findall(r"\d+", os.path.basename(d))[-1]),
-                            "items": [{"text": texts[i] if i < len(texts) else f"第 {i + 1} 句",
-                                       "path": unc(f)} for i, f in enumerate(files)]})
+            samples.append(
+                {
+                    "step": int(re.findall(r"\d+", os.path.basename(d))[-1]),
+                    "items": [
+                        {"text": texts[i] if i < len(texts) else f"第 {i + 1} 句", "path": unc(f)}
+                        for i, f in enumerate(files)
+                    ],
+                }
+            )
     return {
         "now": f"{s['now']:%H:%M:%S}",
         "state": state,
         "step": s.get("step"),
         "total": s.get("total"),
         "lines": [[k, v] for k, v in lines(s) if k != "狀態"],
-        "rows": [[step, round(v[3], 3), round(v[5], 3), round(v[4], 3), round(v[1], 3), round(v[0], 3)]
-                 for _, step, v in s["rows"]],
+        "rows": [
+            [step, round(v[3], 3), round(v[5], 3), round(v[4], 3), round(v[1], 3), round(v[0], 3)]
+            for _, step, v in s["rows"]
+        ],
         "samples": samples,
     }
 
@@ -273,7 +286,11 @@ def write_samples_page(run: str, page_dir: str) -> None:
 
     src = os.path.join(run, "samples")
     dirs = sorted(
-        (d for d in glob.glob(os.path.join(src, "G_*")) if os.path.exists(os.path.join(d, "3.wav"))),
+        (
+            d
+            for d in glob.glob(os.path.join(src, "G_*"))
+            if os.path.exists(os.path.join(d, "3.wav"))
+        ),
         key=lambda d: int(re.findall(r"\d+", os.path.basename(d))[-1]),
         reverse=True,
     )
@@ -291,10 +308,15 @@ def write_samples_page(run: str, page_dir: str) -> None:
             if not os.path.exists(os.path.join(dst, f"{i}.wav")):
                 shutil.copyfile(os.path.join(d, f"{i}.wav"), os.path.join(dst, f"{i}.wav"))
             label = html.escape(texts[i - 1]) if len(texts) >= i else f"第 {i} 句"
-            items.append(f'<div class="s">{label}<audio controls preload="none" src="samples/{name}/{i}.wav"></audio></div>')
+            items.append(
+                f'<div class="s">{label}<audio controls preload="none" src="samples/{name}/{i}.wav"></audio></div>'
+            )
         step = int(re.findall(r"\d+", name)[-1])
         blocks.append(f'<div class="card"><b>第 {step:,} 步</b>{"".join(items)}</div>')
-    body = "".join(blocks) or '<p class="muted">還沒有測試句。每 5,000 步的存檔出現後幾分鐘內會自動產生。</p>'
+    body = (
+        "".join(blocks)
+        or '<p class="muted">還沒有測試句。每 5,000 步的存檔出現後幾分鐘內會自動產生。</p>'
+    )
     page = f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>SIRO 測試句</title><style>
 :root{{color-scheme:light dark;--bg:#f6f6f4;--fg:#222;--card:#fff;--muted:#777}}
@@ -315,7 +337,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", default=os.path.expanduser("~/siro-voice/runs/mix-v2"))
     ap.add_argument("--html", help="write an HTML page here instead of printing text")
-    ap.add_argument("--json", action="store_true", help="print one JSON object (for TrainingMonitor.ps1)")
+    ap.add_argument(
+        "--json", action="store_true", help="print one JSON object (for TrainingMonitor.ps1)"
+    )
     args = ap.parse_args()
     s = collect(args.run)
     if args.json:

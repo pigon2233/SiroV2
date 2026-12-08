@@ -33,7 +33,10 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=8)
     args = ap.parse_args()
     trial = Path(args.trial).expanduser()
-    cands = [json.loads(line) for line in (trial / "candidates.jsonl").read_text(encoding="utf-8").splitlines()]
+    cands = [
+        json.loads(line)
+        for line in (trial / "candidates.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
     raw_path = trial / "trial_raw.jsonl"
     done = {}
     if raw_path.exists():
@@ -113,7 +116,9 @@ def main() -> int:
         for s in {r["sentence"] for r in rows}:
             a, b = best[(s, "trad")]["_score"][0], best[(s, "simp")]["_score"][0]
             win["tie" if abs(a - b) < 1e-9 else ("trad" if a < b else "simp")] += 1
-        print(f"  每句最佳候選誰比較好（字錯率）：繁體 {win['trad']}、簡體 {win['simp']}、平手 {win['tie']}")
+        print(
+            f"  每句最佳候選誰比較好（字錯率）：繁體 {win['trad']}、簡體 {win['simp']}、平手 {win['tie']}"
+        )
     gen = [r["gen_sec"] for r in rows]
     print(f"  生成時間：平均 {statistics.mean(gen):.2f} 秒／候選，共 {sum(gen) / 60:.1f} 分鐘")
     return 0

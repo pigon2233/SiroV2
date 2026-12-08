@@ -48,7 +48,9 @@ def main() -> int:
     trial = Path(args.trial).expanduser()
     page_dir = Path(args.page_dir).expanduser()
     rows = list(csv.DictReader(open(trial / "trial_quality.csv", encoding="utf-8")))
-    plan = json.loads(Path(args.plan or trial / "plan.json").expanduser().read_text(encoding="utf-8"))
+    plan = json.loads(
+        Path(args.plan or trial / "plan.json").expanduser().read_text(encoding="utf-8")
+    )
     wanted = {i["sentence"] for i in plan["items"]}
     rows = [r for r in rows if r["sentence"] in wanted]
     sub = Path(args.page_name).stem

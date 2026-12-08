@@ -223,7 +223,8 @@ def annotate_coord_grid(
         draw.line([(cx, cy - 14), (cx, cy + 14)], fill=(255, 70, 70), width=2)
         draw.text(
             (min(width - 90, cx + 6), min(height - 14, cy + 6)),
-            f"{cx},{cy}", fill=(255, 70, 70),
+            f"{cx},{cy}",
+            fill=(255, 70, 70),
         )
         out = io.BytesIO()
         image.save(out, format="JPEG", quality=72)
