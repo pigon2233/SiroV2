@@ -27,7 +27,8 @@ config/body-assets/*/
 *.db-wal
 *.db-shm
 runtime-data/
-/models/
+/models/*
+!/models/siro-gsv-v3/
 firmware/esp32/include/secrets.h
 recordings/
 screenshots/

@@ -169,22 +169,30 @@ def gsv_from_env(home: Path, project_root: Path) -> GsvLocalTTS | None:
     del home
     default_root = Path("/mnt/e/GPT-SoVITS") if os.name != "nt" else Path(r"E:\GPT-SoVITS")
     default_work = Path("/mnt/e/siro-gsv-v3") if os.name != "nt" else Path(r"E:\siro-gsv-v3")
+    repo_weights = project_root / "models" / "siro-gsv-v3"
     gsv_root = Path(os.environ.get("SIRO_GSV_ROOT", str(default_root)))
-    python = Path(
-        os.environ.get("SIRO_GSV_PYTHON", str(gsv_root / ".venv" / "Scripts" / "python.exe"))
+    win_py = gsv_root / ".venv" / "Scripts" / "python.exe"
+    posix_py = gsv_root / ".venv" / "bin" / "python"
+    default_py = win_py if win_py.exists() or not posix_py.exists() else posix_py
+    python = Path(os.environ.get("SIRO_GSV_PYTHON", str(default_py)))
+    default_gpt = (
+        repo_weights / "siro_v3-e12.ckpt"
+        if (repo_weights / "siro_v3-e12.ckpt").is_file()
+        else default_work / "GPT_weights" / "siro_v3-e12.ckpt"
     )
-    gpt_weights = Path(
-        os.environ.get(
-            "SIRO_GSV_GPT_WEIGHTS", str(default_work / "GPT_weights" / "siro_v3-e12.ckpt")
-        )
+    default_sovits = (
+        repo_weights / "siro_v3_e8_s7248.pth"
+        if (repo_weights / "siro_v3_e8_s7248.pth").is_file()
+        else default_work / "SoVITS_weights" / "siro_v3_e8_s7248.pth"
     )
-    sovits_weights = Path(
-        os.environ.get(
-            "SIRO_GSV_SOVITS_WEIGHTS",
-            str(default_work / "SoVITS_weights" / "siro_v3_e8_s7248.pth"),
-        )
+    default_ref = (
+        repo_weights / "s0002.wav"
+        if (repo_weights / "s0002.wav").is_file()
+        else default_work / "wavs" / "s0002.wav"
     )
-    ref_audio = Path(os.environ.get("SIRO_GSV_REF_AUDIO", str(default_work / "wavs" / "s0002.wav")))
+    gpt_weights = Path(os.environ.get("SIRO_GSV_GPT_WEIGHTS", str(default_gpt)))
+    sovits_weights = Path(os.environ.get("SIRO_GSV_SOVITS_WEIGHTS", str(default_sovits)))
+    ref_audio = Path(os.environ.get("SIRO_GSV_REF_AUDIO", str(default_ref)))
     worker = project_root / "scripts" / "gsv_tts_worker.py"
     required = (python, worker, gsv_root, gpt_weights, sovits_weights, ref_audio)
     if not all(p.exists() for p in required):

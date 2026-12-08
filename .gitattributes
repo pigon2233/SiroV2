@@ -8,3 +8,7 @@ scripts/* text eol=lf
 # Secret-gate pins hash exact bytes; keep them LF on Windows checkouts.
 src/siro/services/agent/gpt_oss_profile.json text eol=lf
 docs/runtime-evolution/** text eol=lf
+
+# SIRO v3 GPT-SoVITS voice weights (>100 MB; tracked via Git LFS)
+models/siro-gsv-v3/*.ckpt filter=lfs diff=lfs merge=lfs -text
+models/siro-gsv-v3/*.pth filter=lfs diff=lfs merge=lfs -text
