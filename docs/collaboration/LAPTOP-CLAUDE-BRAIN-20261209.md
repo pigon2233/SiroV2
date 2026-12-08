@@ -23,6 +23,7 @@
 
 ## 驗證
 
+- 全套 pytest：3836 passed／15 failed→修正 `test_l3_brain_routing` 的額度斷言後剩 14 個，皆在改動前 `910d20d` 同樣失敗（launcher、tool_catalog、computer_use_chat_hook、frontend speech）。
 - `pytest tests/unit/test_model_router.py tests/integration/test_chat_route_memory_privacy.py tests/unit/test_brain_chat.py` 通過；
   `ruff check`／`ruff format --check`／`mypy src/siro/adapters/models` 通過。
 - 真實整合（隔離閘道：本工作區、埠 8010、暫存資料目錄、主人帳號已登入的 claude、真 Groq）：

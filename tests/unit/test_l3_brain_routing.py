@@ -165,7 +165,9 @@ def test_choose_conversation_model_wires_gemini_and_daily_budget(tmp_path: Path)
 
 def test_laptop_env_has_l3_budget_and_cpu_ollama_defaults() -> None:
     text = (REPO_ROOT / "config" / "hosts" / "laptop.env").read_text(encoding="utf-8")
-    assert "SIRO_CLAUDE_DAILY_BUDGET_CALLS=30" in text
+    # D83: Claude is the laptop's main brain, so the budget covers every ordinary turn.
+    assert "SIRO_CLAUDE_DAILY_BUDGET_CALLS=400" in text
+    assert "SIRO_CHAT_ROUTE=claude" in text
     assert "SIRO_OLLAMA_GPU_LAYERS=0" in text
     assert "SIRO_OLLAMA_KEEP_ALIVE=2m" in text
     assert "SIRO_BRAIN_SKIP_PERMISSIONS=1" in text
