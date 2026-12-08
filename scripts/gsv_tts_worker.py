@@ -66,6 +66,18 @@ def main() -> int:
     import opencc
     import soundfile as sf
     import torch
+    import torchaudio
+
+    _orig_torchaudio_load = torchaudio.load
+
+    def _safe_torchaudio_load(uri, *largs, **lkwargs):
+        try:
+            return _orig_torchaudio_load(uri, *largs, **lkwargs)
+        except (ImportError, OSError):
+            data, sr = sf.read(str(uri), dtype="float32", always_2d=True)
+            return torch.from_numpy(data.T.copy()), int(sr)
+
+    torchaudio.load = _safe_torchaudio_load
     from TTS_infer_pack.TTS import TTS, TTS_Config
 
     device = args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu"
