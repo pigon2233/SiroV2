@@ -502,7 +502,8 @@ def create_app(
                     await activation_owner.suspend()
             release_started = True
             warm = getattr(speech_to_text, "warm", None)
-            speech_warmup = asyncio.create_task(warm()) if callable(warm) else None
+            if callable(warm) and os.environ.get("SIRO_STT_WARM", "1") != "0":
+                speech_warmup = asyncio.create_task(warm())
             tts_warm = getattr(text_to_speech, "warm", None)
             if callable(tts_warm) and os.environ.get("SIRO_TTS_WARM", "1") != "0":
                 tts_warmup = asyncio.create_task(tts_warm())
@@ -2028,64 +2029,71 @@ def _run_gateway(
     kokoro_voices = kokoro_dir / "voices-v1.0.bin"
     text_to_speech: SpeechSynthesizer
     project_root = Path(__file__).parents[4]
-    qwen_python = data_dir / "qwen-tts-venv" / "bin" / "python"
-    qwen_model = data_dir / "models" / "qwen3-tts-0.6b-base"
-    qwen_reference = data_dir / "qwen3-siro-anime-daughter-v1.wav"
-    qwen_text = "爸爸，你回來啦？我等你好久了。今天有沒有發生什麼有趣的事？"  # noqa: RUF001
-    qwen_voice_id = "anime-daughter-v1"
-    voice_profile_path = os.environ.get("SIRO_QWEN_VOICE_PROFILE")
-    voice_profile = QwenVoiceProfile.load(Path(voice_profile_path)) if voice_profile_path else None
-    if voice_profile is not None:
-        qwen_reference = voice_profile.reference_wav
-        qwen_text = voice_profile.reference_text
-        qwen_voice_id = voice_profile.voice_id
-    qwen_worker = project_root / "scripts" / "qwen_tts_worker.py"
-    if all(path.exists() for path in (qwen_python, qwen_model, qwen_reference, qwen_worker)):
-        text_to_speech = QwenReferenceTTS(
-            qwen_python,
-            qwen_worker,
-            qwen_model,
-            qwen_reference,
-            qwen_text,
-            data_dir
-            / "tts-cache"
-            / (qwen_voice_id if voice_profile else "qwen3-siro-anime-daughter-v1"),
-            lifecycle=runtime_profile == "candidate" or voice_profile is not None,
-        )
-        state.routes["tts"] = "local:qwen3-tts-0.6b-base:" + qwen_voice_id
-    elif voice_profile is not None:
-        raise ValueError("configured Qwen voice assets are unavailable")
-    elif kokoro_model.is_file() and kokoro_voices.is_file():
-        text_to_speech = KokoroLocalTTS(str(kokoro_model), str(kokoro_voices))
-        state.routes["tts"] = "local:kokoro-82m-zf-xiaobei"
-    else:
-        text_to_speech = EdgeNeuralTTS()
-        state.routes["tts"] = "edge:zh-TW-HsiaoChenNeural"
-    # SIRO_TTS_ENGINE=melo (default): the fine-tuned MeloTTS voice, with the voice chosen
-    # above kept as an automatic fallback. SIRO_TTS_ENGINE=gsv selects the fine-tuned
-    # GPT-SoVITS v2ProPlus voice (SIRO v3), falling back to MeloTTS and then the base voice.
-    # SIRO_TTS_ENGINE=qwen restores the previous voice.
     tts_engine = os.environ.get("SIRO_TTS_ENGINE", "melo")
     if tts_engine not in {"gsv", "melo", "qwen"}:
         raise ValueError("SIRO_TTS_ENGINE must be gsv, melo, or qwen")
-    if tts_engine in {"gsv", "melo"}:
-        from siro.services.audio.melo_tts import FallbackTTS, melo_from_env
-
-        melo = melo_from_env(Path.home(), project_root)
-        if melo is not None:
-            text_to_speech = FallbackTTS(melo, text_to_speech)
-            state.routes["tts"] = (
-                f"local:melo-mix-v2:siro-mix{os.environ.get('SIRO_MELO_SPEAKER_MIX', '0.8')}"
-                f"+fallback:{state.routes['tts']}"
-            )
+    if kokoro_model.is_file() and kokoro_voices.is_file():
+        light_tts: SpeechSynthesizer = KokoroLocalTTS(str(kokoro_model), str(kokoro_voices))
+        light_route = "local:kokoro-82m-zf-xiaobei"
+    else:
+        light_tts = EdgeNeuralTTS()
+        light_route = "edge:zh-TW-HsiaoChenNeural"
     if tts_engine == "gsv":
         from siro.services.audio.gsv_tts import gsv_from_env
         from siro.services.audio.melo_tts import FallbackTTS
 
         gsv = gsv_from_env(Path.home(), project_root)
         if gsv is not None:
-            text_to_speech = FallbackTTS(gsv, text_to_speech)
-            state.routes["tts"] = f"local:gsv-v2proplus:siro-v3+fallback:{state.routes['tts']}"
+            # Keep GSV paired only with the lightweight fallback so a cold-start timeout
+            # never cascades into spawning Melo + Qwen PyTorch workers back-to-back.
+            text_to_speech = FallbackTTS(gsv, light_tts)
+            state.routes["tts"] = f"local:gsv-v2proplus:siro-v3+fallback:{light_route}"
+        else:
+            text_to_speech = light_tts
+            state.routes["tts"] = light_route
+    else:
+        qwen_python = data_dir / "qwen-tts-venv" / "bin" / "python"
+        qwen_model = data_dir / "models" / "qwen3-tts-0.6b-base"
+        qwen_reference = data_dir / "qwen3-siro-anime-daughter-v1.wav"
+        qwen_text = "爸爸，你回來啦？我等你好久了。今天有沒有發生什麼有趣的事？"  # noqa: RUF001
+        qwen_voice_id = "anime-daughter-v1"
+        voice_profile_path = os.environ.get("SIRO_QWEN_VOICE_PROFILE")
+        voice_profile = (
+            QwenVoiceProfile.load(Path(voice_profile_path)) if voice_profile_path else None
+        )
+        if voice_profile is not None:
+            qwen_reference = voice_profile.reference_wav
+            qwen_text = voice_profile.reference_text
+            qwen_voice_id = voice_profile.voice_id
+        qwen_worker = project_root / "scripts" / "qwen_tts_worker.py"
+        if all(path.exists() for path in (qwen_python, qwen_model, qwen_reference, qwen_worker)):
+            text_to_speech = QwenReferenceTTS(
+                qwen_python,
+                qwen_worker,
+                qwen_model,
+                qwen_reference,
+                qwen_text,
+                data_dir
+                / "tts-cache"
+                / (qwen_voice_id if voice_profile else "qwen3-siro-anime-daughter-v1"),
+                lifecycle=runtime_profile == "candidate" or voice_profile is not None,
+            )
+            state.routes["tts"] = "local:qwen3-tts-0.6b-base:" + qwen_voice_id
+        elif voice_profile is not None:
+            raise ValueError("configured Qwen voice assets are unavailable")
+        else:
+            text_to_speech = light_tts
+            state.routes["tts"] = light_route
+        if tts_engine == "melo":
+            from siro.services.audio.melo_tts import FallbackTTS, melo_from_env
+
+            melo = melo_from_env(Path.home(), project_root)
+            if melo is not None:
+                text_to_speech = FallbackTTS(melo, text_to_speech)
+                state.routes["tts"] = (
+                    f"local:melo-mix-v2:siro-mix{os.environ.get('SIRO_MELO_SPEAKER_MIX', '0.8')}"
+                    f"+fallback:{state.routes['tts']}"
+                )
     state.routes["audio"] = (
         "local:faster-whisper-small"
         if local_whisper

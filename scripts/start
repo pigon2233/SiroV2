@@ -21,9 +21,17 @@ mkdir -p "$(dirname "$pid_file")"
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
 if [[ "$#" -eq 0 ]]; then
-  uv run python scripts/launch_companion.py &
+  if [[ "${UV_NO_SYNC:-}" == "1" && -n "${UV_PROJECT_ENVIRONMENT:-}" && -x "${UV_PROJECT_ENVIRONMENT}/bin/python" ]]; then
+    "${UV_PROJECT_ENVIRONMENT}/bin/python" scripts/launch_companion.py &
+  else
+    uv run python scripts/launch_companion.py &
+  fi
 elif [[ "$#" -eq 1 && "$1" == "--demo" ]]; then
-  uv run siro-gateway &
+  if [[ "${UV_NO_SYNC:-}" == "1" && -n "${UV_PROJECT_ENVIRONMENT:-}" && -x "${UV_PROJECT_ENVIRONMENT}/bin/siro-gateway" ]]; then
+    "${UV_PROJECT_ENVIRONMENT}/bin/siro-gateway" &
+  else
+    uv run siro-gateway &
+  fi
 else
   echo "usage: scripts/start PID_FILE [--demo]" >&2
   exit 2
