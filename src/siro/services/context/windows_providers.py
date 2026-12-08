@@ -9,14 +9,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import os
-import shutil
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 
+from siro.host import WSL_POWERSHELL as WSL_POWERSHELL
+from siro.host import resolve_powershell_path
 from siro.services.context.work_context import AppSnapshot, WorkContext
 
-WSL_POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 RUN_SECONDS = 10.0
 MAX_OUTPUT = 4 * 1024 * 1024
 Runner = Callable[[str], Awaitable[str | None]]
@@ -58,9 +57,7 @@ SCREEN_SCRIPT = (
 
 
 def powershell_path() -> str | None:
-    if os.environ.get("WSL_DISTRO_NAME") and os.path.exists(WSL_POWERSHELL):
-        return WSL_POWERSHELL
-    return shutil.which("powershell.exe") or shutil.which("powershell")
+    return resolve_powershell_path()
 
 
 def encoded(script: str) -> str:
@@ -70,7 +67,7 @@ def encoded(script: str) -> str:
 
 def powershell_runner() -> Runner | None:
     executable = powershell_path()
-    if executable is None or not (os.name == "nt" or os.environ.get("WSL_DISTRO_NAME")):
+    if executable is None:
         return None
 
     async def run(script: str) -> str | None:

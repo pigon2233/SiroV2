@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import tempfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from siro.host import resolve_claude_binary
 from siro.ports.models import ToolDefinition
 from siro.services.tools.execution import (
     ExecutionContext,
@@ -59,13 +59,7 @@ def claude_model() -> str:
 
 
 def claude_binary() -> Path | None:
-    configured = os.environ.get("SIRO_CLAUDE_BIN")
-    found = configured or shutil.which("claude")
-    if not found:
-        # The launcher PATH has no Windows side; WSL can still run the npm-installed CLI.
-        shims = sorted(Path("/mnt/c/Users").glob("*/AppData/Roaming/npm/claude"))
-        found = str(shims[0]) if shims else None
-    return Path(found) if found else None
+    return resolve_claude_binary()
 
 
 def claude_ready(binary: Path | None = None) -> bool:

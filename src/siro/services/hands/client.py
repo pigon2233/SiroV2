@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+from siro.host import default_hands_binary, hands_binary_path
 
 BIN_ENV = "SIRO_HANDS_BIN"
 REQUEST_TIMEOUT = 10.0
@@ -17,13 +19,11 @@ class HandsError(RuntimeError):
 
 
 def default_binary() -> Path:
-    root = Path(__file__).resolve().parents[4]
-    return root / "tools" / "siro-hands" / "target" / "release" / "siro-hands.exe"
+    return default_hands_binary()
 
 
-def binary_from_env(env: dict[str, str] | None = None) -> Path:
-    values = os.environ if env is None else env
-    return Path(values[BIN_ENV]) if values.get(BIN_ENV) else default_binary()
+def binary_from_env(env: Mapping[str, str] | None = None) -> Path:
+    return hands_binary_path(env)
 
 
 class HandsClient:

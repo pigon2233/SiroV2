@@ -31,3 +31,40 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           install -m 755 /tmp/nats-server-v2.15.0-linux-amd64/nats-server "$HOME/.local/bin/nats-server"
       - run: scripts/check
+
+  laptop-smoke:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.18"
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --locked --all-groups
+      - name: Start gateway with laptop.env and check /health/ready
+        run: |
+          set -euo pipefail
+          set -a
+          source config/hosts/laptop.env
+          set +a
+          export SIRO_DATA_DIR="$(mktemp -d)"
+          export SIRO_GATEWAY_PORT=18765
+          export SIRO_RUNTIME_PROFILE=candidate
+          export SIRO_OLLAMA_MODEL=synthetic-smoke
+          export SIRO_WORKSPACE_ENABLED=0
+          export SIRO_CONTEXT_SUMMARY_ENABLED=0
+          export SIRO_MEMORY_ORGANIZATION_ENABLED=0
+          uv run python -c "from siro.services.presentation.gateway import main; main()" &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            if body="$(curl -fsS "http://127.0.0.1:${SIRO_GATEWAY_PORT}/health/ready" 2>/dev/null)"; then
+              echo "ready: ${body}"
+              echo "${body}" | grep -q '"healthy"'
+              exit 0
+            fi
+            sleep 0.25
+          done
+          echo "gateway did not become ready under config/hosts/laptop.env" >&2
+          exit 1

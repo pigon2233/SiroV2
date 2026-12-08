@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from siro.host import hands_enabled
 from siro.ports.models import ToolDefinition
 from siro.services.hands.agent import HandsAgent, JsonChat
 from siro.services.hands.client import HandsClient, binary_from_env
@@ -85,9 +86,9 @@ def from_env(
 ) -> HandsTool | None:
     """None when switched off, the helper is not built, or no local model is configured."""
     values = os.environ if env is None else env
-    if values.get(FLAG, "1") == "0":
+    if not hands_enabled(values):
         return None
-    client = HandsClient(binary_from_env(dict(values)))
+    client = HandsClient(binary_from_env(values))
     if not client.available:
         return None
     if decide is None:

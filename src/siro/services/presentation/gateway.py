@@ -53,6 +53,7 @@ from siro.core.sensor_reactions import (
     parse_quiet_hours,
 )
 from siro.evolve.http import router_from_env as evolve_router_from_env
+from siro.host import detect_host_capabilities
 from siro.persistence.affect import SQLiteAffectRepository
 from siro.persistence.consolidation import SQLiteConsolidationRepository
 from siro.persistence.profile import SQLiteProfileSource
@@ -783,6 +784,7 @@ def create_app(
         require_token(authorization)
         return {
             "features": feature_status() if feature_status is not None else {},
+            "host_capabilities": detect_host_capabilities().as_dict(),
             "runtime_profile": runtime_profile,
             "configuration_source": configuration_source,
             "presentation": {"owner": "desktop" if desktop_renderer is not None else "web"},

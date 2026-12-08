@@ -86,7 +86,7 @@ class BrainService:
             return None
         root = workspace.brain_dir(values, claude_binary())
         try:
-            seed_workspace(root)
+            seed_workspace(root, values)
         except OSError:
             log.warning("brain workspace unavailable", exc_info=True)
             return None

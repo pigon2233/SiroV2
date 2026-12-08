@@ -99,6 +99,7 @@ class BrainRunner:
         self._max_turns = int(values.get("SIRO_BRAIN_MAX_TURNS", "30"))
         self._timeout = float(values.get("SIRO_BRAIN_TIMEOUT", "600"))
         self._session_max = int(values.get("SIRO_BRAIN_SESSION_MAX_TURNS", "40"))
+        self._skip_permissions = values.get("SIRO_BRAIN_SKIP_PERMISSIONS", "0") == "1"
         self._environment = restricted_environment(("SIRO_CLAUDE_BIN", "CLAUDE_CONFIG_DIR"))
         self._lock = asyncio.Lock()
         self.cooldown_until: float = 0.0
@@ -213,15 +214,19 @@ class BrainRunner:
             self._model,
             "--output-format",
             "json",
-            "--permission-mode",
-            "acceptEdits",
-            "--allowedTools",
-            ALLOWED_TOOLS,
-            "--disallowedTools",
-            ",".join(DENIED_TOOLS),
-            "--max-turns",
-            str(self._max_turns),
         ]
+        if self._skip_permissions:
+            argv.append("--dangerously-skip-permissions")
+        else:
+            argv += [
+                "--permission-mode",
+                "acceptEdits",
+                "--allowedTools",
+                ALLOWED_TOOLS,
+                "--disallowedTools",
+                ",".join(DENIED_TOOLS),
+            ]
+        argv += ["--max-turns", str(self._max_turns)]
         if session_id:
             argv += ["--resume", session_id]
         return argv
@@ -321,7 +326,8 @@ class BrainRunner:
         return result
 
 
-def seed_workspace(root: Path) -> Path:
-    from siro.services.hands.client import binary_from_env
+def seed_workspace(root: Path, env: Mapping[str, str] | None = None) -> Path:
+    from siro.host import hands_binary_path, hands_enabled
 
-    return workspace.seed(root, binary_from_env())
+    hands_binary = hands_binary_path(env) if hands_enabled(env) else None
+    return workspace.seed(root, hands_binary)

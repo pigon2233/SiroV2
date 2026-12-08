@@ -6,10 +6,11 @@ Seeded once, never overwritten: the brain edits these files itself.
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
+
+from siro.host import resolve_brain_dir
 
 CLAUDE_MD = """# 你是 SIRO 的大腦
 
@@ -86,13 +87,7 @@ def brain_dir(env: Mapping[str, str] | None = None, claude: Path | None = None) 
     """SIRO_BRAIN_DIR, else next to the data dir. The npm claude on Windows cannot edit files
     under \\wsl.localhost (it treats them as sensitive), so with that CLI the workspace
     lives in the Windows profile (``/mnt/c/Users/<name>/.local/share/siro/brain``)."""
-    values = os.environ if env is None else env
-    if configured := values.get("SIRO_BRAIN_DIR"):
-        return Path(configured)
-    if claude is not None and (match := re.match(r"^(/mnt/[a-z]/Users/[^/]+)/", claude.as_posix())):
-        return Path(match.group(1)) / ".local" / "share" / "siro" / "brain"
-    data = Path(values.get("SIRO_DATA_DIR", ".siro-data"))
-    return data.parent / "brain" if data.name == "data" else data / "brain"
+    return resolve_brain_dir(env, claude)
 
 
 def windows_path(path: Path) -> str:

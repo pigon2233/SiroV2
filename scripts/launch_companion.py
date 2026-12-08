@@ -66,12 +66,10 @@ def _apply_candidate_vrm(root: Path, selected: VerifiedRelease | None) -> None:
     os.environ["SIRO_VRM_MODEL_MANIFEST"] = str(manifest)
 
 
-def main() -> None:
-    root = Path(__file__).resolve().parents[1]
-    os.chdir(root)
-    selected = _selected_release(root)
-    settings = root / ".env.local"
-    allowed = {
+_ALLOWED_ENV_KEYS = frozenset(
+    {
+        "SIRO_HOST",
+        "SIRO_HOST_CONFIG",
         "SIRO_OPENAI_BASE_URL",
         "SIRO_OPENAI_MODEL",
         "SIRO_OPENAI_API_KEY",
@@ -81,6 +79,7 @@ def main() -> None:
         "SIRO_OLLAMA_CONTEXT_LENGTH",
         "SIRO_OLLAMA_EMBED_KEEP_ALIVE",
         "SIRO_OLLAMA_EMBED_GPU_LAYERS",
+        "SIRO_CONTEXT_TOKEN_BUDGET_ENABLED",
         "SIRO_PROMPT_LAYOUT",
         "SIRO_WEB_SEARCH",
         "SIRO_BRAVE_API_KEY",
@@ -93,6 +92,12 @@ def main() -> None:
         "SIRO_CLAUDE_MODEL",
         "SIRO_CLAUDE_BIN",
         "SIRO_CLAUDE_ENABLED",
+        "SIRO_BRAIN",
+        "SIRO_BRAIN_DIR",
+        "SIRO_BRAIN_MODEL",
+        "SIRO_BRAIN_SKIP_PERMISSIONS",
+        "SIRO_HANDS",
+        "SIRO_WINDOWS_CONTEXT",
         "SIRO_TTS_ENGINE",
         "SIRO_MELO_SPEAKER_MIX",
         "SIRO_MELO_DEVICE",
@@ -106,13 +111,53 @@ def main() -> None:
         "SIRO_GSV_VERSION",
         "SIRO_GSV_DEVICE",
     }
-    if settings.is_file():
-        for line in settings.read_text().splitlines():
-            if not line.strip() or line.lstrip().startswith("#") or "=" not in line:
-                continue
-            key, value = line.removeprefix("export ").split("=", 1)
-            if key.strip() in allowed:
-                os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+)
+
+
+def _apply_env_file(path: Path, env: dict[str, str] | os._Environ[str]) -> None:
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#") or "=" not in line:
+            continue
+        key, value = line.removeprefix("export ").split("=", 1)
+        cleaned = key.strip()
+        if cleaned in _ALLOWED_ENV_KEYS:
+            env.setdefault(cleaned, value.strip().strip("\"'"))
+
+
+def load_host_env(root: Path, env: dict[str, str] | os._Environ[str] | None = None) -> Path | None:
+    """Load .env.local first, then optional config/hosts/<SIRO_HOST>.env for remaining defaults.
+
+    Precedence: process env > .env.local > host profile env.
+    When neither SIRO_HOST nor SIRO_HOST_CONFIG is set, only .env.local is read.
+    """
+    target = os.environ if env is None else env
+    _apply_env_file(root / ".env.local", target)
+    explicit = target.get("SIRO_HOST_CONFIG", "").strip()
+    host = target.get("SIRO_HOST", "").strip()
+    host_path: Path | None = None
+    if explicit:
+        candidate = Path(explicit)
+        host_path = candidate if candidate.is_absolute() else root / candidate
+        if not host_path.is_file():
+            raise SystemExit(f"SIRO_HOST_CONFIG not found: {host_path}")
+    elif host:
+        if "/" in host or "\\" in host or host in {".", ".."}:
+            raise SystemExit(f"Invalid SIRO_HOST: {host}")
+        host_path = root / "config" / "hosts" / f"{host}.env"
+        if not host_path.is_file():
+            raise SystemExit(f"SIRO_HOST profile not found: {host_path}")
+    if host_path is not None:
+        _apply_env_file(host_path, target)
+    return host_path
+
+
+def main() -> None:
+    root = Path(__file__).resolve().parents[1]
+    os.chdir(root)
+    selected = _selected_release(root)
+    load_host_env(root)
     if not (
         os.environ.get("SIRO_OLLAMA_MODEL")
         or (os.environ.get("SIRO_OPENAI_MODEL") and os.environ.get("SIRO_OPENAI_API_KEY"))
