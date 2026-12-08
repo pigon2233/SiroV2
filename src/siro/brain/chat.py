@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -43,10 +43,6 @@ INSTRUCTION = (
 
 def route_is_claude(env: Mapping[str, str] | None = None) -> bool:
     return (os.environ if env is None else env).get(ROUTE_ENV, "local") == "claude"
-
-
-def route_is_agy(env: Mapping[str, str] | None = None) -> bool:
-    return (os.environ if env is None else env).get(ROUTE_ENV, "local") == "agy"
 
 
 def render(request: ModelRequest) -> tuple[str, str]:
@@ -277,7 +273,7 @@ class ClaudeChatModel:
         request: ModelRequest,
         cancellation: CancellationToken,
         standby: asyncio.subprocess.Process | None = None,
-    ) -> AsyncGenerator[ModelChunk, None]:
+    ) -> AsyncIterator[ModelChunk]:
         """Text chunks and a final ``finished``; ``failed`` (text = reason) on any error.
 
         With a warm ``standby`` the per-turn system prompt travels in the user message."""
