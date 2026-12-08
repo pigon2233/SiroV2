@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Roll back the 24/7 Ubuntu laptop host to the previous SIRO release (backed by Rust siro-deploy).
+set -euo pipefail
+
+project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bin="${SIRO_DEPLOY_BIN:-$project_root/target/release/siro-deploy}"
+
+if [[ ! -x "$bin" ]]; then
+  cargo_cmd="$(command -v cargo || true)"
+  if [[ -z "$cargo_cmd" && -x "${HOME}/.cargo/bin/cargo" ]]; then
+    cargo_cmd="${HOME}/.cargo/bin/cargo"
+  fi
+  if [[ -z "$cargo_cmd" ]]; then
+    echo "cargo is required to build siro-deploy" >&2
+    exit 2
+  fi
+  (cd "$project_root" && "$cargo_cmd" build --release --locked -p siro-deploy)
+fi
+
+exec "$bin" rollback "$@"

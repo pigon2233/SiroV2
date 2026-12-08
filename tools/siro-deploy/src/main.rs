@@ -1,0 +1,494 @@
+//! `siro-deploy`: lightweight Rust CLI for deploying tagged SIRO releases,
+//! managing systemd user units, and rolling back on the 24/7 Ubuntu laptop host.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use siro_deploy::{
+    Layout, http_health_ready, latest_backup, perform_rollback, run_cmd, smoke_test_release,
+    switch_with_auto_rollback, validate_tag, wait_health_ready, write_auto_update_units,
+};
+
+fn default_base() -> PathBuf {
+    if let Ok(configured) = env::var("SIRO_LAPTOP_ROOT")
+        && !configured.trim().is_empty()
+    {
+        return PathBuf::from(configured);
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| "/home/siro".to_string());
+    PathBuf::from(home).join("siro")
+}
+
+fn default_unit_dir() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("systemd").join("user");
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| "/home/siro".to_string());
+    PathBuf::from(home)
+        .join(".config")
+        .join("systemd")
+        .join("user")
+}
+
+fn parse_u16_arg(value: &str, name: &str) -> Result<u16, String> {
+    value
+        .parse::<u16>()
+        .map_err(|_| format!("invalid port for {name}: '{value}'"))
+}
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn checkout_tag(repo: &str, tag: &str, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        run_cmd("git", &["fetch", "--tags", "--force", "origin"], Some(dest))?;
+        run_cmd("git", &["checkout", "--detach", tag], Some(dest))?;
+    } else {
+        let dest_str = dest.to_string_lossy();
+        run_cmd(
+            "git",
+            &[
+                "clone",
+                "--branch",
+                tag,
+                "--depth",
+                "1",
+                repo,
+                dest_str.as_ref(),
+            ],
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+fn backup_before_deploy(layout: &Layout) -> Result<(), String> {
+    let db = layout.data_dir().join("siro.db");
+    if !db.is_file() {
+        return Ok(());
+    }
+    let stamp = epoch_secs();
+    let prev_name = layout
+        .current_target()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "predeploy".to_string());
+    let dest = layout
+        .backups_dir()
+        .join(format!("{stamp}-{prev_name}.zip"));
+
+    if let Some(current) = layout.current_target() {
+        let backup_script = current.join("scripts").join("backup");
+        let config_json = layout.config_dir().join("config.json");
+        if backup_script.is_file() && config_json.is_file() {
+            let data_s = layout.data_dir().to_string_lossy().into_owned();
+            let dest_s = dest.to_string_lossy().into_owned();
+            let cfg_s = config_json.to_string_lossy().into_owned();
+            let script_s = backup_script.to_string_lossy().into_owned();
+            run_cmd(&script_s, &[&data_s, &dest_s, &cfg_s], Some(&current))?;
+            println!("Backed up DB via scripts/backup -> {}", dest.display());
+            return Ok(());
+        }
+    }
+
+    let raw_backup = layout.backups_dir().join(format!("{stamp}-{prev_name}.db"));
+    fs::copy(&db, &raw_backup).map_err(|e| format!("failed to copy DB backup: {e}"))?;
+    println!("Backed up raw DB -> {}", raw_backup.display());
+    Ok(())
+}
+
+fn build_release(release_dir: &Path) -> Result<(), String> {
+    run_cmd("uv", &["sync", "--locked", "--no-dev"], Some(release_dir))?;
+    if release_dir.join("Cargo.toml").is_file() {
+        run_cmd(
+            "cargo",
+            &["build", "--locked", "-p", "siro-runtime"],
+            Some(release_dir),
+        )?;
+    }
+    let vrm_index = release_dir
+        .join("models")
+        .join("vrm-renderer")
+        .join("index.html");
+    let vrm_script = release_dir.join("scripts").join("prepare_vrm_renderer.py");
+    if !vrm_index.is_file()
+        && vrm_script.is_file()
+        && Command::new("npm").arg("--version").output().is_ok()
+    {
+        let _ = run_cmd(
+            "uv",
+            &[
+                "run",
+                "--no-sync",
+                "python",
+                "scripts/prepare_vrm_renderer.py",
+            ],
+            Some(release_dir),
+        );
+    }
+    Ok(())
+}
+
+fn restart_service_and_wait(port: u16) -> Result<(), String> {
+    run_cmd("systemctl", &["--user", "daemon-reload"], None)?;
+    run_cmd(
+        "systemctl",
+        &["--user", "restart", "siro-gateway.service"],
+        None,
+    )?;
+    if wait_health_ready(port, Duration::from_secs(30), Duration::from_millis(500)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "siro-gateway.service did not report /health/ready healthy on port {port} within 30s"
+        ))
+    }
+}
+
+fn cmd_deploy(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("usage: siro-deploy deploy <tag> [--base DIR] [--repo URL] [--port 8000] [--smoke-port 18765] [--no-systemd] [--skip-build] [--skip-smoke]".to_string());
+    }
+    let tag = &args[0];
+    validate_tag(tag)?;
+
+    let mut base = default_base();
+    let mut repo = env::var("SIRO_DEPLOY_REPO")
+        .unwrap_or_else(|_| "https://github.com/pigon2233/SiroV2.git".to_string());
+    let mut port: u16 = 8000;
+    let mut smoke_port: u16 = 18765;
+    let mut use_systemd = true;
+    let mut skip_build = false;
+    let mut skip_smoke = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" if i + 1 < args.len() => {
+                base = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--repo" if i + 1 < args.len() => {
+                repo = args[i + 1].clone();
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = parse_u16_arg(&args[i + 1], "--port")?;
+                i += 2;
+            }
+            "--smoke-port" if i + 1 < args.len() => {
+                smoke_port = parse_u16_arg(&args[i + 1], "--smoke-port")?;
+                i += 2;
+            }
+            "--no-systemd" => {
+                use_systemd = false;
+                i += 1;
+            }
+            "--skip-build" => {
+                skip_build = true;
+                i += 1;
+            }
+            "--skip-smoke" => {
+                skip_smoke = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for deploy: '{other}'")),
+        }
+    }
+
+    let layout = Layout::new(base);
+    layout
+        .ensure_dirs()
+        .map_err(|e| format!("failed to prepare layout dirs: {e}"))?;
+
+    let target_release = layout.release_dir(tag);
+    println!("Deploying tag '{tag}' -> {}", target_release.display());
+    checkout_tag(&repo, tag, &target_release)?;
+    backup_before_deploy(&layout)?;
+
+    if !skip_build {
+        build_release(&target_release)?;
+    }
+    if !skip_smoke {
+        println!("Running smoke check on temporary port {smoke_port}...");
+        smoke_test_release(&target_release, smoke_port)?;
+        println!("Smoke check passed.");
+    }
+
+    switch_with_auto_rollback(
+        &layout,
+        &target_release,
+        || {
+            if use_systemd {
+                restart_service_and_wait(port)
+            } else {
+                Ok(())
+            }
+        },
+        |_prev| {
+            if use_systemd {
+                restart_service_and_wait(port)
+            } else {
+                Ok(())
+            }
+        },
+    )?;
+
+    println!("Deploy complete: current -> {}", target_release.display());
+    Ok(())
+}
+
+fn cmd_rollback(args: &[String]) -> Result<(), String> {
+    let mut base = default_base();
+    let mut port: u16 = 8000;
+    let mut use_systemd = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" if i + 1 < args.len() => {
+                base = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = parse_u16_arg(&args[i + 1], "--port")?;
+                i += 2;
+            }
+            "--no-systemd" => {
+                use_systemd = false;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for rollback: '{other}'")),
+        }
+    }
+
+    let layout = Layout::new(base);
+    let outcome = perform_rollback(&layout, || {
+        if use_systemd {
+            restart_service_and_wait(port)
+        } else {
+            Ok(())
+        }
+    })?;
+
+    if let Some(warn) = outcome.migration_warning {
+        eprintln!("{warn}");
+    }
+    println!(
+        "Rolled back: {} -> {}",
+        outcome.from.display(),
+        outcome.to.display()
+    );
+    Ok(())
+}
+
+fn cmd_install_service(args: &[String]) -> Result<(), String> {
+    let mut base = default_base();
+    let mut unit_dir = default_unit_dir();
+    let mut port: u16 = 8000;
+    let mut claude_bin: Option<PathBuf> = None;
+    let mut enable = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" if i + 1 < args.len() => {
+                base = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--unit-dir" if i + 1 < args.len() => {
+                unit_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = parse_u16_arg(&args[i + 1], "--port")?;
+                i += 2;
+            }
+            "--claude-bin" if i + 1 < args.len() => {
+                claude_bin = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--enable" => {
+                enable = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument for install-service: '{other}'")),
+        }
+    }
+
+    let layout = Layout::new(base);
+    layout
+        .ensure_dirs()
+        .map_err(|e| format!("failed to prepare layout dirs: {e}"))?;
+    let current = layout.current_link();
+    let py = current.join(".venv").join("bin").join("python");
+    if !py.is_file() {
+        return Err(format!(
+            "current release venv missing at {} (deploy a tag first)",
+            py.display()
+        ));
+    }
+
+    let claude_arg = claude_bin
+        .map(|p| format!("Path({:?})", p.to_string_lossy()))
+        .unwrap_or_else(|| "None".to_string());
+    let script = format!(
+        "from pathlib import Path; from siro.operations import install_user_service, enable_user_service; \
+         res = install_user_service(Path({current:?}), unit_dir=Path({unit:?}), config_dir=Path({cfg:?}), \
+         data_dir=Path({data:?}), log_dir=Path({log:?}), port={port}, resolve_root=False, \
+         host_profile='laptop', claude_bin={claude}, env_file=Path({env_file:?})); \
+         print(res.unit); \
+         enable_user_service() if {enable} else None",
+        current = current.to_string_lossy(),
+        unit = unit_dir.to_string_lossy(),
+        cfg = layout.config_dir().to_string_lossy(),
+        data = layout.data_dir().to_string_lossy(),
+        log = layout.logs_dir().to_string_lossy(),
+        port = port,
+        claude = claude_arg,
+        env_file = layout.env_local_file().to_string_lossy(),
+        enable = if enable { "True" } else { "False" },
+    );
+    let py_s = py.to_string_lossy().into_owned();
+    run_cmd(&py_s, &["-c", &script], Some(&current))
+}
+
+fn cmd_install_auto_update(args: &[String]) -> Result<(), String> {
+    let mut base = default_base();
+    let mut unit_dir = default_unit_dir();
+    let mut repo = env::var("SIRO_DEPLOY_REPO")
+        .unwrap_or_else(|_| "https://github.com/pigon2233/SiroV2.git".to_string());
+    let mut on_calendar = "*-*-* 03:00:00".to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" if i + 1 < args.len() => {
+                base = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--unit-dir" if i + 1 < args.len() => {
+                unit_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--repo" if i + 1 < args.len() => {
+                repo = args[i + 1].clone();
+                i += 2;
+            }
+            "--on-calendar" if i + 1 < args.len() => {
+                on_calendar = args[i + 1].clone();
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument for install-auto-update: '{other}'"
+                ));
+            }
+        }
+    }
+
+    let exe = env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let (svc, timer) = write_auto_update_units(&unit_dir, &exe, &base, &repo, &on_calendar)
+        .map_err(|e| format!("failed to write auto-update units: {e}"))?;
+    println!(
+        "Wrote {} and {} (disabled by default).",
+        svc.display(),
+        timer.display()
+    );
+    println!("To enable quiet-hours tag updates later:");
+    println!(
+        "  systemctl --user daemon-reload && systemctl --user enable --now siro-auto-update.timer"
+    );
+    Ok(())
+}
+
+fn cmd_status(args: &[String]) -> Result<(), String> {
+    let mut base = default_base();
+    let mut port: u16 = 8000;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" if i + 1 < args.len() => {
+                base = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = parse_u16_arg(&args[i + 1], "--port")?;
+                i += 2;
+            }
+            other => return Err(format!("unknown argument for status: '{other}'")),
+        }
+    }
+    let layout = Layout::new(base);
+    println!("base:          {}", layout.base.display());
+    println!(
+        "current:       {}",
+        layout
+            .current_target()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unset>".to_string())
+    );
+    println!(
+        "previous:      {}",
+        layout
+            .previous_target()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unset>".to_string())
+    );
+    println!("data_dir:      {}", layout.data_dir().display());
+    println!(
+        "latest_backup: {}",
+        latest_backup(&layout.backups_dir())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<none>".to_string())
+    );
+    let healthy = http_health_ready(port, Duration::from_secs(2));
+    println!(
+        "health_ready:  {} (port {port})",
+        if healthy { "healthy" } else { "unreachable" }
+    );
+    Ok(())
+}
+
+fn print_usage() {
+    eprintln!(
+        "siro-deploy - SIRO laptop release deployer & rollback manager (Rust)\n\n\
+         Commands:\n  \
+           deploy <tag> [--base DIR] [--repo URL] [--port 8000] [--smoke-port 18765] [--no-systemd] [--skip-build] [--skip-smoke]\n  \
+           rollback [--base DIR] [--port 8000] [--no-systemd]\n  \
+           install-service [--base DIR] [--unit-dir DIR] [--port 8000] [--claude-bin PATH] [--enable]\n  \
+           install-auto-update [--base DIR] [--unit-dir DIR] [--repo URL] [--on-calendar EXPR]\n  \
+           status [--base DIR] [--port 8000]"
+    );
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+    let res = match args[0].as_str() {
+        "deploy" => cmd_deploy(&args[1..]),
+        "rollback" => cmd_rollback(&args[1..]),
+        "install-service" => cmd_install_service(&args[1..]),
+        "install-auto-update" => cmd_install_auto_update(&args[1..]),
+        "status" => cmd_status(&args[1..]),
+        other => Err(format!("unknown subcommand '{other}'")),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}

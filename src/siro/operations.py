@@ -39,10 +39,14 @@ def install_user_service(
     data_dir: Path,
     log_dir: Path,
     port: int = 8000,
+    resolve_root: bool = True,
+    host_profile: str | None = None,
+    claude_bin: Path | None = None,
+    env_file: Path | None = None,
 ) -> InstallResult:
     """Install deterministic user units without starting them."""
 
-    root = project_root.resolve()
+    root = project_root.resolve() if resolve_root else Path(os.path.abspath(str(project_root)))
     executable = root / ".venv/bin/python"
     launcher = root / "scripts/launch_companion.py"
     cli = root / ".venv/bin/siro"
@@ -53,6 +57,14 @@ def install_user_service(
     config = config_dir / "config.json"
     if not config.exists():
         _atomic_write(config, SiroSettings().model_dump_json(indent=2) + "\n", 0o600)
+    extra_lines: list[str] = []
+    if env_file is not None:
+        extra_lines.append(f"EnvironmentFile=-{_unit_path(str(env_file))}")
+    if host_profile:
+        extra_lines.append(f"Environment={_unit_quote(f'SIRO_HOST={host_profile}')}")
+    if claude_bin is not None:
+        extra_lines.append(f"Environment={_unit_quote(f'SIRO_CLAUDE_BIN={claude_bin}')}")
+    extra_block = ("\n".join(extra_lines) + "\n") if extra_lines else ""
     unit = unit_dir / "siro-gateway.service"
     unit_content = f"""[Unit]
 Description=SIRO loopback presentation gateway
@@ -62,7 +74,7 @@ After=network.target
 Type=simple
 WorkingDirectory={_unit_path(str(root))}
 ExecStart={_unit_quote(str(executable))} {_unit_quote(str(launcher))}
-Environment={_unit_quote(f"SIRO_CONFIG={config}")}
+{extra_block}Environment={_unit_quote(f"SIRO_CONFIG={config}")}
 Environment={_unit_quote(f"SIRO_DATA_DIR={data_dir}")}
 Environment={_unit_quote(f"SIRO_LOG_DIR={log_dir}")}
 Environment={_unit_quote(f"SIRO_GATEWAY_PORT={port}")}
