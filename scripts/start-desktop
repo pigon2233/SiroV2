@@ -81,6 +81,11 @@ if [[ -r "$settings_file" ]]; then
   position="$(sed -n 's/^pos=//p' <<<"$settings")"
   [[ -n "$position" ]] && export SIRO_DESKTOP_POSITION="$position"
 fi
+# Native Linux (hybrid GPU + XWayland + WebKitGTK 2.42+): DMA-BUF texture sharing on transparent
+# RGBA WebGL windows can tear or corrupt frames; disable it by default unless explicitly overridden.
+if [[ -z "${WSL_DISTRO_NAME:-}" ]]; then
+  export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+fi
 # WSL: Mesa's D3D12 driver reaches the Windows GPU through /dev/dxg once /dev/dri is readable (the
 # user must be in the render group). WebKit's sandbox cannot expose /dev/dxg, so on this path the
 # web process runs unsandboxed (owner's decision, DECISIONS.md); the host still loads only the

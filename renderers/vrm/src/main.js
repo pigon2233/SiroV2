@@ -109,9 +109,14 @@ const LOOK_HOLD_SECONDS = 4;
 // only costs time (a lot of it when WebGL runs on the CPU, as it can on the desktop).
 // The desktop window is drawn on the CPU under WSLg and covers far more pixels, so it takes 1.25x
 // with multisampling instead.
-const pixelRatio = desktop ? Math.max(window.devicePixelRatio || 1, 1.25) : Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
-const supersampled = pixelRatio >= 1.5 * (window.devicePixelRatio || 1);
-const renderer = new THREE.WebGLRenderer({ antialias: !supersampled, alpha: true });
+const dpr = window.devicePixelRatio || 1;
+const pixelRatio = desktop ? Math.min(dpr, 1.25) : Math.min(Math.max(dpr, 2), 3);
+const supersampled = pixelRatio >= 1.5 * dpr;
+const renderer = new THREE.WebGLRenderer({
+  antialias: !supersampled,
+  alpha: true,
+  powerPreference: 'high-performance',
+});
 renderer.setPixelRatio(pixelRatio);
 renderer.setClearColor(0x000000, 0);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -772,7 +777,8 @@ function loop(now) {
     updateLife(delta);
     updateFace(delta);
     updateLook();
-    vrm.update(delta);
+    // Cap spring-bone step to 1/30 s so a brief frame hitch cannot explode hair or cloth physics.
+    vrm.update(Math.min(delta, 1 / 30));
     announceEmotion();
   }
   renderer.render(scene, camera);
