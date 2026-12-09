@@ -52,6 +52,20 @@ igpu_drm="$(detect_igpu_drm || true)"
 browser="$(detect_browser || true)"
 profile_dir="${SIRO_KIOSK_PROFILE_DIR:-${HOME}/.local/share/siro/kiosk-chrome}"
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+session_script="$script_dir/kiosk-session"
+sway_template="$script_dir/../config/kiosk/sway-kiosk.conf"
+# sway relays Wayland text-input/input-method (Chinese input works); cage does not, and its
+# Xwayland path crashes with Chrome. cage stays as the fallback when sway is missing or fails.
+compositor="${SIRO_KIOSK_COMPOSITOR:-}"
+if [[ -z "$compositor" ]]; then
+  if command -v sway >/dev/null 2>&1 && [[ -f "$sway_template" ]]; then
+    compositor=sway
+  else
+    compositor=cage
+  fi
+fi
+
 if [[ -n "$igpu_drm" ]]; then
   export WLR_DRM_DEVICES="$igpu_drm"
 fi
@@ -61,13 +75,10 @@ if ((dry_run == 1)); then
   echo "BROWSER=${browser:-<missing>}"
   echo "URL=${url}"
   echo "PROFILE_DIR=${profile_dir}"
+  echo "COMPOSITOR=${compositor}"
   exit 0
 fi
 
-if ! command -v cage >/dev/null 2>&1; then
-  echo "cage is required; install with: sudo apt install -y cage" >&2
-  exit 2
-fi
 if [[ -z "$browser" ]]; then
   echo "Chrome/Chromium not found; install google-chrome or chromium" >&2
   exit 2
@@ -98,24 +109,20 @@ export SIRO_KIOSK_BROWSER_BIN="$browser"
 export SIRO_KIOSK_TARGET_URL="$url"
 export SIRO_KIOSK_PROFILE_PATH="$profile_dir"
 
-exec cage -s -- bash -c '
-  if command -v fcitx5 >/dev/null 2>&1; then
-    fcitx5 -d --replace >/dev/null 2>&1 &
+if [[ "$compositor" == "sway" ]]; then
+  conf="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/siro-sway.XXXXXX")"
+  { cat "$sway_template"; printf 'exec %q\n' "$session_script"; } >"$conf"
+  started="$(date +%s)"
+  sway --unsupported-gpu -c "$conf" && status=0 || status=$?
+  rm -f "$conf"
+  if (($(date +%s) - started >= 15)); then
+    exit "$status"
   fi
-  exec "$SIRO_KIOSK_BROWSER_BIN" \
-    --kiosk \
-    --app="$SIRO_KIOSK_TARGET_URL" \
-    --no-first-run \
-    --no-default-browser-check \
-    --noerrdialogs \
-    --disable-infobars \
-    --disable-session-crashed-bubble \
-    --disable-component-update \
-    --simulate-outdated-no-au="Tue, 31 Dec 2099 23:59:59 GMT" \
-    --disable-features=Translate,ChromeWhatsNewUI \
-    --password-store=basic \
-    --autoplay-policy=no-user-gesture-required \
-    --ozone-platform=x11 \
-    --enable-features=UseOzonePlatform \
-    --user-data-dir="$SIRO_KIOSK_PROFILE_PATH"
-'
+  echo "sway exited after <15s (status $status); falling back to cage" >&2
+fi
+
+if ! command -v cage >/dev/null 2>&1; then
+  echo "cage is required for the fallback; install with: sudo apt install -y cage" >&2
+  exit 2
+fi
+exec cage -s -- "$session_script"
