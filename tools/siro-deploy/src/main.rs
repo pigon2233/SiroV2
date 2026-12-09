@@ -106,14 +106,70 @@ fn backup_before_deploy(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
-fn build_release(release_dir: &Path) -> Result<(), String> {
+/// Rust sources that `target/debug/siro-runtime` is built from.
+const RUNTIME_SOURCES: &[&str] = &["runtime", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"];
+
+fn git_head(dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Without cargo (the `siro` account has none), reuse the current release's runtime binary,
+/// but only when git proves the runtime sources did not change between the two releases.
+fn reuse_runtime(release_dir: &Path, current: Option<&Path>) -> Result<(), String> {
+    let current = current.ok_or("cargo not found and there is no current release to reuse")?;
+    let binary = current.join("target").join("debug").join("siro-runtime");
+    if !binary.is_file() {
+        return Err(format!(
+            "cargo not found and {} is missing",
+            binary.display()
+        ));
+    }
+    let old = git_head(current).ok_or("cannot read the current release's git HEAD")?;
+    let mut args = vec!["diff", "--quiet", old.as_str(), "HEAD", "--"];
+    args.extend_from_slice(RUNTIME_SOURCES);
+    let unchanged = Command::new("git")
+        .args(&args)
+        .current_dir(release_dir)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !unchanged {
+        return Err(
+            "cargo not found and the runtime sources changed; install cargo for this account"
+                .to_string(),
+        );
+    }
+    let dest_dir = release_dir.join("target").join("debug");
+    fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("failed to create {}: {e}", dest_dir.display()))?;
+    fs::copy(&binary, dest_dir.join("siro-runtime"))
+        .map_err(|e| format!("failed to copy runtime binary: {e}"))?;
+    println!(
+        "cargo not found; runtime sources unchanged, reused {}",
+        binary.display()
+    );
+    Ok(())
+}
+
+fn build_release(release_dir: &Path, current: Option<&Path>) -> Result<(), String> {
     run_cmd("uv", &["sync", "--locked", "--no-dev"], Some(release_dir))?;
     if release_dir.join("Cargo.toml").is_file() {
-        run_cmd(
-            "cargo",
-            &["build", "--locked", "-p", "siro-runtime"],
-            Some(release_dir),
-        )?;
+        if Command::new("cargo").arg("--version").output().is_ok() {
+            run_cmd(
+                "cargo",
+                &["build", "--locked", "-p", "siro-runtime"],
+                Some(release_dir),
+            )?;
+        } else {
+            reuse_runtime(release_dir, current)?;
+        }
     }
     let vrm_index = release_dir
         .join("models")
@@ -223,15 +279,41 @@ fn cmd_deploy(args: &[String]) -> Result<(), String> {
         Ok(_) => {}
         Err(err) => eprintln!("warning: could not carry over model assets: {err}"),
     }
-    backup_before_deploy(&layout)?;
-
-    if !skip_build {
-        build_release(&target_release)?;
+    // The backup needs the data directory to itself, and a running gateway holds it
+    // (`data_in_use`). Stop it first; until the switch, any failure starts the old one again.
+    let stopped = use_systemd && layout.current_target().is_some();
+    if stopped {
+        run_cmd(
+            "systemctl",
+            &["--user", "stop", "siro-gateway.service"],
+            None,
+        )?;
     }
-    if !skip_smoke {
-        println!("Running smoke check on temporary port {smoke_port}...");
-        smoke_test_release(&target_release, smoke_port)?;
-        println!("Smoke check passed.");
+    let prepared = (|| -> Result<(), String> {
+        backup_before_deploy(&layout)?;
+        if !skip_build {
+            build_release(&target_release, layout.current_target().as_deref())?;
+        }
+        if !skip_smoke {
+            println!("Running smoke check on temporary port {smoke_port}...");
+            smoke_test_release(&target_release, smoke_port)?;
+            println!("Smoke check passed.");
+        }
+        Ok(())
+    })();
+    if let Err(reason) = prepared {
+        if stopped {
+            let restart = run_cmd(
+                "systemctl",
+                &["--user", "start", "siro-gateway.service"],
+                None,
+            );
+            return Err(match restart {
+                Ok(()) => format!("{reason} (old release restarted)"),
+                Err(e) => format!("{reason} (restarting the old release also failed: {e})"),
+            });
+        }
+        return Err(reason);
     }
 
     switch_with_auto_rollback(

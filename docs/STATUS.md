@@ -1,5 +1,9 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-09 — v0.1.1-laptop 已部署；筆電 sudo 權限開關（D84，待部署 v0.1.2）
+
+- 線上 `current → v0.1.1-laptop`，Claude 主腦實測可叫 `computer.execute`／`brain.task` 並真的寫檔執行；`sudo` 被 `computer.execute` 與 `NoNewPrivileges=true` 擋下。依主人決定新增 `SIRO_PRIVILEGED_EXEC`（筆電開）、`NoNewPrivileges=false` drop-in，並修 `siro-deploy`（先停服務再備份、無 cargo 時在 runtime 未變的情況下沿用舊版執行檔）。詳 [collaboration/LAPTOP-CLAUDE-BRAIN-20261209.md](collaboration/LAPTOP-CLAUDE-BRAIN-20261209.md)。LOCAL_ONLY／NOT PUSHED。
+
 ## 2026-12-09 — 筆電改以 Claude CLI 為主腦（D83，PARTIAL，待 sudo 部署）
 
 - 查明「只會聊天」：線上一般請求由 Groq `gpt-oss-20b` 回答，`brain.task` 可用但從未被叫過；Claude 只在寫程式／規劃字樣才排入。新增 `SIRO_CHAT_ROUTE=claude`（router）、Claude 提示不再禁止寫檔並要求直接用工具／`brain.task`，`laptop.env` 改用它並放寬額度。

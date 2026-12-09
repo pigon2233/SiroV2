@@ -2421,7 +2421,11 @@ def _run_gateway(
             raise ValueError("computer.execute requires 1-64 non-empty argv strings")
         argv = tuple(raw_argv)
         if argv[0] in {"sudo", "doas", "pkexec"}:
-            raise PermissionError("privileged execution profile is not enabled")
+            # D84: a host dedicated to SIRO (laptop) may opt in; sudo never waits for a password.
+            if argv[0] != "sudo" or os.environ.get("SIRO_PRIVILEGED_EXEC", "0") != "1":
+                raise PermissionError("privileged execution profile is not enabled")
+            if "-n" not in argv[1:] and "--non-interactive" not in argv[1:]:
+                argv = ("sudo", "-n", *argv[1:])
         if len(argv) >= 2 and argv[0] in {"sh", "bash", "dash", "zsh"} and argv[1] == "-c":
             raise PermissionError("shell command strings are not accepted; use direct argv")
         raw_cwd = arguments.get("cwd", str(Path.home()))

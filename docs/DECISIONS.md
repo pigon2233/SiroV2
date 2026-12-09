@@ -715,3 +715,17 @@ Claude 透過既有 JSON 工具協定呼叫 SIRO 工具，仍由 Policy／orches
 額度放寬到 5 小時 120 次／每日 400 次（實測每輪約 2 次）。預設值（`local`）與其他主機不變。
 回退：`SIRO_CHAT_ROUTE=local` 或 `groq`。代價：每輪多一次 Claude CLI 冷啟動（實測閒聊整輪約 2–3 秒）。
 
+## D84 / 2026-12-09 / 筆電給 SIRO 完整 root（主人決定）
+
+主人 2026-12-09 明確表示：「我就是要給全部電腦權限，這台電腦是給 siro 用的。」`siro` 帳號已是 `(ALL) NOPASSWD: ALL`，
+大腦以 `--dangerously-skip-permissions` 執行。但實測 sudo 仍有兩道關卡：`computer.execute` 寫死拒絕 `sudo`／`doas`／`pkexec`，
+以及 `siro-gateway.service` 的 `NoNewPrivileges=true` 讓 gateway 與所有子程序（含大腦的 Bash）無法提權。
+
+決定：新增 `SIRO_PRIVILEGED_EXEC`（預設 0，只有 `laptop.env` 設 1）。開啟時 `computer.execute` 允許 `sudo`，並一律補上 `-n`，
+不會停在密碼提示；`doas`／`pkexec` 仍拒絕。單元模板不改；專用主機以 drop-in `config/remote/siro-gateway-privileged.conf`
+（`NoNewPrivileges=false`）解除。其他主機與預設行為不變。回退：設 `SIRO_PRIVILEGED_EXEC=0` 並移除 drop-in。
+
+同批修 `siro-deploy`：部署前先停 `siro-gateway.service` 才備份（服務占用資料目錄會回 `data_in_use`），準備階段任何失敗都把舊版
+服務啟回來；沒有 cargo 時，只有在 git 證明 `runtime/`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml` 沒變的情況下，
+才沿用目前 release 的 `siro-runtime`。
+

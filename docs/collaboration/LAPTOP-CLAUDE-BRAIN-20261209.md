@@ -34,4 +34,17 @@
   4. 閒聊兩句：整輪 3.3／2.3 秒；7 輪共 14 次 Claude 呼叫。
 - 未驗：部署到 `siro` 帳號的線上服務（需 sudo 重新部署）、語音／桌寵端體感、額度用完時的退回提示實機。
 
-狀態：PARTIAL（程式與隔離整合完成；線上部署待主人以 sudo 執行）。LOCAL_ONLY／NOT PUSHED。
+## 線上部署 v0.1.1-laptop（2026-12-09 09:58）
+
+- 第一次：部署前備份回 `data_in_use`（服務開著），失敗、未切換。第二次：先停服務，但 `siro` 沒有 cargo，建置失敗；
+  補跑腳本的 ERR trap 在函式內沒有觸發（沒設 `set -E`），服務一度離線。第三次：沿用 v0.1.0 的 `siro-runtime`
+  （runtime 原始碼未變）＋`--skip-build`，smoke 通過，`current → v0.1.1-laptop`，gateway／telegram active。
+- 線上實測（8000 埠）：查磁碟 → Claude 叫 `computer.execute`（整輪 13.1 秒）；寫 `sysinfo.sh` 並執行 → Claude 叫 `brain.task`，
+  大腦 227.7 秒完成（ok），檔案為 siro 擁有、可執行，再請她執行得到正確輸出；`sudo -n whoami` → `PermissionError`（見 D84）。
+
+## D84 後續（v0.1.2-laptop）
+
+`SIRO_PRIVILEGED_EXEC`、drop-in 與 `siro-deploy` 修正見 D84；`tests/integration/test_privileged_exec.py` 4 passed，
+`cargo test/clippy -p siro-deploy` 通過。線上部署待主人以 sudo 執行。
+
+狀態：PARTIAL。LOCAL_ONLY／NOT PUSHED。
