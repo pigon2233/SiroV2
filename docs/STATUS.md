@@ -1,5 +1,25 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-10 — 大腦記憶摘錄不再截掉最新筆記；每日巡檢（預設關閉）；kiosk 注音（PARTIAL，未部署）
+
+- **盤點（只讀實測）**：線上 data 目錄的 evolve 只有 2026-12-08 一天、friction 為空、沒有 exam（`SIRO_HANDS=0`，exam 需要手），
+  所以夜間進化實際上沒有在產出；`memory-curation/reflection.jsonl` 只有一筆 `model_unavailable`（重開機後，Ollama 當時是否已起未查證）。
+  大腦工作區原本 skills/ 空、USER.md 空、MEMORY.md 一條，且沒有任何排程叫醒大腦。evolve／反思的整體功能未重新驗收。
+- **`brain/workspace.py`**：`memory_excerpt` 原本每份檔案只取前 `limit//3` 字，筆記往下加就會被截掉最新的。改為整行裝入、
+  保留檔頭加最新的尾巴、中間以標記省略，SOUL／USER／MEMORY 分配預算。`seed` 的 CLAUDE／HEARTBEAT 範本改為不假設 Windows、
+  加入自我進化流程（每日筆記、MEMORY／USER、技能、被糾正寫成規則）與檔案變大時的封存規則。`seed` 仍不覆蓋既有檔。
+- **`brain/heartbeat.py`（新）**：`SIRO_BRAIN_HEARTBEAT=1` 才啟用；每天本地時間 `SIRO_BRAIN_HEARTBEAT_HOUR`（預設 3）之後、
+  大腦閒置且可用時，叫醒大腦讀 HEARTBEAT.md 巡檢一次，日期記在 `data/brain-heartbeat.json`；失敗 2 小時後才重試；
+  忙碌或不可用不算一次嘗試；不對主人說話。`gateway.py` 只多 6 行接線。**預設關閉，線上設定沒有改。**
+- 驗證（2026-12-10，隔離 venv 工具在 /tmp，未改線上 `.venv`）：`tests/unit/test_brain*.py` 與相關 unit／integration
+  （`-k "brain or gateway or workspace or host or persona or chat"`）209 passed／1 failed；那 1 個
+  `test_computer_use_chat_hook::test_play_order_offers_only_computer_play_while_chat_keeps_all_tools` 在沒有本次修改的基線同樣失敗（198 passed／1 failed）。
+  `ruff check`／`ruff format --check`／`mypy src/siro/brain` 通過。沒有跑全套、沒有實機跑過真 Claude 巡檢、沒有重啟線上服務。
+- 同日先前的 commit `69f54f8`：`scripts/start-kiosk` 讓 Chrome 改走 X11（`--ozone-platform=x11`、移除 `--enable-wayland-ime`）後，
+  主人回報 cage 全螢幕可以打注音（他的口頭回報）。
+- 未做：把 SIRO 資料庫裡「記住」的記憶接進大腦工作區（含隱私分級，雲端路徑目前看不到本機記憶，刻意保留）；evolve 夜間進化需要「手」，
+  Linux 筆電沒有；反思 `model_unavailable` 的原因。LOCAL_ONLY／NOT PUSHED。
+
 ## 2026-12-09 — 常駐 Claude 主腦（D85）
 
 - 主腦改為一支常駐 Claude CLI session（`SIRO_CLAUDE_RESIDENT=1`，只在 `laptop.env`）：自己的工具、session 重開後接續、文字即時串流；

@@ -86,6 +86,44 @@ def test_seed_never_overwrites(tmp_path: Path) -> None:
     assert len(workspace.memory_excerpt(root, 50)) <= 50
 
 
+def test_seed_templates_describe_the_self_evolution_loop(tmp_path: Path) -> None:
+    root = workspace.seed(tmp_path / "brain")
+    guide = (root / "CLAUDE.md").read_text(encoding="utf-8")
+    assert "自我進化流程" in guide and "memory/archive/" in guide
+    assert "Git Bash" not in guide and "bin/hands" in guide  # hands only if it exists
+    assert "SIRO_BRAIN_HEARTBEAT" in (root / "HEARTBEAT.md").read_text(encoding="utf-8")
+    # seed placeholders never reach the chat context
+    assert workspace.memory_excerpt(root, 1500).count("（") == 0
+
+
+def test_memory_excerpt_keeps_the_newest_notes_when_a_file_outgrows_its_share(
+    tmp_path: Path,
+) -> None:
+    root = workspace.seed(tmp_path / "brain")
+    old = [
+        f"- 2026-11-{day:02d} 舊的事實編號{day}，內容有點長長長長長長長長長長"
+        for day in range(1, 29)
+    ]
+    (root / "MEMORY.md").write_text(
+        "# 長期筆記\n" + "\n".join(old) + "\n- 2026-12-09 最新的教訓：寫完要讀回確認\n",
+        encoding="utf-8",
+    )
+    text = workspace.memory_excerpt(root, 900)
+    assert len(text) <= 900
+    assert "最新的教訓" in text  # the tail survives (the old head-only cut dropped it)
+    assert "# 長期筆記" in text and workspace.ELLIPSIS in text
+    assert all(len(line) <= 80 for line in text.splitlines())  # lines are never cut in half
+
+
+def test_memory_excerpt_budget_is_shared_and_small_files_are_untouched(tmp_path: Path) -> None:
+    root = workspace.seed(tmp_path / "brain")
+    (root / "USER.md").write_text("# 使用者\n- 愛喝茶\n", encoding="utf-8")
+    (root / "MEMORY.md").write_text("# 筆記\n" + "- 很長的一行\n" * 400, encoding="utf-8")
+    text = workspace.memory_excerpt(root, 1500)
+    assert "愛喝茶" in text and len(text) <= 1500
+    assert workspace.memory_excerpt(tmp_path / "missing", 1500) == ""
+
+
 @pytest.mark.asyncio
 async def test_success_then_resume_and_log(tmp_path: Path) -> None:
     binary, state = fake_claude(tmp_path)
