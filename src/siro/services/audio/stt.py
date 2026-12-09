@@ -7,6 +7,12 @@ from typing import Protocol
 
 import httpx
 
+from siro.services.audio.hallucination import (
+    LANGUAGE_PROMPTS,
+    is_hallucinated,
+    segment_kept,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class Transcript:
@@ -40,6 +46,8 @@ class GroqWhisper:
         data = {"model": self._model, "response_format": "verbose_json"}
         if language:
             data["language"] = language
+            if prompt := LANGUAGE_PROMPTS.get(language):
+                data["prompt"] = prompt
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             response = await client.post(
                 self._url,
@@ -50,10 +58,30 @@ class GroqWhisper:
         response.raise_for_status()
         payload = response.json()
         return Transcript(
-            text=str(payload.get("text", "")).strip(),
+            text=_trusted_text(payload),
             language=str(payload["language"]) if payload.get("language") else language,
             final=True,
         )
+
+
+def _trusted_text(payload: dict[str, object]) -> str:
+    """Drop silence/noise segments and invented subtitle credits, as the local worker does."""
+    segments = payload.get("segments")
+    if not isinstance(segments, list):
+        text = str(payload.get("text", "")).strip()
+        return "" if is_hallucinated(text) else text
+    kept = []
+    for segment in segments:
+        if not isinstance(segment, dict):
+            continue
+        text = str(segment.get("text", ""))
+        no_speech = segment.get("no_speech_prob", 0.0)
+        logprob = segment.get("avg_logprob", 0.0)
+        if not isinstance(no_speech, int | float) or not isinstance(logprob, int | float):
+            continue
+        if segment_kept(text, float(no_speech), float(logprob)):
+            kept.append(text)
+    return "".join(kept).strip()
 
 
 class MockSpeechToText:
