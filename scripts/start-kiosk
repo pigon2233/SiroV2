@@ -83,19 +83,41 @@ done
 
 mkdir -p "$profile_dir"
 touch "$profile_dir/First Run"
-exec cage -s -- "$browser" \
-  --kiosk \
-  --app="$url" \
-  --no-first-run \
-  --no-default-browser-check \
-  --noerrdialogs \
-  --disable-infobars \
-  --disable-session-crashed-bubble \
-  --disable-component-update \
-  --simulate-outdated-no-au='Tue, 31 Dec 2099 23:59:59 GMT' \
-  --disable-features=Translate,ChromeWhatsNewUI \
-  --password-store=basic \
-  --autoplay-policy=no-user-gesture-required \
-  --ozone-platform=wayland \
-  --enable-features=UseOzonePlatform \
-  --user-data-dir="$profile_dir"
+
+# Ensure the active seat's default speaker is unmuted and audible in Kiosk (no GNOME volume bar).
+kiosk_volume="${SIRO_KIOSK_VOLUME:-0.85}"
+if command -v wpctl >/dev/null 2>&1; then
+  wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 >/dev/null 2>&1 || true
+  wpctl set-volume @DEFAULT_AUDIO_SINK@ "$kiosk_volume" >/dev/null 2>&1 || true
+fi
+
+export XMODIFIERS="@im=fcitx"
+export GTK_IM_MODULE="fcitx"
+export QT_IM_MODULE="fcitx"
+export SIRO_KIOSK_BROWSER_BIN="$browser"
+export SIRO_KIOSK_TARGET_URL="$url"
+export SIRO_KIOSK_PROFILE_PATH="$profile_dir"
+
+# Launch fcitx5 inside cage's Wayland session so Chinese IME works in Chrome (--enable-wayland-ime).
+exec cage -s -- bash -c '
+  if command -v fcitx5 >/dev/null 2>&1; then
+    fcitx5 -d --replace >/dev/null 2>&1 &
+  fi
+  exec "$SIRO_KIOSK_BROWSER_BIN" \
+    --kiosk \
+    --app="$SIRO_KIOSK_TARGET_URL" \
+    --no-first-run \
+    --no-default-browser-check \
+    --noerrdialogs \
+    --disable-infobars \
+    --disable-session-crashed-bubble \
+    --disable-component-update \
+    --simulate-outdated-no-au="Tue, 31 Dec 2099 23:59:59 GMT" \
+    --disable-features=Translate,ChromeWhatsNewUI \
+    --password-store=basic \
+    --autoplay-policy=no-user-gesture-required \
+    --ozone-platform=wayland \
+    --enable-features=UseOzonePlatform \
+    --enable-wayland-ime \
+    --user-data-dir="$SIRO_KIOSK_PROFILE_PATH"
+'
