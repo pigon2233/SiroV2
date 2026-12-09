@@ -98,7 +98,6 @@ export SIRO_KIOSK_BROWSER_BIN="$browser"
 export SIRO_KIOSK_TARGET_URL="$url"
 export SIRO_KIOSK_PROFILE_PATH="$profile_dir"
 
-# Launch fcitx5 inside cage's Wayland session so Chinese IME works in Chrome (--enable-wayland-ime).
 exec cage -s -- bash -c '
   if command -v fcitx5 >/dev/null 2>&1; then
     fcitx5 -d --replace >/dev/null 2>&1 &
@@ -116,8 +115,7 @@ exec cage -s -- bash -c '
     --disable-features=Translate,ChromeWhatsNewUI \
     --password-store=basic \
     --autoplay-policy=no-user-gesture-required \
-    --ozone-platform=wayland \
+    --ozone-platform=x11 \
     --enable-features=UseOzonePlatform \
-    --enable-wayland-ime \
     --user-data-dir="$SIRO_KIOSK_PROFILE_PATH"
 '
