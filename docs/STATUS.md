@@ -5,7 +5,8 @@
 - 主腦改為一支常駐 Claude CLI session（`SIRO_CLAUDE_RESIDENT=1`，只在 `laptop.env`）：自己的工具、session 重開後接續、文字即時串流；
   常駐模式關掉工具預判與自動規劃分類。隔離閘道真 Claude 實測：查磁碟 13.1→2.5 秒，寫腳本並執行 227.7→5.8 秒，
   「繼續」改同一個腳本 11.9 秒，重開後仍記得前面做過的事。詳 [collaboration/RESIDENT-CLAUDE-BRAIN-20261209.md](collaboration/RESIDENT-CLAUDE-BRAIN-20261209.md)。
-  未部署；`browser.*`／畫面操控的 MCP 橋接未做。LOCAL_ONLY／NOT PUSHED。
+  已部署 `v0.1.4-laptop`（含 STT 過濾、稱呼庫洛米、PrivateTmp drop-in）：線上 sudo 可用、常駐主腦連續工作約 2 秒一輪。
+  `browser.*`／畫面操控的 MCP 橋接未做。LOCAL_ONLY／NOT PUSHED。
 
 ## 2026-12-09 — v0.1.1-laptop 已部署；筆電 sudo 權限開關（D84，待部署 v0.1.2）
 

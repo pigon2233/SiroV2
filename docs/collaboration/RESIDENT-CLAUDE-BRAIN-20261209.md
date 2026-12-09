@@ -48,10 +48,16 @@ integrated 在常駐模式下停用工具預判與自動規劃、回合逾時預
   補上這兩個與 `SIRO_CLAUDE_RESIDENT_MODEL`／`_MAX_TURNS`、`SIRO_TURN_TIMEOUT_SECONDS`，並新增測試：
   `config/hosts/*.env` 的每個鍵都必須被啟動器放行。重新部署為 `v0.1.4-laptop`。
 
+- `v0.1.4-laptop`（`ea1a485`，22:55）部署成功：gateway 環境有 `SIRO_CLAUDE_RESIDENT=1`、`SIRO_OWNER_NAME=庫洛米`，
+  `uid_map 0 0 4294967295`，`sudo -u siro sudo -n whoami` → root。
+- 線上實測（8000 埠，session `s-live-check`）：「怎麼稱呼我」→「庫洛米」1.9 秒；`sudo -n whoami` → root 2.1 秒；
+  在大腦工作區建 `live-check.txt` 1.8 秒；「繼續」加一行並念出 2.0 秒，內容正確。`model_actual=claude:sonnet`。
+- 小問題：回覆偶爾帶表情符號與反引號（會進語音），待之後收斂。
+
 ## 未做
 
 - 部署到 `siro` 帳號（需 sudo 重新部署）；語音端體感。
 - SIRO 專屬工具（可見瀏覽器 `browser.*`、畫面操控）以 MCP 橋接給常駐 session。
 - 常駐模式下主對話不經 SIRO 工具提案／核准紀錄；工作進度只靠 Claude 先說一句，語音要等整輪結束才念。
 
-狀態：PARTIAL（本機完成、未部署）。LOCAL_ONLY／NOT PUSHED。
+狀態：DONE（v0.1.4-laptop 已部署並線上驗證；MCP 橋接等後續另開）。LOCAL_ONLY／NOT PUSHED。
