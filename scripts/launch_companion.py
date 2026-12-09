@@ -104,6 +104,8 @@ _ALLOWED_ENV_KEYS = frozenset(
         "SIRO_CLAUDE_ENABLED",
         "SIRO_BRAIN",
         "SIRO_BRAIN_DIR",
+        "SIRO_BRAIN_HEARTBEAT",
+        "SIRO_BRAIN_HEARTBEAT_HOUR",
         "SIRO_BRAIN_MODEL",
         "SIRO_BRAIN_SKIP_PERMISSIONS",
         "SIRO_HANDS",
