@@ -1,5 +1,21 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-10 — kiosk 改用 sway（注音可用、不再崩潰重開）（PARTIAL，等主人打字確認）
+
+- **問題**：`69f54f8` 讓 Chrome 走 X11 後，cage 0.2.1 的 Xwayland 反覆 `xwayland_surface_destroy: Assertion` 崩潰（23:17–00:27 至少 6 次），
+  畫面不停重開，之後 GDM 不再自動登入 siro（停在登入畫面）。cage 本身不轉送 Wayland text-input／input-method，所以原本 Wayland 路徑也打不了中文。
+  `cage`／`wlroots 0.19.2` 已是套件庫最新，升級無解。
+- **做法（`764cc59`）**：`scripts/start-kiosk` 預設改用 sway（`apt install sway`，1.11；`SIRO_KIOSK_COMPOSITOR=cage` 可退回），
+  新增 `scripts/kiosk-session`（fcitx5＋Chrome，`--ozone-platform=wayland --enable-wayland-ime`，不再用 X11）與 `config/kiosk/sway-kiosk.conf`
+  （`xwayland disable`、無邊框、隱藏游標）；sway 在 15 秒內退出就退回 cage。dry-run 多印 `COMPOSITOR=`。
+- **驗證**：隔離的無頭 sway＋獨立 dbus 的 fcitx5 chewing＋Chrome（Wayland ime）＋`wtype`，Chrome DevTools 讀到輸入框文字「s以好」
+  （輸入「su3cl3」，第一個鍵在輸入框取得焦點前被吃掉，其餘注音轉換正確）；sway 公佈 `zwp_input_method_manager_v2`／`zwp_text_input_manager_v3`／
+  `zwp_virtual_keyboard_manager_v1`。`tests/integration/test_kiosk_mode.py` 2 passed；`bash -n` 通過；sway 設定檢查通過。
+  線上：sway 在 tty2（session 28）跑、輸出 eDP-1、Chrome 參數為 wayland＋wayland-ime、00:40 後無崩潰紀錄。
+- **限制／未做**：沒有在線上畫面實際打字（等主人確認）；沒有測長時間穩定；GDM 不會自動登入的原因未查，目前是用暫時服務
+  `siro-kiosk-vt2`（`systemd-run`、`PAMName=login`、tty2、`chvt 2`）開起來，**重開機後就消失**，改由 GDM 自動登入＋`siro-kiosk.desktop` 走新的 start-kiosk，
+  這條路徑也還沒實機驗證。jasonliao 的桌面在 tty3 仍開著，沒有動它。LOCAL_ONLY／NOT PUSHED。
+
 ## 2026-12-10 — 大腦記憶摘錄不再截掉最新筆記；每日巡檢（預設關閉）；kiosk 注音（PARTIAL，未部署）
 
 - **盤點（只讀實測）**：線上 data 目錄的 evolve 只有 2026-12-08 一天、friction 為空、沒有 exam（`SIRO_HANDS=0`，exam 需要手），
