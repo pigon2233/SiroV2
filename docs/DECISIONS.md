@@ -723,7 +723,7 @@ Claude 透過既有 JSON 工具協定呼叫 SIRO 工具，仍由 Policy／orches
 
 決定：新增 `SIRO_PRIVILEGED_EXEC`（預設 0，只有 `laptop.env` 設 1）。開啟時 `computer.execute` 允許 `sudo`，並一律補上 `-n`，
 不會停在密碼提示；`doas`／`pkexec` 仍拒絕。單元模板不改；專用主機以 drop-in `config/remote/siro-gateway-privileged.conf`
-（`NoNewPrivileges=false`）解除。其他主機與預設行為不變。回退：設 `SIRO_PRIVILEGED_EXEC=0` 並移除 drop-in。
+（`NoNewPrivileges=false`、`PrivateTmp=false`）解除；使用者服務的 `PrivateTmp=true` 會建立只映射 siro uid 的 user namespace，setuid 因此失效（線上實測 `sudo must be owned by uid 0`）。其他主機與預設行為不變。回退：設 `SIRO_PRIVILEGED_EXEC=0` 並移除 drop-in。
 
 同批修 `siro-deploy`：部署前先停 `siro-gateway.service` 才備份（服務占用資料目錄會回 `data_in_use`），準備階段任何失敗都把舊版
 服務啟回來；沒有 cargo 時，只有在 git 證明 `runtime/`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml` 沒變的情況下，
