@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-10 — 對話太長導致每輪「回覆未完成」（D86，待部署）
+
+- 線上 00:59 起每輪約 40 ms 即以 `ContextBudgetExceeded` 失敗（48 則中文歷史超過 64 KB，摘要縮不下），請求沒到 Claude。
+  `ContextBudgetModel` 改為摘要後仍超過就丟最舊的先前回合，本輪與 system 訊息保留。新增 3 測試；全套 14 failed（與 main 相同的既有失敗）；
+  ruff／mypy 通過。未部署。詳 [collaboration/CONTEXT-OVERFLOW-TRIM-20261210.md](collaboration/CONTEXT-OVERFLOW-TRIM-20261210.md)。LOCAL_ONLY／NOT PUSHED。
+
 ## 2026-12-09 — 常駐 Claude 主腦（D85）
 
 - 主腦改為一支常駐 Claude CLI session（`SIRO_CLAUDE_RESIDENT=1`，只在 `laptop.env`）：自己的工具、session 重開後接續、文字即時串流；

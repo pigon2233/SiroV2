@@ -748,3 +748,18 @@ session id 存在 `data/claude-resident.json`，重開後 `--resume` 接續；�
 （`browser.*`）與畫面操控工具在常駐模式下不提供，之後以 MCP 橋接補回。Claude 失敗或額度用完時 router 照舊退到 Gemini／Groq／本機。
 回退：`SIRO_CLAUDE_RESIDENT=0`（回到 D83 一次性路徑）。只有 `laptop.env` 開啟。
 
+
+## D86 / 2026-12-10 / 對話超過位元組上限時丟最舊的回合，不再整輪失敗
+
+背景：筆電主腦（D85）回覆常有 500–700 字。閘道每輪帶最近 48 則對話（`summary_enabled` 時），48 則中文回覆即超過
+`SIRO_CONTEXT_MAX_BYTES` 預設 65536；擷取式摘要只縮短超過 1024 字的回覆，縮不下來，之後每一輪都在送出模型前以
+`ContextBudgetExceeded` 失敗（2026-12-10 00:59 起線上 5 輪連續失敗，前端顯示「這次回覆未完成」），直到重開閘道。
+
+決定：`ContextBudgetModel` 在摘要後仍超過上限時，從最舊的「先前回合」開始整段丟棄（每次切在一則 user 訊息之前，
+工具呼叫與結果整組保留），直到放得下為止；所有 system 訊息與本輪（帶本次 prompt 的最後一則 user 訊息及其後所有訊息）
+一律保留。只有這些也放不下時才照舊以 `ContextBudgetExceeded` 失敗。丟棄時記 WARNING 並累計 `trimmed_requests`。
+修訂 D27（RT-011「Prompt/messages are untouched」）：歷史本來就是最近 48／12 則的視窗，這裡只是把視窗再縮短；
+目標、本輪與未完成的工具配對仍不動。完整紀錄仍在 journal。
+
+只在 `summary_enabled`（`SIRO_CONTEXT_SUMMARY_ENABLED`，預設開）時生效；關閉摘要即回到原本的嚴格失敗。
+常駐主腦本身記得整段對話，丟掉的歷史只影響後備 provider 與全新 session 的開場摘錄。
