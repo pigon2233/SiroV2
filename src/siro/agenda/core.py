@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from siro.agenda import feedback, producers, store
 from siro.config import ProactivitySettings
+from siro.core.addressing import address_rule
 from siro.core.proactivity import ProactivityChoice, ProactivityContext, ProactivityRules
 from siro.core.sensor_reactions import parse_quiet_hours
 from siro.core.touch import _BRACKETED, _EMOJI
@@ -70,7 +71,7 @@ def build_prompt(item: dict[str, Any]) -> str:
         f"你想主動跟主人說一件事。{HINTS.get(str(item['kind']), '')}\n"
         f"事實（只能用這些，不要編造）：\n{facts}\n"
         "請用一到兩句繁體中文口語說出來，總共不超過六十字，像女兒對家人說話，"
-        "只輸出要說的話本身，不要引號、表情符號、括號、條列或解釋。"
+        "只輸出要說的話本身，不要引號、表情符號、括號、條列或解釋。" + address_rule()
     )
 
 

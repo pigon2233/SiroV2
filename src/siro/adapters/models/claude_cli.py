@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from siro.core.addressing import address_rule
 from siro.ports.models import (
     CancellationToken,
     ModelChunk,
@@ -137,7 +138,7 @@ def _system_prompt(request: ModelRequest) -> str:
     base = (
         "你是 SIRO。用繁體中文直接回答主人。"
         "需要推理時先把步驟想清楚，再給可以執行的答案。"  # noqa: RUF001
-        "不要聲稱已經做了你沒有做的事。"
+        "不要聲稱已經做了你沒有做的事。" + address_rule()
     )
     # Owner policy still gates every SIRO tool call; this CLI has no tools of its own.
     # The old "never modify files" line made the main brain refuse owner requests that a

@@ -32,6 +32,7 @@ from siro.adapters.models.claude_cli import (
     ClaudeRateLimited,
     _retry_at,
 )
+from siro.core.addressing import address_as, address_rule
 from siro.ports.models import (
     CancellationToken,
     LanguageModel,
@@ -90,7 +91,7 @@ def seed_transcript(request: ModelRequest) -> str:
     """Earlier dialogue of the request, for a brand-new session only."""
     dialogue = [m for m in request.messages if m.role in {"user", "assistant"}][:-1]
     lines = [
-        f"{'主人' if m.role == 'user' else 'SIRO'}：{m.content}"
+        f"{address_as() if m.role == 'user' else 'SIRO'}：{m.content}"
         for m in dialogue[-_MAX_SEED_MESSAGES:]
         if m.content.strip()
     ]
@@ -191,7 +192,7 @@ class ResidentClaudeModel:
             "--max-turns",
             str(self._max_turns),
             "--append-system-prompt",
-            f"{self._persona}\n\n{RESIDENT_PROMPT}" if self._persona else RESIDENT_PROMPT,
+            "\n\n".join(filter(None, (self._persona, RESIDENT_PROMPT, address_rule()))),
         ]
         if self._skip_permissions:
             argv.append("--dangerously-skip-permissions")

@@ -24,6 +24,7 @@ from uuid import uuid4
 
 from siro.brain import workspace
 from siro.brain.runner import LIMIT, BrainRunner
+from siro.core.addressing import address_rule
 from siro.ports.models import CancellationToken, LanguageModel, ModelChunk, ModelRequest, Privacy
 
 log = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ ROUTE_ENV = "SIRO_BRAIN_CHAT"
 LOG_NAME = "brain-chat.jsonl"
 WARM_SYSTEM = (
     "你是 SIRO，主人桌面上的陪伴 AI。每則訊息開頭的【SIRO 設定】是這一輪的人設、記憶與規則，"
-    "一律以它為準；接著是對話，請只回覆主人最後一句話。"
+    "一律以它為準；接著是對話，請只回覆主人最後一句話。" + address_rule()
 )
 STANDBY_MAX_AGE = 600.0  # a standby process older than this is recycled, not used
 INSTRUCTION = (

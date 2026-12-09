@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from siro.config import ProactivitySettings
+from siro.core.addressing import address_rule
 from siro.core.touch import clean_touch_line
 
 DARK_LUX = 5.0
@@ -174,7 +175,7 @@ def sensor_prompt(facts: dict[str, object]) -> str:
         f"現在發生的事：{what}。背景：{details}。"
         "請自己判斷現在要不要開口：如果不打擾比較好，只輸出 SILENT。"
         "要說的話，就用一句繁體中文口語，最多二十個字，只輸出那一句話本身，"
-        "不要引號、表情符號、動作描寫、括號或解釋。"
+        "不要引號、表情符號、動作描寫、括號或解釋。" + address_rule()
     )
 
 

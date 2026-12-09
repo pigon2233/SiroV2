@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from siro.config import ProactivitySettings
+from siro.core.addressing import address_rule
 
 TOUCH_KINDS = ("pat", "poke", "carry")
 # A slow line is worse than none: past this the reply falls back to a short ready-made line.
@@ -148,7 +149,7 @@ def touch_prompt(kind: str, count: int, now: datetime, zone: ZoneInfo) -> str:
         "你是希洛（SIRO），住在主人電腦桌面上的數位夥伴，個性溫暖、有點俏皮。"  # noqa: RUF001
         f"現在是{local.hour}點{local.minute:02d}分，主人剛剛{what}。"  # noqa: RUF001
         "用一句繁體中文口語回應主人，大約十個字，最多二十個字。"  # noqa: RUF001
-        "只輸出那一句話本身：不要引號、表情符號、動作描寫、括號或解釋。"  # noqa: RUF001
+        "只輸出那一句話本身：不要引號、表情符號、動作描寫、括號或解釋。" + address_rule()  # noqa: RUF001
     )
 
 

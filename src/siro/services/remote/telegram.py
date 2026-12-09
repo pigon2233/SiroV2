@@ -28,9 +28,20 @@ from typing import Any, Protocol
 import httpx
 import websockets
 
+from siro.core.addressing import owner_name
+
 LOGGER = logging.getLogger("siro.telegram")
 TELEGRAM_TEXT_LIMIT = 4096
+
+
 REFUSAL = "抱歉，我只跟我的主人聊天。"
+
+
+def refusal() -> str:
+    name = owner_name()
+    return f"抱歉，我只跟{name}聊天。" if name else REFUSAL
+
+
 TEXT_ONLY = "我現在只看得懂文字訊息喔。"
 BUSY_FAILURE = "我這邊連不上自己的大腦服務，等一下再試試看。"
 TIMEOUT_NOTICE = "我想太久了，這次先停在這裡。"
@@ -325,7 +336,7 @@ class TelegramBridge:
             return
         if not self.authorized(message):
             LOGGER.warning("refused a Telegram message from an unauthorised chat")
-            await self.api.send_message(chat_id, REFUSAL)
+            await self.api.send_message(chat_id, refusal())
             return
         text = message.get("text")
         if not isinstance(text, str) or not text.strip():

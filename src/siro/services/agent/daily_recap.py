@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from siro.core.addressing import address_rule
 from siro.persistence.sqlite import SQLiteStore
 
 MAX_ITEMS = 40
@@ -103,7 +104,7 @@ async def build_recap(
     if not items or summarize is None:
         return local_summary(items)
     try:
-        text = (await summarize(PROMPT + render_log(items, zone))).strip()
+        text = (await summarize(address_rule() + PROMPT + render_log(items, zone))).strip()
     except Exception:
         return local_summary(items)
     return text[:600] or local_summary(items)

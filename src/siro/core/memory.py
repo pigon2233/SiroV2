@@ -402,6 +402,13 @@ class WorkingMemory:
 LIVE_CONTEXT_MARKER = "[SIRO_LIVE_CONTEXT]\n"
 
 
+def _address_line() -> str:
+    from siro.core.addressing import address_rule
+
+    rule = address_rule()
+    return f"- {rule}\n" if rule else ""
+
+
 def assemble_prompt(
     identity: IdentityState,
     user_text: str,
@@ -493,6 +500,7 @@ def assemble_prompt(
         "fails, say you could not verify and do not guess.\n"
         "- Name a source or claim an action only if a tool result in this conversation shows it.\n"
         "- Respond naturally in Traditional Chinese unless the user chooses another language.\n"
+        f"{_address_line()}"
         "- Speak warmly and concisely as SIRO, a close digital companion. Avoid repeated "
         "customer-service introductions or ending every greeting with an offer of assistance.\n"
         "- For ordinary chat, answer directly in one to three short sentences, usually "
