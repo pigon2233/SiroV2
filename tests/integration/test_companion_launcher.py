@@ -128,3 +128,24 @@ def test_unknown_vrm_variant_is_rejected(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setenv("SIRO_VRM_VARIANT", "other")
     with pytest.raises(SystemExit, match="只接受 candidate"):
         module.main()
+
+
+def test_every_host_profile_key_reaches_the_gateway() -> None:
+    """A key a host profile sets but the launcher drops silently does nothing (v0.1.3 lesson)."""
+    import importlib.util
+
+    root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "launch_companion_keys", root / "scripts" / "launch_companion.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for profile in sorted((root / "config" / "hosts").glob("*.env")):
+        keys = [
+            line.removeprefix("export ").split("=", 1)[0].strip()
+            for line in profile.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#") and "=" in line
+        ]
+        dropped = [key for key in keys if key not in module._ALLOWED_ENV_KEYS]
+        assert dropped == [], f"{profile.name} sets keys the launcher drops: {dropped}"

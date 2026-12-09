@@ -40,6 +40,14 @@ integrated 在常駐模式下停用工具預判與自動規劃、回合逾時預
 隔離閘道實測：「你都怎麼稱呼我」→「我都叫你庫洛米」，道晚安與轉述 USER.md 時也用庫洛米。
 已部署的大腦工作區檔案（CLAUDE.md／SOUL.md／USER.md）不會被覆寫，裡面的「主人」靠規則處理。
 
+## 線上部署（2026-12-09 22:53）
+
+- `v0.1.3-laptop`（`374c980`）：本機裸鏡像 `/var/tmp/siro-deploy-src.git` 當 `--repo`；新版 drop-in（`PrivateTmp=false`）裝上後
+  gateway `uid_map` 變成 `0 0 4294967295`，不再在 user namespace 裡。沿用 v0.1.2 的 `siro-runtime`，smoke 通過，模型自動帶過去。
+- 但 `SIRO_CLAUDE_RESIDENT`、`SIRO_OWNER_NAME` 沒有進到 gateway：`scripts/launch_companion.py` 只放行 `_ALLOWED_ENV_KEYS`。
+  補上這兩個與 `SIRO_CLAUDE_RESIDENT_MODEL`／`_MAX_TURNS`、`SIRO_TURN_TIMEOUT_SECONDS`，並新增測試：
+  `config/hosts/*.env` 的每個鍵都必須被啟動器放行。重新部署為 `v0.1.4-laptop`。
+
 ## 未做
 
 - 部署到 `siro` 帳號（需 sudo 重新部署）；語音端體感。
