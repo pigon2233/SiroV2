@@ -138,6 +138,7 @@ class ConversationEngine:
                     max_output_tokens=self._max_output_tokens,
                     tools=tools,
                     messages=messages,
+                    conversation_id=session_id,
                 )
                 if on_before_request is not None:
                     await on_before_request()
@@ -202,6 +203,7 @@ class ConversationEngine:
                                 ModelMessage("assistant", "".join(pieces)),
                                 ModelMessage("user", CONTINUE_PROMPT),
                             ),
+                            conversation_id=session_id,
                         )
                         continue
                     break

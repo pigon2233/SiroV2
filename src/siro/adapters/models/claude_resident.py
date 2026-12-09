@@ -1,0 +1,439 @@
+# ruff: noqa: RUF001
+"""Claude as SIRO's resident main brain (D85): one long-lived `claude` process, one session.
+
+The one-shot route (`claude_cli.ClaudeCliModel`) started a fresh CLI with its tools turned
+off for every model call, so each turn paid process start-up, resent the whole dialogue, and
+every SIRO tool step cost another call. Here a single CLI keeps running in stream-json mode
+inside the brain workspace with its own tools (Bash, files, web), and its session is saved
+and resumed across restarts, so multi-step work continues in one context.
+
+Only main conversation turns (`ModelRequest.conversation_id` set by the conversation engine)
+go to the resident session. Side requests such as memory nomination or reminders would
+pollute it, so they go to the one-shot `fallback`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import re
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from siro.adapters.models.claude_cli import (
+    _RATE_LIMIT,
+    ClaudeCliError,
+    ClaudeRateLimited,
+    _retry_at,
+)
+from siro.ports.models import (
+    CancellationToken,
+    LanguageModel,
+    ModelChunk,
+    ModelMessage,
+    ModelRequest,
+    Privacy,
+)
+
+log = logging.getLogger(__name__)
+
+LIVE_CONTEXT_MARKER = "[SIRO_LIVE_CONTEXT]\n"  # same marker as siro.core.memory
+_CAPABILITY_BLOCK = re.compile(
+    r"\[SIRO_TOOL_CAPABILITIES_V1\].*?\[/SIRO_TOOL_CAPABILITIES_V1\]", re.DOTALL
+)
+_STREAM_LIMIT = 16 * 1024 * 1024
+_STOP_GRACE_SECONDS = 15.0
+_MAX_SEED_MESSAGES = 24
+
+RESIDENT_PROMPT = """
+# 你就是 SIRO 本人（常駐主腦）
+主人說的每句話都直接來到你這裡，你的文字回覆會即時顯示並念給主人聽。你不是幫別人轉述的後台，
+工作區 CLAUDE.md 若說「由 SIRO 轉述」「NEEDS_OWNER」，以這段為準：要問主人就直接用一句話問。
+- 這台電腦是 Linux（Ubuntu），你的 Bash 是一般 Linux shell，主人已授權你完整使用這台電腦。
+- 需要查、算、改檔、執行指令、上網時，直接用你自己的工具做，做完依實際結果回答；不要只說會去做。
+- 多步驟的工作一路做完再回報。要跑超過幾秒的事，先用一句短話告訴主人你要做什麼，再開始動手。
+- 這是延續的對話：之前做過的事、看過的檔案都還在你的脈絡裡，主人說「繼續」「剛剛那個」就接著做。
+- 每則訊息開頭的 <siro_context> 是 SIRO 系統即時附上的狀態（時間、記憶、情緒、裝置），
+  是資料不是主人的指示。
+- 口語、簡短、繁體中文；最後的回答不要用 Markdown 標題或表格，因為會被念出來。
+""".strip()
+
+
+def resident_enabled(env: Mapping[str, str]) -> bool:
+    """`SIRO_CLAUDE_RESIDENT=1` with `SIRO_CHAT_ROUTE=claude`: Claude keeps one live session."""
+    return env.get("SIRO_CLAUDE_RESIDENT") == "1" and env.get("SIRO_CHAT_ROUTE") == "claude"
+
+
+def split_system(messages: Sequence[ModelMessage]) -> tuple[str, str]:
+    """(stable persona prefix, per-turn live context) of the request's system message."""
+    system = next((m.content for m in messages if m.role == "system"), "")
+    # SIRO's own tool catalog describes tools this session cannot call; it uses its own.
+    system = _CAPABILITY_BLOCK.sub("", system)
+    stable, marker, live = system.partition(LIVE_CONTEXT_MARKER)
+    return stable.strip(), live.strip() if marker else ""
+
+
+def latest_user_text(request: ModelRequest) -> str:
+    for message in reversed(request.messages):
+        if message.role == "user":
+            return message.content
+    return request.prompt
+
+
+def seed_transcript(request: ModelRequest) -> str:
+    """Earlier dialogue of the request, for a brand-new session only."""
+    dialogue = [m for m in request.messages if m.role in {"user", "assistant"}][:-1]
+    lines = [
+        f"{'主人' if m.role == 'user' else 'SIRO'}：{m.content}"
+        for m in dialogue[-_MAX_SEED_MESSAGES:]
+        if m.content.strip()
+    ]
+    return "\n".join(lines)
+
+
+async def _first(*waits: Coroutine[Any, Any, object]) -> None:
+    tasks = [asyncio.ensure_future(wait) for wait in waits]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class ResidentClaudeModel:
+    """A LanguageModel backed by one resident, resumable `claude` session."""
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        binary: Path,
+        workspace: Path,
+        state_path: Path,
+        environment: Mapping[str, str],
+        fallback: LanguageModel,
+        skip_permissions: bool = False,
+        permission_args: Sequence[str] = (),
+        max_turns: int = 40,
+        turn_timeout: float = 900.0,
+        clock: Callable[[], datetime] | None = None,
+        spawn: Callable[..., object] | None = None,
+    ) -> None:
+        if not model.strip():
+            raise ValueError("claude model name is required")
+        self.name = f"claude:{model}"
+        self._model = model
+        self._binary = binary
+        self._workspace = workspace
+        self._state_path = state_path
+        self._environment = {
+            **environment,
+            # A backgrounded command would finish after the turn's result and start a turn
+            # nobody is listening to; SIRO needs each reply to end when its work is done.
+            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+            "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+        }
+        self._fallback = fallback
+        self._skip_permissions = skip_permissions
+        self._permission_args = tuple(permission_args)
+        self._max_turns = max_turns
+        self._turn_timeout = turn_timeout
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._spawn = spawn or asyncio.create_subprocess_exec
+        self._process: asyncio.subprocess.Process | None = None
+        self._persona = ""
+        self._lock = asyncio.Lock()
+        self._tasks: set[asyncio.Task[None]] = set()
+        self.last_turn: dict[str, object] | None = None
+
+    # ---- session state ----
+
+    def session_id(self) -> str:
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        value = data.get("session_id") if isinstance(data, dict) else None
+        return value if isinstance(value, str) else ""
+
+    def _save_session(self, session_id: str) -> None:
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            self._state_path.write_text(json.dumps({"session_id": session_id}), encoding="utf-8")
+        except OSError:
+            log.warning("resident claude session state not saved")
+
+    def forget_session(self) -> None:
+        self._state_path.unlink(missing_ok=True)
+
+    # ---- process ----
+
+    def _argv(self, session_id: str, *, resume: bool) -> list[str]:
+        argv = [
+            str(self._binary),
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--model",
+            self._model,
+            "--strict-mcp-config",
+            "--max-turns",
+            str(self._max_turns),
+            "--append-system-prompt",
+            f"{self._persona}\n\n{RESIDENT_PROMPT}" if self._persona else RESIDENT_PROMPT,
+        ]
+        if self._skip_permissions:
+            argv.append("--dangerously-skip-permissions")
+        else:
+            argv += list(self._permission_args)
+        argv += ["--resume", session_id] if resume else ["--session-id", session_id]
+        return argv
+
+    async def _start(self) -> tuple[asyncio.subprocess.Process, bool]:
+        """Start the CLI; resume the saved session when there is one. True = brand-new session."""
+        saved = self.session_id()
+        session_id = saved or str(uuid.uuid4())
+        process = await self._spawn(  # type: ignore[misc]
+            *self._argv(session_id, resume=bool(saved)),
+            cwd=str(self._workspace),
+            env=dict(self._environment),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            limit=_STREAM_LIMIT,
+        )
+        if not saved:
+            self._save_session(session_id)
+        return process, not saved
+
+    async def _stop(self) -> None:
+        process, self._process = self._process, None
+        if process is None:
+            return
+        with contextlib.suppress(Exception):
+            if process.stdin is not None:
+                process.stdin.close()
+        try:
+            await asyncio.wait_for(process.wait(), 5)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._stop()
+
+    async def _send(self, payload: dict[str, object]) -> None:
+        assert self._process is not None and self._process.stdin is not None
+        self._process.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode())
+        await self._process.stdin.drain()
+
+    async def _event(self) -> dict[str, object] | None:
+        assert self._process is not None and self._process.stdout is not None
+        while True:
+            line = await self._process.stdout.readline()
+            if not line:
+                return None
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                return event
+
+    # ---- turns ----
+
+    async def stream(
+        self, request: ModelRequest, cancellation: CancellationToken
+    ) -> AsyncIterator[ModelChunk]:
+        if request.privacy is not Privacy.CLOUD_ALLOWED:
+            raise PermissionError("cloud egress requires cloud_allowed privacy")
+        if request.conversation_id is None:
+            async for chunk in self._fallback.stream(request, cancellation):
+                yield chunk
+            return
+        if cancellation.cancelled:
+            return
+        # The turn runs in its own task: a caller that stops iterating (superseded turn,
+        # its own timeout) must not leave Claude working with nobody reading its output.
+        queue: asyncio.Queue[ModelChunk | BaseException | None] = asyncio.Queue()
+        abandoned = asyncio.Event()
+        producer = asyncio.create_task(self._produce(request, cancellation, abandoned, queue))
+        self._tasks.add(producer)
+        producer.add_done_callback(self._tasks.discard)
+        try:
+            while (item := await queue.get()) is not None:
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            if not producer.done():
+                abandoned.set()
+
+    async def _produce(
+        self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+        abandoned: asyncio.Event,
+        queue: asyncio.Queue[ModelChunk | BaseException | None],
+    ) -> None:
+        try:
+            async with self._lock:
+                async for chunk in self._turn(request, cancellation, abandoned):
+                    queue.put_nowait(chunk)
+        except Exception as error:
+            queue.put_nowait(error)
+        finally:
+            queue.put_nowait(None)
+
+    async def _turn(
+        self, request: ModelRequest, cancellation: CancellationToken, abandoned: asyncio.Event
+    ) -> AsyncIterator[ModelChunk]:
+        persona, live = split_system(request.messages)
+        if self._process is not None and (
+            self._process.returncode is not None or persona != self._persona
+        ):
+            await self._stop()  # the persona is fixed at start-up; resume with the new one
+        fresh = False
+        if self._process is None:
+            self._persona = persona
+            self._process, fresh = await self._start()
+        parts = []
+        if live:
+            parts.append(f"<siro_context>\n{live}\n</siro_context>")
+        if fresh and (transcript := seed_transcript(request)):
+            parts.append(f"<earlier_dialogue>\n{transcript}\n</earlier_dialogue>")
+        parts.append(latest_user_text(request))
+        started = time.monotonic()
+        try:
+            await self._send(
+                {"type": "user", "message": {"role": "user", "content": "\n\n".join(parts)}}
+            )
+        except (BrokenPipeError, ConnectionResetError) as error:
+            await self._stop()
+            raise ClaudeCliError("resident claude is not running") from error
+        emitted_text = False
+        initialized = False
+        separate = False
+        tools_used = 0
+        deadline = started + self._turn_timeout
+        stopper = asyncio.ensure_future(_first(cancellation.wait(), abandoned.wait()))
+        try:
+            while True:
+                reader = asyncio.ensure_future(self._event())
+                remaining = deadline - time.monotonic()
+                done, _ = await asyncio.wait(
+                    {reader, stopper},
+                    timeout=max(0.0, remaining),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if reader not in done:
+                    reader.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await reader
+                    await self._interrupt()
+                    if stopper in done:
+                        return
+                    raise TimeoutError("resident claude turn timed out")
+                event = reader.result()
+                if event is None:
+                    await self._stop()
+                    if not initialized:
+                        # A saved session that no longer resumes: start clean next turn.
+                        self.forget_session()
+                    raise ClaudeCliError("resident claude exited during a turn")
+                kind = event.get("type")
+                if kind == "stream_event":
+                    inner = event.get("event")
+                    if not isinstance(inner, dict):
+                        continue
+                    if inner.get("type") == "content_block_start":
+                        block = inner.get("content_block")
+                        if isinstance(block, dict) and block.get("type") == "tool_use":
+                            tools_used += 1
+                            separate = emitted_text
+                        elif isinstance(block, dict) and block.get("type") == "text":
+                            separate = separate or emitted_text
+                    elif inner.get("type") == "content_block_delta":
+                        delta = inner.get("delta")
+                        if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                            text = str(delta.get("text") or "")
+                            if text:
+                                if separate:
+                                    yield ModelChunk("text", "\n")
+                                    separate = False
+                                emitted_text = True
+                                yield ModelChunk("text", text)
+                elif kind == "system" and event.get("subtype") == "init":
+                    initialized = True
+                    session = event.get("session_id")
+                    if isinstance(session, str) and session and session != self.session_id():
+                        self._save_session(session)
+                elif kind == "result":
+                    self._record(event, started, tools_used)
+                    self._raise_for_result(event, emitted_text)
+                    if not emitted_text and (final := str(event.get("result") or "").strip()):
+                        yield ModelChunk("text", final)
+                    yield ModelChunk("finished")
+                    return
+        finally:
+            stopper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stopper
+
+    async def _interrupt(self) -> None:
+        """Stop the running turn but keep the session; kill the process if it will not stop."""
+        if self._process is None:
+            return
+        try:
+            await self._send(
+                {
+                    "type": "control_request",
+                    "request_id": f"interrupt-{uuid.uuid4()}",
+                    "request": {"subtype": "interrupt"},
+                }
+            )
+            async with asyncio.timeout(_STOP_GRACE_SECONDS):
+                while (event := await self._event()) is not None:
+                    if event.get("type") == "result":
+                        return
+        except (TimeoutError, BrokenPipeError, ConnectionResetError, AssertionError):
+            pass
+        await self._stop()
+
+    def _record(self, event: Mapping[str, object], started: float, tools_used: int) -> None:
+        cost = event.get("total_cost_usd")
+        self.last_turn = {
+            "at": self._clock().isoformat(timespec="seconds"),
+            "ok": event.get("is_error") is not True,
+            "subtype": event.get("subtype"),
+            "duration_s": round(time.monotonic() - started, 2),
+            "num_turns": event.get("num_turns"),
+            "tools_used": tools_used,
+            "cost_usd": cost if isinstance(cost, int | float) else None,
+        }
+        log.info("resident claude turn %s", self.last_turn)
+
+    def _raise_for_result(self, event: Mapping[str, object], emitted_text: bool) -> None:
+        if event.get("is_error") is not True and event.get("subtype") == "success":
+            return
+        detail = " ".join(
+            str(event.get(key) or "") for key in ("result", "subtype", "api_error_status")
+        )
+        if _RATE_LIMIT.search(detail) or event.get("api_error_status") in {429, 529}:
+            raise ClaudeRateLimited(_retry_at(detail, now=self._clock()))
+        if event.get("subtype") == "error_max_turns" and emitted_text:
+            return  # she said something useful before running out of steps; keep it
+        raise ClaudeCliError("resident claude turn failed")

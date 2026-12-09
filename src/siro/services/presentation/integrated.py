@@ -16,6 +16,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from siro.adapters.body.web import MinimalWebBodyAdapter
+from siro.adapters.models.claude_resident import resident_enabled
 from siro.agenda.core import clean_line as clean_agenda_line
 from siro.config import ProactivitySettings
 from siro.contracts.events import (
@@ -856,6 +857,9 @@ class IntegratedCompanion:
             and self._runtime_profile == "candidate"
             and not self._planning
             and auto_plan_enabled(default="1")
+            # The resident Claude brain plans multi-step work inside its own session; a
+            # separate planner thread would cost a classifier call and break continuity.
+            and not resident_enabled(os.environ)
             and self._planner_on()
             and self._agent_planner_factory is not None
         ):
@@ -1550,7 +1554,8 @@ class IntegratedCompanion:
         """Optional decision step (SIRO_TOOL_DECISION); None keeps the turn unchanged."""
         used_tool = session_id in self._tool_turns
         self._tool_turns.discard(session_id)
-        if self._tool_decider is None or not tools:
+        if self._tool_decider is None or not tools or resident_enabled(os.environ):
+            # The resident Claude brain picks and runs its own tools inside its session.
             return None
         previous = next(
             (m.content for m in reversed(recent_messages or ()) if m.role == "assistant"), ""
@@ -2077,6 +2082,13 @@ class IntegratedCompanion:
                 self._model if self._tool_decider is None else DecidedToolModel(self._model),
                 SQLiteConversationRepository(store),
                 max_output_tokens=int(os.environ.get("SIRO_MODEL_MAX_OUTPUT_TOKENS", "1536")),
+                # Multi-step work in the resident Claude session can run for minutes.
+                timeout_seconds=float(
+                    os.environ.get(
+                        "SIRO_TURN_TIMEOUT_SECONDS",
+                        "900" if resident_enabled(os.environ) else "120",
+                    )
+                ),
             )
             self._memory_service = MemoryService(SQLiteMemoryRepository(store))
             self._core = CompanionCore(

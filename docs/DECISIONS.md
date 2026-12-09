@@ -729,3 +729,22 @@ Claude 透過既有 JSON 工具協定呼叫 SIRO 工具，仍由 Policy／orches
 服務啟回來；沒有 cargo 時，只有在 git 證明 `runtime/`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml` 沒變的情況下，
 才沿用目前 release 的 `siro-runtime`。
 
+## D85 / 2026-12-09 / 筆電主腦改為常駐 Claude session（`SIRO_CLAUDE_RESIDENT=1`）
+
+主人回報 SIRO「想太久」、而且「沒有 session，沒辦法連續工作」。實查：D83 的主腦每一次模型呼叫都重開 `claude -p`
+（`--tools ""`、`--no-session-persistence`），每次 3–5 秒冷啟動、整段對話重送；每個 SIRO 工具步驟至少兩次呼叫；
+多步驟工作再交給 `brain.task`（另一支 Claude、另一個 session），線上實測 227.7 秒才一次回報，聊天端與大腦也互不共享脈絡。
+另外，含任務動詞的句子會先多一次一次性 Claude 呼叫判斷是否交給規劃子線（約 2.7 秒），判定後工作又離開主對話。
+
+決定（主人選方案 B）：新增 `ResidentClaudeModel`。一支常駐 `claude -p --input-format stream-json --output-format stream-json`
+在大腦工作區執行，使用 Claude 自己的工具（Bash、檔案、網路；權限沿用大腦：`SIRO_BRAIN_SKIP_PERMISSIONS`），
+session id 存在 `data/claude-resident.json`，重開後 `--resume` 接續；人格（系統提示穩定段，去掉 SIRO 工具目錄）固定在啟動參數，
+每輪只送 `<siro_context>`（時間、記憶、情緒）加主人的話，文字即時串流。只有主對話（`ModelRequest.conversation_id`，
+由 `ConversationEngine` 設定）進常駐 session；記憶、提醒、分類等旁路請求仍走一次性 CLI。常駐模式下停用工具預判與自動規劃，
+回合逾時預設 900 秒（`SIRO_TURN_TIMEOUT_SECONDS`）。取消或呼叫端放棄時送 interrupt 控制訊息，session 保留。
+關閉背景工作（`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`）與未指定的 MCP（`--strict-mcp-config`），每輪在工作做完時結束。
+
+代價：主對話不再經 SIRO 的工具提案／核准與工具紀錄（在 D84 已給完整權限的筆電上由主人接受）；SIRO 專屬的可見瀏覽器
+（`browser.*`）與畫面操控工具在常駐模式下不提供，之後以 MCP 橋接補回。Claude 失敗或額度用完時 router 照舊退到 Gemini／Groq／本機。
+回退：`SIRO_CLAUDE_RESIDENT=0`（回到 D83 一次性路徑）。只有 `laptop.env` 開啟。
+

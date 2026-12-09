@@ -1875,6 +1875,7 @@ def _run_gateway(
 
     from siro.adapters.body.web import MinimalWebBodyAdapter
     from siro.adapters.browser import ScopedBrowserDriver
+    from siro.adapters.models.claude_resident import resident_enabled
     from siro.adapters.models.ollama import OllamaAdapter
     from siro.adapters.models.openai_compatible import OpenAICompatibleAdapter
     from siro.adapters.models.router import (
@@ -1941,6 +1942,29 @@ def _run_gateway(
     async def notify_route(request: ModelRequest, text: str) -> None:
         await controller.model_route_notice(request.generation_id, text)
 
+    resident_workspace: Path | None = None
+    resident_permissions: tuple[str, ...] = ()
+    if resident_enabled(os.environ):
+        # D85: the resident main brain works in the brain workspace (SOUL/USER/MEMORY.md).
+        from siro.brain import runner as brain_runner
+        from siro.brain import workspace as brain_workspace
+
+        try:
+            resident_workspace = brain_runner.seed_workspace(
+                brain_workspace.brain_dir(os.environ, claude_binary_path)
+            )
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "resident brain workspace unavailable; using the one-shot claude route"
+            )
+        resident_permissions = (
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            brain_runner.ALLOWED_TOOLS,
+            "--disallowedTools",
+            ",".join(brain_runner.DENIED_TOOLS),
+        )
     choice = choose_conversation_model(
         os.environ,
         data_dir=data_dir,
@@ -1950,6 +1974,8 @@ def _run_gateway(
         claude_binary=claude_binary_path,
         claude_model_name=claude_model(),
         claude_environment=claude_child_env,
+        claude_workspace=resident_workspace,
+        claude_permission_args=resident_permissions,
     )
     model: LanguageModel = choice.model
     backend = choice.backend

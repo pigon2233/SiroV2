@@ -1,5 +1,12 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-09 — 常駐 Claude 主腦（D85）
+
+- 主腦改為一支常駐 Claude CLI session（`SIRO_CLAUDE_RESIDENT=1`，只在 `laptop.env`）：自己的工具、session 重開後接續、文字即時串流；
+  常駐模式關掉工具預判與自動規劃分類。隔離閘道真 Claude 實測：查磁碟 13.1→2.5 秒，寫腳本並執行 227.7→5.8 秒，
+  「繼續」改同一個腳本 11.9 秒，重開後仍記得前面做過的事。詳 [collaboration/RESIDENT-CLAUDE-BRAIN-20261209.md](collaboration/RESIDENT-CLAUDE-BRAIN-20261209.md)。
+  未部署；`browser.*`／畫面操控的 MCP 橋接未做。LOCAL_ONLY／NOT PUSHED。
+
 ## 2026-12-09 — v0.1.1-laptop 已部署；筆電 sudo 權限開關（D84，待部署 v0.1.2）
 
 - 線上 `current → v0.1.1-laptop`，Claude 主腦實測可叫 `computer.execute`／`brain.task` 並真的寫檔執行；`sudo` 被 `computer.execute` 與 `NoNewPrivileges=true` 擋下。依主人決定新增 `SIRO_PRIVILEGED_EXEC`（筆電開）、`NoNewPrivileges=false` drop-in，並修 `siro-deploy`（先停服務再備份、無 cargo 時在 runtime 未變的情況下沿用舊版執行檔）。詳 [collaboration/LAPTOP-CLAUDE-BRAIN-20261209.md](collaboration/LAPTOP-CLAUDE-BRAIN-20261209.md)。LOCAL_ONLY／NOT PUSHED。

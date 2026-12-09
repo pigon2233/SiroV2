@@ -52,6 +52,9 @@ class ModelRequest:
     max_output_tokens: int = 512
     tools: tuple[ToolDefinition, ...] = ()
     messages: tuple[ModelMessage, ...] = ()
+    # Set only for the owner's main conversation turns; a resident model keeps one session
+    # for those, while side requests (memory, reminders, classifiers) stay out of it.
+    conversation_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.prompt and not self.messages:

@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from siro.adapters.models.openai_compatible import OpenAICompatibleAdapter
 
 from siro.adapters.models.claude_cli import ClaudeCliModel, ClaudeRateLimited
+from siro.adapters.models.claude_resident import ResidentClaudeModel, resident_enabled
 from siro.ports.models import (
     CancellationToken,
     LanguageModel,
@@ -697,6 +698,8 @@ def choose_conversation_model(
     claude_model_name: str | None = None,
     claude_environment: Mapping[str, str] | None = None,
     claude_runner: Callable[..., Awaitable[Mapping[str, object]]] | None = None,
+    claude_workspace: Path | None = None,
+    claude_permission_args: tuple[str, ...] = (),
     clock: Callable[[], datetime] | None = None,
 ) -> ModelChoice:
     """Select the conversation model. Router flag 0 preserves the historical priority."""
@@ -752,7 +755,26 @@ def choose_conversation_model(
             timeout=timeout,
             clock=clock,
         )
-        providers.append(RouteProvider("claude", cli.name, cli))
+        claude_provider: LanguageModel = cli
+        if resident_enabled(env) and claude_workspace is not None:
+            # D85: main conversation turns share one resident Claude session with its own
+            # tools; side requests keep the one-shot CLI.
+            claude_provider = ResidentClaudeModel(
+                model=env.get("SIRO_CLAUDE_RESIDENT_MODEL")
+                or env.get("SIRO_BRAIN_MODEL")
+                or "sonnet",
+                binary=claude_binary,
+                workspace=claude_workspace,
+                state_path=data_dir / "claude-resident.json",
+                environment=dict(claude_environment or {}),
+                fallback=cli,
+                skip_permissions=env.get("SIRO_BRAIN_SKIP_PERMISSIONS") == "1",
+                permission_args=claude_permission_args,
+                max_turns=_bounded_int(env, "SIRO_CLAUDE_RESIDENT_MAX_TURNS", 40, 1, 200),
+                turn_timeout=float(_bounded_int(env, "SIRO_TURN_TIMEOUT_SECONDS", 900, 30, 3600)),
+                clock=clock,
+            )
+        providers.append(RouteProvider("claude", claude_provider.name, claude_provider))
     claude_only = len(providers) == 1 and providers[0].kind == "claude"
     if len(providers) < 2 and not claude_only:
         return _legacy_choice(env)
