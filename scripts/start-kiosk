@@ -50,7 +50,7 @@ detect_browser() {
 
 igpu_drm="$(detect_igpu_drm || true)"
 browser="$(detect_browser || true)"
-profile_dir="${SIRO_KIOSK_PROFILE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/siro-kiosk-chrome}"
+profile_dir="${SIRO_KIOSK_PROFILE_DIR:-${HOME}/.local/share/siro/kiosk-chrome}"
 
 if [[ -n "$igpu_drm" ]]; then
   export WLR_DRM_DEVICES="$igpu_drm"
@@ -82,15 +82,20 @@ for _ in $(seq 1 60); do
 done
 
 mkdir -p "$profile_dir"
+touch "$profile_dir/First Run"
 exec cage -s -- "$browser" \
   --kiosk \
+  --app="$url" \
   --no-first-run \
   --no-default-browser-check \
   --noerrdialogs \
   --disable-infobars \
   --disable-session-crashed-bubble \
+  --disable-component-update \
+  --simulate-outdated-no-au='Tue, 31 Dec 2099 23:59:59 GMT' \
+  --disable-features=Translate,ChromeWhatsNewUI \
+  --password-store=basic \
   --autoplay-policy=no-user-gesture-required \
   --ozone-platform=wayland \
   --enable-features=UseOzonePlatform \
-  --user-data-dir="$profile_dir" \
-  "$url"
+  --user-data-dir="$profile_dir"
