@@ -26,3 +26,10 @@
 - 未做：線上部署與真機重現（需主人以 sudo 部署新版；部署時閘道重開，目前卡住的對話也會恢復）。
 
 LOCAL_ONLY／NOT PUSHED。
+
+## 與 SIRO 線上自改的整合（2026-12-10）
+
+- 第一次部署 `v0.1.5-laptop` 失敗：線上 release 有 SIRO 大腦自己的 6 個 commit（`69f54f8`…`256cfc4`，sway kiosk、記憶摘錄、
+  每日巡檢），部署鏡像沒有這些物件，`git diff` 失敗被當成 runtime 變更，無 cargo 而中止（舊版已重啟）。
+- 以 git bundle 取回為 `siro/live-v014-20261210`，合併進本分支（STATUS 兩邊新增段落都保留）。
+  合併後全套 14 failed／3892 passed／10 skipped（同一組既有失敗），ruff／format／mypy 通過，`bash -n` start-kiosk／kiosk-session 通過。

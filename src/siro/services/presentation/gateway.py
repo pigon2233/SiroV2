@@ -3008,6 +3008,10 @@ def _run_gateway(
         brain.deliver = brain_deliver
         controller.brain_context = brain.memory_context
 
+    from siro.brain.heartbeat import BrainHeartbeat
+
+    brain_heartbeat = BrainHeartbeat.from_env(brain.runner, data_dir) if brain is not None else None
+
     recap_time = os.environ.get("SIRO_DAILY_RECAP_TIME", "23:00")
 
     async def start_controller() -> None:
@@ -3022,6 +3026,8 @@ def _run_gateway(
             recap_tasks.append(asyncio.create_task(watch_routine()))
         if agenda is not None:
             recap_tasks.append(asyncio.create_task(agenda.run()))
+        if brain_heartbeat is not None:
+            recap_tasks.append(asyncio.create_task(brain_heartbeat.run_forever()))
         if organizer is not None:
             await organizer.start()
         if reflection is not None:

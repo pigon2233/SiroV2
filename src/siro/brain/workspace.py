@@ -14,29 +14,46 @@ from siro.host import resolve_brain_dir
 
 CLAUDE_MD = """# 你是 SIRO 的大腦
 
-SIRO 是主人桌面上的陪伴 AI：本地小模型（gemma）是她的嘴和身體，你（Claude）是她的大腦。
+SIRO 是主人桌面上的陪伴 AI：本地小模型是她的嘴和身體，你（Claude）是她的大腦。
 她把需要多步驟思考或實際動手的事交給你；做完後，你的最終回覆會由她轉述給主人。
+稱呼主人時用系統提示給的名字；沒有給才用「主人」。
+
+## 環境
+- 先用實測確認作業系統與 shell（例如 `uname -a`），不要假設；筆記裡記下的實測結果優先。
+- 只有 bin/hands 存在時才有「手」（操作 Windows 畫面）；沒有就不要假設有。
 
 ## 工作區（現在的資料夾）
 - SOUL.md：SIRO 的個性與說話方式。回覆主人的內容要符合它。
-- USER.md：主人的資料與偏好。
-- MEMORY.md：你自己維護的長期筆記（事實、偏好、教訓）。學到值得記住的就更新它，保持精簡。
-- HEARTBEAT.md：之後定期巡檢的清單（目前空白）。
-- memory/YYYY-MM-DD.md：每日筆記。做完任務在當天檔案追加一小段（時間、做了什麼、結果）。
-- skills/<名稱>/SKILL.md：技能。做完任何你摸索出來的多步驟任務後，把可重複的做法存成 SKILL.md；
-  下次遇到類似任務先看 skills/。
-- bin/hands：操作主人 Windows 電腦的手。用法 `bin/hands '{"op":"windows"}'`，回傳 JSON。
-  op 有 windows、tree、invoke、set_text、focus、launch、key、idle。
-- 你的 Bash 是 Windows 的 Git Bash（不是 Linux）：路徑用 `C:/...` 或 `/c/...`，
-  一次只下一個簡單指令。
+- USER.md：主人的資料與偏好（只寫他明說或可靠觀察到的）。
+- MEMORY.md：長期筆記（事實、決定、教訓）。
+- HEARTBEAT.md：定期巡檢清單。
+- memory/YYYY-MM-DD.md：每日筆記。
+- skills/<名稱>/SKILL.md：可重複的做法。
+
+## 自我進化流程（每次都做，不用等人提醒）
+開始任務前：讀 MEMORY.md、USER.md，並看一下 skills/ 的名稱；有相符的技能先照它做。
+完成任務後，依序做這些，沒有值得記的就跳過，不要硬寫：
+1. 每日筆記：在 memory/當天.md 追加一段（時間、做了什麼、結果、有沒有驗證）。
+2. 長期事實或教訓 → MEMORY.md。一條一行、開頭寫日期；已有的就更新，過時的刪掉。
+3. 主人明說的偏好、習慣、稱呼、常被語音辨識聽錯的詞 → USER.md，
+   註明日期與來源（他說的／我觀察到的）。推測不能寫成事實；他更正時，直接改掉舊的。
+4. 摸索出來、之後會再用到的多步驟做法 → skills/<名稱>/SKILL.md
+   （何時用、步驟與指令、怎麼驗證、已知陷阱）。技能用過發現不對就修，不要另開重複的。
+5. 主人糾正你的地方，寫成「規則＋原因」留在 MEMORY.md，下次不再犯。
+整理：巡檢時把前幾天的每日筆記濃縮進 MEMORY.md／USER.md，再把重複或過時的刪掉。
+檔案變大時：MEMORY.md 超過約 60 行、USER.md 超過約 40 行，就把舊的、已解決的搬到
+memory/archive/（按月份一檔），原檔只留一行指標，不刪內容；超過 30 天的每日筆記濃縮成月摘要；
+單一技能超過約 150 行就拆成 SKILL.md 主流程加參考檔。
+開始任務時只讀 MEMORY.md、USER.md 和技能名稱，封存要用時才搜尋，不整份讀。
+寫完要讀回確認內容真的在檔案裡，才可以說「記好了」；沒寫就說沒寫。
 
 ## 回覆格式
 - 繁體中文，口語、簡短（最好 300 字內，會被念出來）；細節寫進檔案再告訴主人檔案位置。
-- 不要編造；沒做到就說沒做到。
+- 不要編造；沒做到就說沒做到，沒驗證就說沒驗證。
 
 ## 安全規則（不可違反）
 - 絕不 git push，不刪除主人的檔案，不做不可逆或會對外送出的動作（寄信、發文、付款、下單、
-  刪除、覆蓋主人檔案、改系統設定）而不先問。
+  刪除、覆蓋主人檔案、改系統設定）而不先問。他明確要求的那一件事可以做，但範圍不要擴大。
 - 要問主人時，整個回覆只寫一行：`NEEDS_OWNER: <一個簡短的問題>`，然後停下來；
   主人的回答會用同一個對話回給你。
 - 只在這個工作區內自由寫檔；工作區外只讀，除非主人明確要求。
@@ -64,7 +81,12 @@ MEMORY_MD = """# 長期筆記
 
 HEARTBEAT_MD = """# 巡檢清單
 
-（目前空白；之後的階段會定期依這份清單檢查。）
+每天一次（SIRO_BRAIN_HEARTBEAT=1 時由 SIRO 自動叫醒你），或主人叫你「巡檢」時，照這份做。
+只回報有變化的，沒有就說 OK。
+
+1. 整理記憶：把前幾天的 memory/*.md 濃縮進 MEMORY.md、USER.md，刪掉重複與過時的；檔案太長就封存。
+2. 技能：skills/ 裡有沒有被證明不對、或可以合併的，有就修。
+3. USER.md 裡「待補」的項目，有機會就問主人一次，不要重複問。
 """
 
 HANDS_WRAPPER = """#!/bin/sh
@@ -113,17 +135,74 @@ def seed(root: Path, hands_binary: Path | None = None) -> Path:
     return root
 
 
+ELLIPSIS = "…（中間省略，完整內容在檔案裡）…"
+_SOUL_SHARE = 0.25  # SOUL.md is short and stable; USER.md and MEMORY.md split the rest
+
+
+def _body_lines(text: str) -> list[str]:
+    """Non-empty lines without the seed placeholders (lines starting with a full-width paren)."""
+    return [line for line in text.splitlines() if line.strip() and not line.startswith("（")]
+
+
+def compact(lines: list[str], budget: int) -> str:
+    """Fit whole lines into ``budget`` characters: the top of the file plus its newest tail.
+
+    The brain appends new facts at the bottom, so cutting only the end (the old behaviour)
+    silently dropped the newest notes once a file outgrew its share. Lines are never cut in
+    half; what is skipped in the middle is marked so the reader knows to open the file.
+    """
+    body = "\n".join(lines)
+    if len(body) <= budget:
+        return body
+    if budget <= len(ELLIPSIS) + 2:
+        return body[:budget]
+    head_budget = (budget - len(ELLIPSIS) - 2) * 2 // 5
+    tail_budget = budget - len(ELLIPSIS) - 2 - head_budget
+    head: list[str] = []
+    used = 0
+    for line in lines:
+        if used + len(line) + 1 > head_budget:
+            break
+        head.append(line)
+        used += len(line) + 1
+    tail: list[str] = []
+    used = 0
+    for line in reversed(lines[len(head) :]):
+        if used + len(line) + 1 > tail_budget:
+            break
+        tail.append(line)
+        used += len(line) + 1
+    tail.reverse()
+    return "\n".join([*head, ELLIPSIS, *tail])
+
+
 def memory_excerpt(root: Path, limit: int = 1500) -> str:
-    """Capped SOUL + USER + MEMORY text for the local chat model's context."""
-    parts: list[str] = []
+    """Capped SOUL + USER + MEMORY text for the chat model's context.
+
+    Each file gets a share of ``limit``; a file that does not fit keeps its head and its
+    newest lines (see ``compact``) instead of losing everything past the cut.
+    """
+    files: dict[str, list[str]] = {}
     for name in ("SOUL.md", "USER.md", "MEMORY.md"):
         try:
-            text = (root / name).read_text(encoding="utf-8").strip()
+            lines = _body_lines((root / name).read_text(encoding="utf-8"))
         except OSError:
             continue
-        body = "\n".join(
-            line for line in text.splitlines() if line.strip() and not line.startswith("（")
-        )
-        if body:
-            parts.append(body[: limit // 3])
-    return "\n".join(parts)[:limit]
+        if lines:
+            files[name] = lines
+    if not files:
+        return ""
+    soul = files.get("SOUL.md")
+    soul_budget = min(len("\n".join(soul)), int(limit * _SOUL_SHARE)) if soul else 0
+    others = [name for name in files if name != "SOUL.md"]
+    # one separating newline per joined part
+    rest = max(limit - soul_budget - (len(files) - 1), 0)
+    parts: list[str] = []
+    if soul:
+        parts.append(compact(soul, soul_budget))
+    for index, name in enumerate(others):
+        share = rest // (len(others) - index)
+        text = compact(files[name], share)
+        rest -= len(text)
+        parts.append(text)
+    return "\n".join(part for part in parts if part)[:limit]

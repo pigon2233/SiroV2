@@ -5,6 +5,41 @@
 - 線上 00:59 起每輪約 40 ms 即以 `ContextBudgetExceeded` 失敗（48 則中文歷史超過 64 KB，摘要縮不下），請求沒到 Claude。
   `ContextBudgetModel` 改為摘要後仍超過就丟最舊的先前回合，本輪與 system 訊息保留。新增 3 測試；全套 14 failed（與 main 相同的既有失敗）；
   ruff／mypy 通過。未部署。詳 [collaboration/CONTEXT-OVERFLOW-TRIM-20261210.md](collaboration/CONTEXT-OVERFLOW-TRIM-20261210.md)。LOCAL_ONLY／NOT PUSHED。
+## 2026-12-10 — kiosk 改用 sway（注音可用、不再崩潰重開）（PARTIAL；主人 00:42 口頭回報可打注音）
+
+- **問題**：`69f54f8` 讓 Chrome 走 X11 後，cage 0.2.1 的 Xwayland 反覆 `xwayland_surface_destroy: Assertion` 崩潰（23:17–00:27 至少 6 次），
+  畫面不停重開，之後 GDM 不再自動登入 siro（停在登入畫面）。cage 本身不轉送 Wayland text-input／input-method，所以原本 Wayland 路徑也打不了中文。
+  `cage`／`wlroots 0.19.2` 已是套件庫最新，升級無解。
+- **做法（`764cc59`）**：`scripts/start-kiosk` 預設改用 sway（`apt install sway`，1.11；`SIRO_KIOSK_COMPOSITOR=cage` 可退回），
+  新增 `scripts/kiosk-session`（fcitx5＋Chrome，`--ozone-platform=wayland --enable-wayland-ime`，不再用 X11）與 `config/kiosk/sway-kiosk.conf`
+  （`xwayland disable`、無邊框、隱藏游標）；sway 在 15 秒內退出就退回 cage。dry-run 多印 `COMPOSITOR=`。
+- **驗證**：隔離的無頭 sway＋獨立 dbus 的 fcitx5 chewing＋Chrome（Wayland ime）＋`wtype`，Chrome DevTools 讀到輸入框文字「s以好」
+  （輸入「su3cl3」，第一個鍵在輸入框取得焦點前被吃掉，其餘注音轉換正確）；sway 公佈 `zwp_input_method_manager_v2`／`zwp_text_input_manager_v3`／
+  `zwp_virtual_keyboard_manager_v1`。`tests/integration/test_kiosk_mode.py` 2 passed；`bash -n` 通過；sway 設定檢查通過。
+  線上：sway 在 tty2（session 28）跑、輸出 eDP-1、Chrome 參數為 wayland＋wayland-ime、00:40 後無崩潰紀錄。
+- **限制／未做**：我沒有在線上畫面實際打字（主人 00:42 口頭回報可以打）；沒有測長時間穩定；GDM 不會自動登入的原因未查，目前是用暫時服務
+  `siro-kiosk-vt2`（`systemd-run`、`PAMName=login`、tty2、`chvt 2`）開起來，**重開機後就消失**，改由 GDM 自動登入＋`siro-kiosk.desktop` 走新的 start-kiosk，
+  這條路徑也還沒實機驗證。jasonliao 的桌面在 tty3 仍開著，沒有動它。LOCAL_ONLY／NOT PUSHED。
+
+## 2026-12-10 — 大腦記憶摘錄不再截掉最新筆記；每日巡檢（預設關閉）；kiosk 注音（PARTIAL，未部署）
+
+- **盤點（只讀實測）**：線上 data 目錄的 evolve 只有 2026-12-08 一天、friction 為空、沒有 exam（`SIRO_HANDS=0`，exam 需要手），
+  所以夜間進化實際上沒有在產出；`memory-curation/reflection.jsonl` 只有一筆 `model_unavailable`（重開機後，Ollama 當時是否已起未查證）。
+  大腦工作區原本 skills/ 空、USER.md 空、MEMORY.md 一條，且沒有任何排程叫醒大腦。evolve／反思的整體功能未重新驗收。
+- **`brain/workspace.py`**：`memory_excerpt` 原本每份檔案只取前 `limit//3` 字，筆記往下加就會被截掉最新的。改為整行裝入、
+  保留檔頭加最新的尾巴、中間以標記省略，SOUL／USER／MEMORY 分配預算。`seed` 的 CLAUDE／HEARTBEAT 範本改為不假設 Windows、
+  加入自我進化流程（每日筆記、MEMORY／USER、技能、被糾正寫成規則）與檔案變大時的封存規則。`seed` 仍不覆蓋既有檔。
+- **`brain/heartbeat.py`（新）**：`SIRO_BRAIN_HEARTBEAT=1` 才啟用；每天本地時間 `SIRO_BRAIN_HEARTBEAT_HOUR`（預設 3）之後、
+  大腦閒置且可用時，叫醒大腦讀 HEARTBEAT.md 巡檢一次，日期記在 `data/brain-heartbeat.json`；失敗 2 小時後才重試；
+  忙碌或不可用不算一次嘗試；不對主人說話。`gateway.py` 只多 6 行接線。**預設關閉，線上設定沒有改。**
+- 驗證（2026-12-10，隔離 venv 工具在 /tmp，未改線上 `.venv`）：`tests/unit/test_brain*.py` 與相關 unit／integration
+  （`-k "brain or gateway or workspace or host or persona or chat"`）209 passed／1 failed；那 1 個
+  `test_computer_use_chat_hook::test_play_order_offers_only_computer_play_while_chat_keeps_all_tools` 在沒有本次修改的基線同樣失敗（198 passed／1 failed）。
+  `ruff check`／`ruff format --check`／`mypy src/siro/brain` 通過。沒有跑全套、沒有實機跑過真 Claude 巡檢、沒有重啟線上服務。
+- 同日先前的 commit `69f54f8`：`scripts/start-kiosk` 讓 Chrome 改走 X11（`--ozone-platform=x11`、移除 `--enable-wayland-ime`）後，
+  主人回報 cage 全螢幕可以打注音（他的口頭回報）。
+- 未做：把 SIRO 資料庫裡「記住」的記憶接進大腦工作區（含隱私分級，雲端路徑目前看不到本機記憶，刻意保留）；evolve 夜間進化需要「手」，
+  Linux 筆電沒有；反思 `model_unavailable` 的原因。LOCAL_ONLY／NOT PUSHED。
 
 ## 2026-12-09 — 常駐 Claude 主腦（D85）
 
