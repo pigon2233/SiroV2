@@ -8,6 +8,17 @@
   - `test_frontend_speech_queue`（7）、`test_frontend_speech_cancel`（1）：`index.html` 新增 `speechOwnerPet` 後，測試自建的全域變數沒跟上；補宣告。
 - 全套 3917 passed、10 skipped、0 failed；ruff 通過。只改測試。LOCAL_ONLY／NOT PUSHED。
 
+## 2026-12-10 — PROACTIVE-INITIATIVE 主動開口（念頭層 P1）（已併入本機 main，待部署）
+
+- **內容**：agenda 加一層「念頭」（`agenda/initiative.py`）。允許開口、主人安靜 45 分鐘以上、距上次思考 90 分鐘以上時，
+  用唯讀、不存 session 的一次性 claude 呼叫（`brain/think.py`，預設 haiku）讓她決定說或不說；念頭 30 分鐘過期；
+  「先安靜／不要主動」停到隔天 07:00（這段時間 agenda 的其他自動開口也一起停），「可以主動了」恢復。
+  開關 `SIRO_INITIATIVE=1`（預設關），模型 `SIRO_INITIATIVE_MODEL`。計畫 [proactive/PLAN.md](proactive/PLAN.md)。
+- **驗證**：`ruff check .`、`ruff format --check .`（811 檔）、`mypy src`（261 檔）通過；
+  `test_initiative.py`＋agenda／brain 相關＋`test_gateway_main.py` 共 72 passed。
+- **已知限制**：沒有在場偵測，可能對空房間說話；暫停口令是子字串比對，「不可以主動」會被當成「可以主動」。
+- **下一步**：部署後如需開啟，在 `config/.env.local` 加 `SIRO_INITIATIVE=1` 並重啟 `siro-gateway`。LOCAL_ONLY／NOT PUSHED。
+
 ## 2026-12-10 — 主腦只派工、背景 3 個並行、修正回覆看不到、聊天開著時儀表板移左（D88，待部署）
 
 - D87 已部署 v0.1.6-laptop（17:22，health healthy，`/v1/brain/workstation` 有資料），但主腦仍自己跑短指令、背景一次都沒用到。

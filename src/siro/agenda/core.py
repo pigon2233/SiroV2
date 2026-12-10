@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from siro.agenda import feedback, producers, store
+from siro.agenda import feedback, initiative, producers, store
 from siro.config import ProactivitySettings
 from siro.core.addressing import address_rule
 from siro.core.proactivity import ProactivityChoice, ProactivityContext, ProactivityRules
@@ -93,6 +93,8 @@ def clean_line(raw: str | None) -> str | None:
 def fallback_line(item: dict[str, Any]) -> str | None:
     """A ready-made sentence so the growth report and missed reminders are never lost."""
     facts = item["text_facts"]
+    if item["kind"] == initiative.KIND:
+        return str(facts.get("想說的話") or "") or None
     if item["kind"] == "growth":
         return f"昨晚我自己練習了一下：{facts.get('結果', '有新的改動')}。你喜歡嗎？"
     if item["kind"] == "reminder":
@@ -144,11 +146,13 @@ class Agenda:
         notes: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
         mark_told: Callable[[dict[str, Any]], None] | None = None,
         settings: ProactivitySettings | None = None,
+        thinker: initiative.Initiative | None = None,
     ) -> None:
         self.data = data
         self._say, self._ask, self._present, self._busy = say, ask, present, busy
         self._reminders, self._goals, self._notes = reminders, goals, notes
         self._mark_told = mark_told
+        self._thinker = thinker
         self.settings = settings or settings_from_env()
         self._lock = asyncio.Lock()
 
@@ -167,9 +171,10 @@ class Agenda:
         state = store.load(self.data)
         fresh = store.add_new(state, found)
         for item in state["items"]:
-            if item["status"] == "pending" and (
-                now - datetime.fromisoformat(str(item["due_at"])) > STALE_AFTER
-            ):
+            if item["status"] != "pending":
+                continue
+            expired = "expires_at" in item and now > datetime.fromisoformat(str(item["expires_at"]))
+            if expired or now - datetime.fromisoformat(str(item["due_at"])) > STALE_AFTER:
                 item["status"] = "dropped"
         store.save(self.data, state)
         return fresh
@@ -198,17 +203,43 @@ class Agenda:
         line = clean_line(raw) or fallback_line(item)
         return {"item": item, "prompt": build_prompt(item), "raw": raw, "line": line}
 
+    async def _think(self, now: datetime) -> None:
+        """Let her decide whether she has something to say, only when she would be allowed to."""
+        if self._thinker is None:
+            return
+        state = store.load(self.data)
+        if any(i["status"] == "pending" and i["kind"] == initiative.KIND for i in state["items"]):
+            return
+        busy = bool(self._busy and self._busy())
+        if not gate(self.settings, now, state["spoken"], busy=busy).should_speak:
+            return
+        try:
+            item = await self._thinker.consider(now)
+        except Exception:
+            log.exception("initiative failed")
+            return
+        if item is not None:
+            state = store.load(self.data)
+            store.add_new(state, [item])
+            store.save(self.data, state)
+
     async def tick(self, now: datetime | None = None, *, force: bool = False) -> dict[str, Any]:
         async with self._lock:
             now = now or datetime.now().astimezone()
             await self.produce(now)
+            if not force:
+                if self._thinker is not None and self._thinker.paused(now):
+                    return {"spoke": None, "reason": "paused"}
+                await self._think(now)
             state = store.load(self.data)
             item = pick(state["items"], now)
             if item is None:
                 return {"spoke": None, "reason": "nothing_due"}
             if not force:
                 if self._present is not None and not await self._present():
-                    return {"spoke": None, "reason": "owner_not_around"}
+                    item = pick([i for i in state["items"] if i.get("anytime")], now)
+                    if item is None:
+                        return {"spoke": None, "reason": "owner_not_around"}
                 choice = gate(
                     self.settings, now, state["spoken"], busy=bool(self._busy and self._busy())
                 )
@@ -216,7 +247,8 @@ class Agenda:
                     return {"spoke": None, "reason": choice.reason}
             if self._say is None:
                 return {"spoke": None, "reason": "no_voice"}
-            line = await self._say(build_prompt(item), fallback_line(item))
+            own = item["kind"] == initiative.KIND  # already worded by her; do not rephrase
+            line = await self._say("" if own else build_prompt(item), fallback_line(item))
             if line is None:
                 return {"spoke": None, "reason": "not_said", "item": item["id"]}
             state = store.load(self.data)  # feedback may have written meanwhile
@@ -231,12 +263,17 @@ class Agenda:
             if item["kind"] == "growth":
                 state["report"] = {"item_id": item["id"], "at": now.isoformat(), "ref": item["ref"]}
             store.save(self.data, state)
+            if own and self._thinker is not None:
+                self._thinker.said(line, now)
             if item["kind"] == "self_note" and self._mark_told is not None:
                 self._mark_told(item)
             return {"spoke": line, "item": item["id"]}
 
     async def owner_said(self, text: str, now: datetime | None = None) -> dict[str, Any] | None:
-        """Called for each owner message; only acts within 10 minutes after a growth report."""
+        """Called for each owner message: pause/resume and reply tracking for her initiative,
+        and feedback within 10 minutes after a growth report."""
+        if self._thinker is not None:
+            self._thinker.owner_said(text, now or datetime.now().astimezone())
         state = store.load(self.data)
         if not state["report"]:
             return None

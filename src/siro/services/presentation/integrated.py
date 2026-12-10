@@ -517,17 +517,21 @@ class IntegratedCompanion:
 
     async def say_agenda(self, prompt: str, fallback: str | None) -> str | None:
         """Her own agenda item, through the sensor-reaction path (bubble + voice). Returns the
-        line she said, or None when she could not (busy, or no usable line)."""
+        line she said, or None when she could not (busy, or no usable line). An empty
+        ``prompt`` means ``fallback`` is already her own wording."""
 
         if self.foreground_active or self._touching or datetime.now(UTC) < self._speaking_until:
             return None
         self._touching = True
         try:
-            line = clean_agenda_line(await self._ask_short(prompt, 200, 30.0)) or fallback
+            raw = await self._ask_short(prompt, 200, 30.0) if prompt else None
+            line = clean_agenda_line(raw) or fallback
             if line is None:
                 return None
             self._touch_lines += 1
             await self._say_line(line, {"rate": 1.0, "pitch": 0.05, "energy": 0.55}, "agenda")
+            if not prompt:  # so her next reply knows what she started the conversation with
+                self._recent_shares = [*self._recent_shares, (datetime.now(UTC), line, False)][-3:]
             return line
         finally:
             self._touching = False
@@ -778,6 +782,10 @@ class IntegratedCompanion:
                 if m.role in {"user", "assistant"} and isinstance(m.content, str)
             ]
         return []
+
+    async def recent_owner_dialogue(self) -> list[tuple[str, str]]:
+        """The last few lines of the current chat, for deciding whether to speak up."""
+        return await self._recent_dialogue(self._last_session or "browser")
 
     async def _hear_speech(self, session_id: str, text: str) -> tuple[bool, bool]:
         """(reply, confident) for a microphone line; overheard lines are filed, never answered."""
@@ -1159,8 +1167,8 @@ class IntegratedCompanion:
             ]
             if shares:
                 verified_preferences += (
-                    "SIRO herself told the owner about her own research in this chat, so she "
-                    "remembers saying it: " + " | ".join(shares) + " [source:self-note-share]",
+                    "SIRO herself told the owner these things unprompted in this chat, so she "
+                    "remembers saying them: " + " | ".join(shares) + " [source:self-note-share]",
                 )
             attempts = (
                 await self.self_activity_lines()
