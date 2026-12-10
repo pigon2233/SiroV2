@@ -12,6 +12,7 @@ const status = {textContent:'', className:''}, calls = [], audios = [], revoked 
 const connection = {};
 const urls = new Map(), unhandled = [], timers = new Map();
 let ttsAudio, ttsController, ttsGeneration = 0, speechCancelled = false, liveSpeech;
+let speechOwnerPet = false; // index.html: the desktop pet speaks instead when connected
 let currentTurn, assistantBubble;
 const socket = {readyState:1}, owner = socket, epoch = 0, controlEpoch = 0, retired = false;
 const log = () => {}, acceptRunEvent = () => true, markAuthenticated = () => {};

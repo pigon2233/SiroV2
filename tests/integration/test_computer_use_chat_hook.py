@@ -46,6 +46,11 @@ def test_play_order_offers_only_computer_play_while_chat_keeps_all_tools(
     monkeypatch.setenv("SIRO_COMPUTER_ROUTER", "0")  # never call the real Haiku from a test
     monkeypatch.setattr("siro.adapters.models.ollama.OllamaAdapter", Model)
     monkeypatch.setattr("shutil.which", lambda name: None)
+    # claude.ask is offered only when the CLI exists; never depend on the host having one.
+    fake_claude = tmp_path / "claude"
+    fake_claude.write_text("#!/bin/sh\nexit 0\n")
+    fake_claude.chmod(0o755)
+    monkeypatch.setenv("SIRO_CLAUDE_BIN", str(fake_claude))
     computer_http.reset_shared_runs()
 
     def turn(client: TestClient, headers: dict[str, str], session: str, text: str) -> ModelRequest:

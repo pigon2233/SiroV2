@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -148,6 +149,8 @@ def test_real_main_effective_config_and_live_switch(
     monkeypatch.setenv("SIRO_OLLAMA_MODEL", "local-test-model")
     monkeypatch.setenv("SIRO_OPENAI_MODEL", "unused-cloud-model")
     monkeypatch.setenv("SIRO_OPENAI_API_KEY", "test-private-canary")
+    # computer.use needs the siro-hands helper; never depend on the host having built it.
+    monkeypatch.setenv("SIRO_HANDS_BIN", sys.executable)
     # Current browser backend uses the same executable discovery.
     monkeypatch.setattr("shutil.which", lambda name: None)
 
@@ -270,7 +273,6 @@ def test_main_model_catalog_routes_every_visible_tool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capability: str
 ) -> None:
     import os
-    import sys
     import time
     from collections.abc import AsyncIterator
 
@@ -332,6 +334,7 @@ def test_main_model_catalog_routes_every_visible_tool(
     monkeypatch.setattr("siro.adapters.browser.ScopedBrowserDriver", Browser)
     monkeypatch.setattr("shutil.which", lambda name: "/synthetic/browser")
     monkeypatch.setenv("SIRO_CLAUDE_BIN", sys.executable)
+    monkeypatch.setenv("SIRO_HANDS_BIN", sys.executable)  # computer.use: synthetic helper path
 
     def run(app: FastAPI, **kwargs: object) -> None:
         with TestClient(app) as client:

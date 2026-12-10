@@ -1,5 +1,13 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-10 — 全套測試 0 失敗（修正 14 個既有失敗）
+
+- 14 個失敗都是測試落後或依賴舊開發機環境，不是產品 bug：
+  - `test_companion_launcher`（2）：L1（`4d71529`）刻意允許 Ollama、並讓 host profile 傳入 `SIRO_CONTEXT_TOKEN_BUDGET_ENABLED`；測試改驗未驗證的雲端模型才被拒、該開關會傳入且不跑 tokenizer 佈建。
+  - `test_computer_use_chat_hook`（1）、`test_tool_catalog`（3）：`claude.ask` 要找到 claude CLI、`computer.use` 要 `siro-hands.exe`，原本只在有 Windows npm／已建 helper 的 WSL 機器上成立；測試改給合成的 `SIRO_CLAUDE_BIN`／`SIRO_HANDS_BIN`。
+  - `test_frontend_speech_queue`（7）、`test_frontend_speech_cancel`（1）：`index.html` 新增 `speechOwnerPet` 後，測試自建的全域變數沒跟上；補宣告。
+- 全套 3917 passed、10 skipped、0 failed；ruff 通過。只改測試。LOCAL_ONLY／NOT PUSHED。
+
 ## 2026-12-10 — 主腦只派工、背景 3 個並行、修正回覆看不到、聊天開著時儀表板移左（D88，待部署）
 
 - D87 已部署 v0.1.6-laptop（17:22，health healthy，`/v1/brain/workstation` 有資料），但主腦仍自己跑短指令、背景一次都沒用到。

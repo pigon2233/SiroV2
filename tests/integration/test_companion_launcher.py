@@ -38,7 +38,11 @@ def test_launcher_rejects_unsupported_native_budget_before_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = launcher(tmp_path, monkeypatch)
-    monkeypatch.setenv("SIRO_OLLAMA_MODEL", "synthetic-local")
+    # Local Ollama models are accepted since L1 (laptop defaults); an unverified cloud model is not.
+    monkeypatch.setenv("SIRO_OPENAI_MODEL", "synthetic/unverified-model")
+    monkeypatch.setenv(
+        "SIRO_OPENAI_API_KEY", "synthetic-not-a-real-key"
+    )  # pragma: allowlist secret
     with pytest.raises(SystemExit, match="尚無已驗證的 token"):
         module.main()
 
@@ -72,10 +76,11 @@ def test_launcher_loads_only_model_settings_without_overriding_shell(
     )  # pragma: allowlist secret
     assert os.environ["SIRO_OPENAI_MODEL"] == "openai/gpt-oss-20b"
     assert "SIRO_DATA_DIR" not in os.environ
-    assert "SIRO_CONTEXT_TOKEN_BUDGET_ENABLED" not in os.environ
+    # L1: host profiles (laptop.env) choose the byte guard, so the switch passes through.
+    assert os.environ["SIRO_CONTEXT_TOKEN_BUDGET_ENABLED"] == "0"
     assert os.environ["SIRO_MODEL_ROUTER"] == "1"
     assert os.environ["SIRO_RUNTIME_PROFILE"] == "candidate"
-    assert len(calls) == 2  # pinned tokenizer provisioning then the actual gateway process
+    assert len(calls) == 1  # byte guard chosen: no tokenizer provisioning, only the gateway
     assert "synthetic-shell-setting" not in capsys.readouterr().out
 
 
