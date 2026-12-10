@@ -15,7 +15,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from siro.brain import workspace
+from siro.brain import telemetry, workspace
 from siro.brain.chat import ClaudeChatModel, route_is_claude
 from siro.brain.runner import BrainResult, BrainRunner, seed_workspace
 from siro.ports.models import LanguageModel, ToolDefinition
@@ -28,6 +28,8 @@ PENDING_SECONDS = 1800
 MAX_TASK = 2000
 MAX_BUBBLE = 700
 MAX_SPOKEN = 120
+MAX_QUEUE = 3  # tasks waiting or running in the background at once
+MAX_NOTE = 1500
 
 DEFINITION = ToolDefinition(
     TOOL,
@@ -70,6 +72,14 @@ def _spoken(text: str) -> str:
     return (first if first.strip() else text)[:MAX_SPOKEN]
 
 
+def _tell_resident(task: str, result: BrainResult) -> None:
+    """The resident main brain hears the outcome on its next turn (it never saw the work)."""
+    from siro.adapters.models.claude_resident import post_background_note
+
+    outcome = result.text if result.ok else (result.question or result.detail or result.kind)
+    post_background_note(f"交辦的事：{task[:300]}\n結果（{result.kind}）：{outcome[:MAX_NOTE]}")
+
+
 class BrainService:
     def __init__(self, runner: BrainRunner) -> None:
         self.runner = runner
@@ -107,11 +117,16 @@ class BrainService:
             raise ValueError("brain.task requires a task of 2-2000 characters")
         if not self.runner.available():
             raise RuntimeError("brain unavailable")
-        if self.runner.busy:
-            return {"status": "busy", "reply_with": "大腦還在忙上一件事，等它做完我再幫你交辦。"}
+        if len(self._tasks) >= MAX_QUEUE:
+            return {
+                "status": "busy",
+                "reply_with": "大腦手上的事已經排滿了，等它做完一件我再幫你交辦。",
+            }
+        queued = self.runner.busy or bool(self._tasks)
         self.start(task.strip())
         return {
-            "status": "started",
+            "status": "queued" if queued else "started",
+            "position": len(self._tasks),
             "reply_with": "好，我交給大腦去做了，做完再告訴你。",
             "note": "已在背景交給大腦處理；結果會由系統主動通知主人，現在不要編造結果。",
         }
@@ -138,6 +153,7 @@ class BrainService:
     async def _work(self, task: str) -> None:
         try:
             result = await self.run(task)
+            _tell_resident(task, result)
             line = self.describe(result)
             if self.deliver is not None:
                 await self.deliver(line[0], line[1], line[2])
@@ -214,6 +230,17 @@ def build_router(service: BrainService | None) -> APIRouter:
         if service is None:
             return {"enabled": False, "available": False, "cooldown_until": None, "last_run": None}
         return service.status()
+
+    @router.get("/workstation")
+    async def workstation(request: Request, after: int = 0) -> dict[str, object]:
+        """Read-only dashboard feed for the kiosk background; never reaches a model."""
+        local(request)
+        sample = await asyncio.to_thread(telemetry.SAMPLER.sample)
+        return {
+            **telemetry.TELEMETRY.snapshot(after),
+            **sample,
+            "queue": len(service._tasks) if service is not None else 0,
+        }
 
     @router.post("/task")
     async def task(request: Request, body: TaskBody) -> dict[str, object]:

@@ -1,0 +1,261 @@
+// Kiosk background workstation HUD. Read-only: it polls /v1/brain/workstation and draws.
+// Nothing here talks to SIRO's models. F9 shows or hides it.
+(() => {
+  "use strict";
+  const POLL_MS = 1500;
+  const LOG_LINES = 16;
+  const STORE = "siro.workstation.hidden";
+  const SOURCE = { main: "主腦", worker: "背景" };
+  const STATE = { idle: "待命", working: "運作中" };
+
+  const svgNS = "http://www.w3.org/2000/svg";
+  const el = (tag, cls, text) => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const svg = (tag, attrs) => {
+    const node = document.createElementNS(svgNS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  };
+  const clockOf = (seconds) => {
+    const d = new Date(seconds * 1000);
+    return d.toTimeString().slice(0, 8);
+  };
+  const span = (seconds) => {
+    seconds = Math.max(0, Math.round(seconds));
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
+    const h = Math.floor(seconds / 3600);
+    return h < 48 ? `${h}h${String(Math.floor((seconds % 3600) / 60)).padStart(2, "0")}m` : `${Math.floor(h / 24)}d`;
+  };
+
+  // ---- skeleton ----
+  const root = el("div");
+  root.id = "workstation";
+  root.setAttribute("aria-hidden", "true");
+  root.append(el("div", "ws-grid"), el("div", "ws-scan"));
+
+  const reactor = el("div", "ws-reactor");
+  const ring = (cls, r, width, dash, hot) => {
+    const s = svg("svg", { viewBox: "0 0 200 200", class: cls });
+    s.append(svg("circle", { cx: 100, cy: 100, r, "stroke-width": width, "stroke-dasharray": dash, class: hot ? "ws-hot" : "" }));
+    return s;
+  };
+  reactor.append(
+    ring("ws-ring-a", 96, 0.6, "2 6", false),
+    ring("ws-ring-b", 88, 1.4, "60 18 6 18", true),
+    ring("ws-ring-c", 78, 0.4, "1 3", false),
+  );
+  root.append(reactor);
+
+  const left = el("section", "ws-panel ws-left");
+  const right = el("section", "ws-panel ws-right");
+  root.append(left, right);
+
+  const box = (parent, title, grow) => {
+    const node = el("div", grow ? "ws-box ws-grow" : "ws-box");
+    const head = el("div", "ws-title");
+    const label = el("span", "", title);
+    const note = el("small");
+    head.append(label, note);
+    const body = el("div");
+    node.append(head, body);
+    parent.append(node);
+    return { body, note };
+  };
+
+  const brains = box(left, "S.I.R.O // CORES");
+  const ops = box(left, "ACTIVE OPERATIONS");
+  const log = box(left, "EVENT STREAM", true);
+
+  const sys = box(right, "SYSTEM");
+  const clock = el("div", "ws-clock", "--:--:--");
+  const gauges = el("div", "ws-gauges");
+  const gauge = (label) => {
+    const wrap = el("div", "ws-gauge");
+    const s = svg("svg", { viewBox: "0 0 100 100" });
+    const length = 2 * Math.PI * 40;
+    const fill = svg("circle", {
+      cx: 50, cy: 50, r: 40, "stroke-width": 6, fill: "none", class: "ws-fill",
+      "stroke-dasharray": `${length} ${length}`, "stroke-dashoffset": length,
+      transform: "rotate(-90 50 50)",
+    });
+    s.append(
+      svg("circle", { cx: 50, cy: 50, r: 40, "stroke-width": 6, fill: "none", class: "ws-track" }),
+      fill,
+    );
+    const text = svg("text", { x: 50, y: 57, "text-anchor": "middle" });
+    text.textContent = "--";
+    s.append(text);
+    wrap.append(s, el("div", "ws-gauge-label", label));
+    gauges.append(wrap);
+    return (percent) => {
+      const value = Math.max(0, Math.min(100, Number(percent) || 0));
+      fill.style.strokeDashoffset = String(length * (1 - value / 100));
+      text.textContent = `${Math.round(value)}%`;
+      wrap.classList.toggle("ws-high", value >= 80);
+    };
+  };
+  const cpuGauge = gauge("CPU");
+  const memGauge = gauge("MEMORY");
+  const stats = el("dl", "ws-stats");
+  sys.body.append(clock, gauges, stats);
+  const procs = box(right, "PROCESS TREE", true);
+
+  // ---- rendering ----
+  const seenLog = [];
+  let cursor = 0;
+
+  const renderBrains = (data) => {
+    brains.body.replaceChildren();
+    for (const [source, name] of Object.entries(SOURCE)) {
+      const b = (data.brains || {})[source] || { state: "idle", elapsed: 0, label: "" };
+      const on = b.state !== "idle";
+      const row = el("div", on ? "ws-brain ws-on" : "ws-brain");
+      row.append(
+        el("span", "ws-dot"),
+        el("span", "ws-brain-name", `${name} · ${STATE[b.state] || b.state}`),
+        el("span", "ws-brain-time", span(b.elapsed)),
+      );
+      let label = on ? b.label : "";
+      if (source === "worker" && data.queue > 1) label = `${label}（排隊 ${data.queue - 1}）`;
+      if (label) row.append(el("span", "ws-brain-label", label));
+      brains.body.append(row);
+    }
+  };
+
+  const renderOps = (data) => {
+    const active = data.active || [];
+    ops.note.textContent = active.length ? `${active.length} RUNNING` : "";
+    ops.body.replaceChildren();
+    if (!active.length) {
+      ops.body.append(el("div", "ws-empty", "— 沒有正在執行的指令 —"));
+      return;
+    }
+    for (const op of active.slice(0, 5)) {
+      const node = el("div", "ws-op");
+      const head = el("div", "ws-op-head");
+      head.append(el("span", "", `${SOURCE[op.source] || op.source} ▸ ${op.tool}`), el("span", "", span(op.elapsed)));
+      node.append(head, el("div", "ws-op-detail", op.detail || ""), el("div", "ws-op-bar"));
+      ops.body.append(node);
+    }
+  };
+
+  const renderLog = (data) => {
+    const fresh = new Set();
+    for (const event of data.events || []) {
+      seenLog.push(event);
+      fresh.add(event.seq);
+    }
+    while (seenLog.length > LOG_LINES) seenLog.shift();
+    if (!fresh.size && log.body.childElementCount) return;
+    log.body.replaceChildren();
+    for (const event of seenLog.slice().reverse()) {
+      const kind = event.kind === "tool" ? "ws-tool" : event.kind === "error" ? "ws-error" : event.kind === "done" ? "ws-done" : "";
+      const line = el("div", `ws-log-line ${kind}${fresh.has(event.seq) ? " ws-new" : ""}`);
+      const text = event.detail ? `${event.title} ${event.detail}` : (STATE[event.title] || event.title);
+      line.append(
+        el("span", "ws-log-time", clockOf(event.at)),
+        el("span", "ws-log-src", SOURCE[event.source] || event.source),
+        el("span", "", text),
+      );
+      log.body.append(line);
+    }
+  };
+
+  const renderSystem = (data) => {
+    const s = data.system || {};
+    cpuGauge(s.cpu);
+    memGauge(s.memory);
+    stats.replaceChildren();
+    const rows = [
+      ["LOAD", (s.load || []).join(" ")],
+      ["MEM", s.memory_total_gb ? `${s.memory_used_gb} / ${s.memory_total_gb} GB` : "--"],
+      ["CORES", s.cores ?? "--"],
+      ["UPTIME", s.uptime ? span(s.uptime) : "--"],
+    ];
+    for (const [k, v] of rows) stats.append(el("dt", "", k), el("dd", "", String(v)));
+  };
+
+  const renderProcs = (data) => {
+    const rows = data.processes || [];
+    procs.note.textContent = `${rows.length} PROC`;
+    procs.body.replaceChildren();
+    if (!rows.length) {
+      procs.body.append(el("div", "ws-empty", "— 大腦目前沒有啟動程序 —"));
+      return;
+    }
+    for (const p of rows) {
+      const cls = ["ws-proc", p.depth === 0 ? "ws-root" : "", p.role === "worker" ? "ws-worker" : ""].join(" ");
+      const line = el("div", cls);
+      const cpu = el("span", p.cpu >= 20 ? "ws-proc-hot" : "", `${p.cpu}%`);
+      line.append(
+        el("span", "ws-proc-pid", String(p.pid)),
+        cpu,
+        el("span", "", `${"  ".repeat(p.depth)}${p.depth ? "└ " : ""}${p.command}`),
+      );
+      line.title = `${p.memory_mb} MB · ${span(p.elapsed)}`;
+      procs.body.append(line);
+    }
+  };
+
+  const render = (data) => {
+    const busy = Object.values(data.brains || {}).some((b) => b.state !== "idle");
+    root.classList.toggle("ws-busy", busy);
+    renderBrains(data);
+    renderOps(data);
+    renderLog(data);
+    renderSystem(data);
+    renderProcs(data);
+  };
+
+  // ---- loop ----
+  let timer = 0;
+  let failures = 0;
+  const poll = async () => {
+    timer = 0;
+    if (document.hidden || root.hidden) return;
+    try {
+      const response = await fetch(`/v1/brain/workstation?after=${cursor}`, { cache: "no-store" });
+      if (response.status === 403 || response.status === 404) {
+        root.remove(); // not available on this host: no dashboard at all
+        return;
+      }
+      if (!response.ok) throw new Error(String(response.status));
+      const data = await response.json();
+      if (typeof data.seq === "number") {
+        if (data.seq < cursor) seenLog.length = 0; // gateway restarted
+        cursor = data.seq;
+      }
+      render(data);
+      failures = 0;
+    } catch {
+      failures += 1;
+    }
+    schedule();
+  };
+  const schedule = () => {
+    if (!timer) timer = setTimeout(poll, failures ? Math.min(15000, POLL_MS * 2 ** failures) : POLL_MS);
+  };
+
+  setInterval(() => {
+    clock.textContent = new Date().toTimeString().slice(0, 8);
+  }, 1000);
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) schedule();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "F9") return;
+    root.hidden = !root.hidden;
+    localStorage.setItem(STORE, root.hidden ? "1" : "0");
+    if (!root.hidden) schedule();
+  });
+
+  root.hidden = localStorage.getItem(STORE) === "1";
+  document.body.prepend(root);
+  schedule();
+})();

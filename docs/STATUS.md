@@ -1,6 +1,16 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
-## 2026-12-10 — 對話太長導致每輪「回覆未完成」（D86，待部署）
+## 2026-12-10 — 主腦派工給背景大腦＋kiosk 背景工作站儀表板（D87，待部署）
+
+- 原因：06:40 主腦自己做 9 分鐘工作，期間回不了話；06:49 問進度時把那輪中斷（`superseded`）。前景 subagent 一樣會卡住主腦。
+- 做法：主腦提示詞要求超過約 30 秒的事 `curl POST /v1/brain/task` 交給背景大腦；`brain.task` 改成最多 3 件排隊；結果主動告訴主人，
+  並以 `<background_results>` 交回主腦。背景大腦改 stream-json；新增唯讀 telemetry 與 `GET /v1/brain/workstation`（loopback）；
+  `/kiosk` 角色後方加鋼鐵人風 HUD（主腦／背景狀態、執行中指令、事件流、程序樹、CPU／記憶體；F9 切換）。
+- 驗證：新增 8 測試（`tests/unit/test_workstation_telemetry.py`、`test_kiosk_mode.py` 1 項）；全套 3901 passed／14 failed（與先前相同的既有失敗）；
+  ruff／mypy 通過；無頭 Chrome 以假資料截圖確認版面。未部署、未在實機畫面看過、未實測主腦是否真的會派工。
+  詳 [collaboration/BACKGROUND-DISPATCH-WORKSTATION-20261210.md](collaboration/BACKGROUND-DISPATCH-WORKSTATION-20261210.md)。LOCAL_ONLY／NOT PUSHED。
+
+## 2026-12-10 — 對話太長導致每輪「回覆未完成」（D86，已部署 v0.1.5-laptop；12:07 後線上回覆正常）
 
 - 線上 00:59 起每輪約 40 ms 即以 `ContextBudgetExceeded` 失敗（48 則中文歷史超過 64 KB，摘要縮不下），請求沒到 Claude。
   `ContextBudgetModel` 改為摘要後仍超過就丟最舊的先前回合，本輪與 system 訊息保留。新增 3 測試；全套 14 failed（與 main 相同的既有失敗）；

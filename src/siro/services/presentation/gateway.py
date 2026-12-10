@@ -652,7 +652,15 @@ def create_app(
             .replace(
                 '<link rel="stylesheet" href="/static/pet.css">',
                 '<link rel="stylesheet" href="/static/pet.css">\n'
-                '    <link rel="stylesheet" href="/static/kiosk.css">',
+                '    <link rel="stylesheet" href="/static/kiosk.css">\n'
+                '    <link rel="stylesheet" href="/static/workstation.css">',
+                1,
+            )
+            # The read-only workstation HUD draws behind the character (kiosk only).
+            .replace(
+                '<script src="/static/pet.js"></script>',
+                '<script src="/static/pet.js"></script>\n'
+                '    <script src="/static/workstation.js" defer></script>',
                 1,
             )
         )
@@ -669,6 +677,14 @@ def create_app(
     @app.get("/static/kiosk.css")
     async def kiosk_styles() -> Response:
         return pet_asset("kiosk.css", "text/css")
+
+    @app.get("/static/workstation.css")
+    async def workstation_styles() -> Response:
+        return pet_asset("workstation.css", "text/css")
+
+    @app.get("/static/workstation.js")
+    async def workstation_script() -> Response:
+        return pet_asset("workstation.js", "application/javascript")
 
     @app.get("/static/pet.js")
     async def pet_script() -> Response:

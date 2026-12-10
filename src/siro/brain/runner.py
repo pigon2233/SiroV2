@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from siro.brain import workspace
+from siro.brain.telemetry import TELEMETRY
 from siro.services.tools.claude import claude_binary
 from siro.services.tools.execution import restricted_environment
 
@@ -43,6 +45,8 @@ LIMIT = re.compile(
 )
 _RESET_EPOCH = re.compile(r"\|\s*(\d{10})\b")
 _RESET_CLOCK = re.compile(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", re.I)
+_TASK_PREFIX = re.compile(r"^\[[^\]]*\]\s*(?:主人透過 SIRO 交辦[:：]\s*)?")
+_STREAM_LIMIT = 16 * 1024 * 1024
 BACKOFF = (15 * 60, 30 * 60, 60 * 60, 2 * 3600, 4 * 3600)
 
 
@@ -161,7 +165,11 @@ class BrainRunner:
     async def run(self, task: str, *, timeout: float | None = None) -> BrainResult:
         """Run one task (one at a time). Never raises; failures come back as a result kind."""
         async with self._lock:
-            return await self._run(task, timeout or self._timeout)
+            TELEMETRY.state("worker", "working", _TASK_PREFIX.sub("", task, count=1))
+            try:
+                return await self._run(task, timeout or self._timeout)
+            finally:
+                TELEMETRY.state("worker", "idle")
 
     async def _run(self, task: str, timeout: float) -> BrainResult:
         started = self._clock()
@@ -213,7 +221,8 @@ class BrainRunner:
             "--model",
             self._model,
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
         ]
         if self._skip_permissions:
             argv.append("--dangerously-skip-permissions")
@@ -243,20 +252,44 @@ class BrainRunner:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=_STREAM_LIMIT,  # one stream-json line can carry a whole file
             )
         except OSError as error:
             return BrainResult("unavailable", detail=f"cannot start: {error}")
         try:
-            out, err = await asyncio.wait_for(
-                process.communicate(prompt.encode("utf-8")), timeout=timeout
-            )
+            out, err = await asyncio.wait_for(self._stream(process, prompt), timeout=timeout)
         except TimeoutError:
             process.kill()
             await process.wait()
             return BrainResult("error", detail="timeout")
+        finally:
+            TELEMETRY.clear("worker")
         stdout = out.decode("utf-8", "replace")
         stderr = err.decode("utf-8", "replace")
-        return self.parse(stdout, stderr, process.returncode)
+        return self.parse(_result_line(stdout), stderr, process.returncode)
+
+    @staticmethod
+    async def _stream(process: asyncio.subprocess.Process, prompt: str) -> tuple[bytes, bytes]:
+        """Feed the prompt, read stdout line by line for the dashboard, keep everything."""
+        assert process.stdin is not None and process.stdout is not None
+        assert process.stderr is not None
+        errors = asyncio.ensure_future(process.stderr.read())
+        try:
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                process.stdin.write(prompt.encode("utf-8"))
+                await process.stdin.drain()
+                process.stdin.close()
+            lines: list[bytes] = []
+            while line := await process.stdout.readline():
+                lines.append(line)
+                with contextlib.suppress(ValueError):
+                    event = json.loads(line)
+                    if isinstance(event, dict):
+                        TELEMETRY.observe("worker", event)
+            await process.wait()
+            return b"".join(lines), await errors
+        finally:
+            errors.cancel()
 
     @staticmethod
     def parse(stdout: str, stderr: str, returncode: int | None) -> BrainResult:
@@ -324,6 +357,16 @@ class BrainRunner:
         except OSError:
             log.warning("brain run log unavailable")
         return result
+
+
+def _result_line(stdout: str) -> str:
+    """The final `result` event of a stream-json run; the whole output if there is none."""
+    for line in reversed(stdout.splitlines()):
+        with contextlib.suppress(ValueError):
+            event = json.loads(line)
+            if isinstance(event, dict) and event.get("type") == "result":
+                return line
+    return stdout
 
 
 def seed_workspace(root: Path, env: Mapping[str, str] | None = None) -> Path:

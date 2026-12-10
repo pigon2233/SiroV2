@@ -43,3 +43,13 @@ def test_start_kiosk_dry_run_selects_kiosk_url_and_non_nvidia_drm() -> None:
         if vendor_path.is_file():
             # Must never select NVIDIA (0x10de) as the kiosk display card.
             assert vendor_path.read_text(encoding="utf-8").strip().lower() != "0x10de"
+
+
+def test_kiosk_draws_the_workstation_hud_behind_the_character() -> None:
+    with TestClient(create_app()) as client:
+        page = client.get("/kiosk").text
+        assert "/static/workstation.js" in page and "/static/workstation.css" in page
+        script = client.get("/static/workstation.js")
+        assert script.status_code == 200 and "/v1/brain/workstation" in script.text
+        css = client.get("/static/workstation.css")
+        assert "pointer-events: none" in css.text

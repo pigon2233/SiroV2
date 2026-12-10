@@ -763,3 +763,23 @@ session id 存在 `data/claude-resident.json`，重開後 `--resume` 接續；�
 
 只在 `summary_enabled`（`SIRO_CONTEXT_SUMMARY_ENABLED`，預設開）時生效；關閉摘要即回到原本的嚴格失敗。
 常駐主腦本身記得整段對話，丟掉的歷史只影響後備 provider 與全新 session 的開場摘錄。
+
+## D87 / 2026-12-10 / 主腦把慢工作派給背景大腦；kiosk 背景工作站儀表板只觀察
+
+背景：常駐主腦（D85）只有一個 CLI 程序、一次一輪。2026-12-10 06:40 主人交辦的工作讓主腦自己做了 9 分鐘，期間不能回話；
+06:49 主人問進度，新訊息把正在做的那輪中斷（`superseded`），工作白做。主腦叫前景 subagent 一樣要等它做完；背景 subagent
+則因 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`（輪結束後沒人讀它的輸出）被刻意關掉。
+
+決定：
+- 常駐主腦提示詞要求：預計超過約 30 秒的工作用 Bash `curl` 本機 `POST /v1/brain/task` 交給既有的背景大腦（`BrainRunner`，
+  獨立的一次性 `claude -p`），一句話告訴主人已交出就結束本輪；幾秒內的事照舊自己做。回 `busy` 才自己做。
+- `brain.task` 改為排隊：同時最多 3 件（執行中＋等待），回 `started`／`queued`，滿了才 `busy`。背景結果照舊由
+  `share_self_note` 主動告訴主人，並以 `<background_results>` 在主腦下一輪開頭交給它（最多留 5 則，只交一次）。
+- 背景大腦改 `--output-format stream-json --verbose` 逐行讀；最後的 `result` 事件與原本 json 輸出欄位相同，解析不變。
+- 新增 `siro.brain.telemetry`：從兩個大腦的 stream-json 事件記錄工具呼叫的開始／結束（指令、檔案、網址，祕密遮罩，
+  單行 160 字），加上 `claude -p` 程序底下的程序樹與 CPU／記憶體。只放在記憶體、**從不送進任何模型**，所有記錄方法吞掉
+  自己的錯誤，不會影響回合。`GET /v1/brain/workstation` 僅限 loopback、唯讀。
+- `/kiosk` 加 `workstation.js`／`workstation.css`：角色後方的 HUD（z-index 0、`pointer-events: none`），每 1.5 秒輪詢，
+  頁面隱藏時暫停，F9 切換顯示，`prefers-reduced-motion` 關動畫。一般桌寵 `/desktop` 不受影響。
+
+代價：背景大腦看不到主腦的對話，只靠主腦寫的交代（≤2000 字）；兩個程序同時跑會多用額度。
