@@ -1,5 +1,21 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-10 — PROACTIVE-INITIATIVE 主動開口（念頭層 P1）（PARTIAL，未部署）
+
+- **內容**：agenda 加一層「念頭」（`agenda/initiative.py`）。允許開口、主人安靜 45 分鐘以上、距上次思考 90 分鐘以上時，
+  用唯讀、不存 session 的一次性 claude 呼叫（`brain/think.py`，預設 haiku）讓她決定說或不說；念頭 30 分鐘過期；
+  「先安靜／不要主動」停到隔天 07:00（這段時間 agenda 的其他自動開口也一起停），「可以主動了」恢復。
+  開關 `SIRO_INITIATIVE=1`（預設關），模型 `SIRO_INITIATIVE_MODEL`。計畫 [proactive/PLAN.md](proactive/PLAN.md)。
+- **驗證**：`ruff check .`、`ruff format --check .`（811 檔）、`mypy src`（261 檔）通過；
+  `test_initiative.py`＋agenda／brain 相關＋`test_gateway_main.py` 共 72 passed。
+  全套 `pytest`：本分支 51 failed／3797 passed／27 skipped／50 errors；base `87e2a2d` 52 failed／3787 passed／27 skipped／50 errors。
+  逐項比對（暫存目錄編號正規化後）沒有新增的失敗或錯誤；唯一差異 `test_gateway_main_starts_and_stops_with_isolated_data`
+  在 base 那次失敗、本分支通過（推測偶發，未追查）。其餘既有失敗未修。
+- **真模型**：接手前的工作階段回報用真模型試跑一次決策成功；收尾時沒有重跑。
+- **未做**：未部署、未重啟服務，沒有在線上看過她實際開口；P2–P4 未做。
+- **已知限制**：沒有在場偵測，可能對空房間說話；暫停口令是子字串比對，「不可以主動」會被當成「可以主動」。
+- **下一步**：主人同意後部署，在 `config/.env.local` 加 `SIRO_INITIATIVE=1` 並重啟 `siro-gateway`，看日誌。LOCAL_ONLY／NOT PUSHED。
+
 ## 2026-12-10 — 對話太長導致每輪「回覆未完成」（D86，待部署）
 
 - 線上 00:59 起每輪約 40 ms 即以 `ContextBudgetExceeded` 失敗（48 則中文歷史超過 64 KB，摘要縮不下），請求沒到 Claude。

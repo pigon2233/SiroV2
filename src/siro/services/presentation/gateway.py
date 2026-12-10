@@ -36,10 +36,12 @@ from fastapi.staticfiles import StaticFiles
 from siro.adapters.body.assets import verified_vrm_model
 from siro.adapters.body.web import WebSocketBodyTransport
 from siro.adapters.vision import PixelScreenAnalyzer
+from siro.agenda import initiative
 from siro.agenda.core import Agenda
 from siro.agenda.core import enabled as agenda_enabled
 from siro.agenda.http import build_router as agenda_router_for
 from siro.brain import service as brain_service
+from siro.brain.think import ThinkRunner
 from siro.config import ProactivitySettings
 from siro.contracts.events import Priority, Privacy, UserTextEvent, UserTextPayload
 from siro.core.consolidation import Consolidator
@@ -2976,9 +2978,27 @@ def _run_gateway(
         found = [await self_notes_service.note(i) for i in await self_notes_service.unshared()]
         return [note for note in found if note is not None]
 
+    thinker = None
+    if brain is not None and initiative.enabled():
+
+        async def initiative_dialogue() -> list[tuple[str, str]]:
+            return await controller.recent_owner_dialogue()
+
+        thinker = initiative.Initiative(
+            data_dir,
+            ask=ThinkRunner(
+                brain.runner.root,
+                data_dir / "initiative",
+                model=os.environ.get(initiative.MODEL_FLAG) or "haiku",
+            ).ask,
+            last_chat=lambda: last_chat_at(shared_store),
+            recent=initiative_dialogue,
+            timezone=ProactivitySettings().timezone,
+        )
     agenda = (
         Agenda(
             data_dir,
+            thinker=thinker,
             say=controller.say_agenda,
             present=owner_around,
             busy=lambda: (
