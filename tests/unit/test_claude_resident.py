@@ -336,4 +336,5 @@ def test_prompt_says_a_blocked_command_means_dispatch_not_missing_permission() -
 
     prompt = resident_prompt({"SIRO_GATEWAY_PORT": "8000"})
     assert "不要跟主人說沒權限" in prompt
+    assert "不要跟主人說不能交給背景" in prompt
     assert "curl -s http://127.0.0.1:8000/v1/brain/task" in prompt
