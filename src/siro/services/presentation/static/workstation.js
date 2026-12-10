@@ -5,7 +5,12 @@
   const POLL_MS = 1500;
   const LOG_LINES = 16;
   const STORE = "siro.workstation.hidden";
-  const SOURCE = { main: "主腦", worker: "背景" };
+  const nameOf = (source) => {
+    if (source === "main") return "主腦";
+    const match = /^worker(\d*)$/.exec(source || "");
+    return match ? `背景${match[1] || "1"}` : source;
+  };
+  const order = (a, b) => (a === "main" ? -1 : b === "main" ? 1 : a.localeCompare(b, "en", { numeric: true }));
   const STATE = { idle: "待命", working: "運作中" };
 
   const svgNS = "http://www.w3.org/2000/svg";
@@ -111,8 +116,10 @@
 
   const renderBrains = (data) => {
     brains.body.replaceChildren();
-    for (const [source, name] of Object.entries(SOURCE)) {
-      const b = (data.brains || {})[source] || { state: "idle", elapsed: 0, label: "" };
+    const all = data.brains || {};
+    for (const source of Object.keys(all).sort(order)) {
+      const name = nameOf(source);
+      const b = all[source];
       const on = b.state !== "idle";
       const row = el("div", on ? "ws-brain ws-on" : "ws-brain");
       row.append(
@@ -121,7 +128,6 @@
         el("span", "ws-brain-time", span(b.elapsed)),
       );
       let label = on ? b.label : "";
-      if (source === "worker" && data.queue > 1) label = `${label}（排隊 ${data.queue - 1}）`;
       if (label) row.append(el("span", "ws-brain-label", label));
       brains.body.append(row);
     }
@@ -129,7 +135,9 @@
 
   const renderOps = (data) => {
     const active = data.active || [];
-    ops.note.textContent = active.length ? `${active.length} RUNNING` : "";
+    const workersBusy = Object.entries(data.brains || {}).filter(([k, b]) => k !== "main" && b.state !== "idle").length;
+    const waiting = Math.max(0, (data.queue || 0) - workersBusy);
+    ops.note.textContent = [active.length ? `${active.length} RUNNING` : "", waiting ? `${waiting} QUEUED` : ""].filter(Boolean).join(" · ");
     ops.body.replaceChildren();
     if (!active.length) {
       ops.body.append(el("div", "ws-empty", "— 沒有正在執行的指令 —"));
@@ -138,7 +146,7 @@
     for (const op of active.slice(0, 5)) {
       const node = el("div", "ws-op");
       const head = el("div", "ws-op-head");
-      head.append(el("span", "", `${SOURCE[op.source] || op.source} ▸ ${op.tool}`), el("span", "", span(op.elapsed)));
+      head.append(el("span", "", `${nameOf(op.source)} ▸ ${op.tool}`), el("span", "", span(op.elapsed)));
       node.append(head, el("div", "ws-op-detail", op.detail || ""), el("div", "ws-op-bar"));
       ops.body.append(node);
     }
@@ -159,7 +167,7 @@
       const text = event.detail ? `${event.title} ${event.detail}` : (STATE[event.title] || event.title);
       line.append(
         el("span", "ws-log-time", clockOf(event.at)),
-        el("span", "ws-log-src", SOURCE[event.source] || event.source),
+        el("span", "ws-log-src", nameOf(event.source)),
         el("span", "", text),
       );
       log.body.append(line);
@@ -254,6 +262,12 @@
     localStorage.setItem(STORE, root.hidden ? "1" : "0");
     if (!root.hidden) schedule();
   });
+
+  // The chat panel covers the right side; while it is open both columns sit on the left.
+  const chat = document.querySelector("#pet-chat");
+  const followChat = () => root.classList.toggle("ws-chat-open", Boolean(chat && !chat.hidden));
+  if (chat) new MutationObserver(followChat).observe(chat, { attributes: true, attributeFilter: ["hidden"] });
+  followChat();
 
   root.hidden = localStorage.getItem(STORE) === "1";
   document.body.prepend(root);

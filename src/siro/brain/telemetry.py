@@ -79,6 +79,11 @@ class Telemetry:
             }
         )
 
+    def register(self, source: str) -> None:
+        """Show an idle row for a worker before it ever runs."""
+        with self._lock:
+            self._states.setdefault(source, {"state": "idle", "since": self._clock(), "label": ""})
+
     def state(self, source: str, state: str, label: str = "", **extra: object) -> None:
         try:
             with self._lock:

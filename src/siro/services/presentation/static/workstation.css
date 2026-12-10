@@ -105,6 +105,10 @@ body.siro-kiosk #companion {
 .ws-left { left: 22px; }
 .ws-right { right: 22px; }
 
+/* Chat panel open (it covers the right side): both columns move to the left. */
+#workstation.ws-chat-open .ws-panel { width: min(360px, 19vw); }
+#workstation.ws-chat-open .ws-right { right: auto; left: calc(22px + min(360px, 19vw) + 12px); }
+
 .ws-box {
   position: relative;
   padding: 10px 12px 11px;

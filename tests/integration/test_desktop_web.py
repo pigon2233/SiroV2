@@ -825,3 +825,29 @@ assert.equal(bubble.children[1].textContent,'正在查：查今晚的星雲');
 """,  # noqa: E501, RUF001
         before=BUBBLE_FEED,
     )
+
+
+def test_reply_superseded_by_a_new_turn_does_not_hide_every_later_reply() -> None:
+    # 2026-12-10: the server sends turn_started(B) before the old reply's terminal; the page
+    # retired the old stream first, dropped its terminal and parked every later reply forever.
+    run_desktop(
+        """
+const apply=window.siroPet.applyControl;
+apply({type:'snapshot',authorization_mode:'full',kill_switches:{microphone:false},active_turns:{},routes:{},health:{},identity:{}});
+apply({type:'turn_started',session_id:'browser',turn_id:'turn-a'});
+apply({type:'assistant_started',session_id:'browser',stream_id:'stream-a'});
+apply({type:'assistant_delta',session_id:'browser',stream_id:'stream-a',text:'我先查一下'});
+apply({type:'turn_started',session_id:'browser',turn_id:'turn-b'});
+apply({type:'assistant_terminal',session_id:'browser',stream_id:'stream-a',state:'cancelled',error:'superseded'});
+apply({type:'assistant_started',session_id:'browser',stream_id:'stream-b'});
+apply({type:'assistant_delta',session_id:'browser',stream_id:'stream-b',text:'新的回覆'});
+apply({type:'assistant_terminal',session_id:'browser',stream_id:'stream-b',state:'completed'});
+apply({type:'turn_started',session_id:'browser',turn_id:'turn-c'});
+apply({type:'assistant_started',session_id:'browser',stream_id:'stream-c'});
+apply({type:'assistant_delta',session_id:'browser',stream_id:'stream-c',text:'第三句'});
+apply({type:'assistant_terminal',session_id:'browser',stream_id:'stream-c',state:'completed'});
+const shown=document.querySelector('#messages').children.map(node=>node.textContent);
+assert(shown.some(text=>text.includes('新的回覆')),JSON.stringify(shown));
+assert(shown.some(text=>text.includes('第三句')),JSON.stringify(shown));
+"""
+    )

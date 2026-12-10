@@ -217,7 +217,15 @@ async def test_turns_share_one_process_and_session(tmp_path: Path) -> None:
     assert len(spawner.argv) == 1  # one resident process for both turns
     argv = spawner.argv[0]
     assert "--session-id" in argv and "--resume" not in argv
-    assert "--dangerously-skip-permissions" in argv and "--strict-mcp-config" in argv
+    assert "--strict-mcp-config" in argv
+    # Dispatch-only (default): Bash alone, and only the two brain curls are allowed.
+    assert "--dangerously-skip-permissions" not in argv
+    assert argv[argv.index("--tools") + 1] == "Bash"
+    allowed = argv[argv.index("--allowedTools") + 1]
+    assert allowed == (
+        "Bash(curl -s http://127.0.0.1:8000/v1/brain/task:*),"
+        "Bash(curl -s http://127.0.0.1:8000/v1/brain/status:*)"
+    )
     assert "我是 SIRO" in argv[argv.index("--append-system-prompt") + 1]
     assert spawner.kwargs[0]["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
     assert spawner.kwargs[0]["cwd"] == str(tmp_path)
@@ -314,3 +322,9 @@ def test_persona_drops_siro_tool_catalog() -> None:
     persona, live = split_system((ModelMessage("system", system),))
     assert persona == "我是 SIRO"
     assert live == "時間"
+
+
+def test_dispatch_only_can_be_turned_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIRO_RESIDENT_DISPATCH_ONLY", "0")
+    argv = _model(tmp_path, Spawner())._argv("s", resume=False)
+    assert "--dangerously-skip-permissions" in argv and "--tools" not in argv

@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -28,7 +29,8 @@ PENDING_SECONDS = 1800
 MAX_TASK = 2000
 MAX_BUBBLE = 700
 MAX_SPOKEN = 120
-MAX_QUEUE = 3  # tasks waiting or running in the background at once
+MAX_QUEUE = 10  # tasks waiting or running in the background at once
+WORKERS = 3  # background brains that run at the same time (SIRO_BRAIN_WORKERS)
 MAX_NOTE = 1500
 
 DEFINITION = ToolDefinition(
@@ -81,11 +83,16 @@ def _tell_resident(task: str, result: BrainResult) -> None:
 
 
 class BrainService:
-    def __init__(self, runner: BrainRunner) -> None:
-        self.runner = runner
+    def __init__(self, runner: BrainRunner, extra: Sequence[BrainRunner] = ()) -> None:
+        self.runner = runner  # slot 0: the heartbeat and the chat route use this one
+        self.runners = [runner, *extra]
         self.deliver: Deliver | None = None  # set by the gateway once the controller exists
         self.pending_question: tuple[str, float] | None = None
+        self._asker: BrainRunner | None = None  # the worker whose session asked the question
         self._tasks: set[asyncio.Task[None]] = set()
+        self._jobs: dict[asyncio.Task[None], dict[str, object]] = {}  # what each one is doing
+        self._reserved: set[BrainRunner] = set()
+        self._freed = asyncio.Event()
         self.chat: ClaudeChatModel | None = None
 
     @classmethod
@@ -100,7 +107,12 @@ class BrainService:
         except OSError:
             log.warning("brain workspace unavailable", exc_info=True)
             return None
-        _SERVICE = cls(BrainRunner(root, data_dir, values))
+        try:
+            workers = max(1, min(6, int(values.get("SIRO_BRAIN_WORKERS", str(WORKERS)))))
+        except ValueError:
+            workers = WORKERS
+        runners = [BrainRunner(root, data_dir, values, slot=slot) for slot in range(workers)]
+        _SERVICE = cls(runners[0], runners[1:])
         return _SERVICE
 
     # ---- tool ----
@@ -115,14 +127,14 @@ class BrainService:
         task = arguments.get("task")
         if not isinstance(task, str) or not 2 <= len(task.strip()) <= MAX_TASK:
             raise ValueError("brain.task requires a task of 2-2000 characters")
-        if not self.runner.available():
+        if not any(runner.available() for runner in self.runners):
             raise RuntimeError("brain unavailable")
         if len(self._tasks) >= MAX_QUEUE:
             return {
                 "status": "busy",
                 "reply_with": "大腦手上的事已經排滿了，等它做完一件我再幫你交辦。",
             }
-        queued = self.runner.busy or bool(self._tasks)
+        queued = len(self._tasks) >= len(self.runners) or self._free() is None
         self.start(task.strip())
         return {
             "status": "queued" if queued else "started",
@@ -132,27 +144,67 @@ class BrainService:
         }
 
     def start(self, task: str) -> asyncio.Task[None]:
-        job = asyncio.create_task(self._work(task), name="siro-brain-task")
+        info: dict[str, object] = {"task": task[:200], "state": "queued", "since": time.time()}
+        job = asyncio.create_task(self._work(task, info), name="siro-brain-task")
         self._tasks.add(job)
+        self._jobs[job] = info
         job.add_done_callback(self._tasks.discard)
+        job.add_done_callback(lambda done: self._jobs.pop(done, None))
         return job
+
+    def _answering(self) -> bool:
+        pending = self.pending_question
+        return pending is not None and time.time() - pending[1] <= PENDING_SECONDS
 
     def _prompt(self, task: str) -> str:
         now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %A")
+        answering = self._answering()
         pending, self.pending_question = self.pending_question, None
-        if pending is not None and time.time() - pending[1] <= PENDING_SECONDS:
+        if answering and pending is not None:
             return f"[{now}] 主人回答了你剛才的問題（{pending[0]}）：{task}"
         return f"[{now}] 主人透過 SIRO 交辦：{task}"
 
-    async def run(self, task: str) -> BrainResult:
-        result = await self.runner.run(self._prompt(task))
+    def _free(self, preferred: BrainRunner | None = None) -> BrainRunner | None:
+        for runner in [preferred] if preferred is not None else self.runners:
+            if runner not in self._reserved and not runner.busy and runner.available():
+                return runner
+        return None
+
+    async def _acquire(self) -> BrainRunner:
+        """A free worker; an owner's answer goes back to the session that asked."""
+        preferred = self._asker if self._answering() else None
+        while True:
+            runner = self._free(preferred)
+            if runner is not None:
+                self._reserved.add(runner)
+                return runner
+            if not any(r.available() for r in self.runners):
+                return self.runner  # every worker cools down: its run reports the limit
+            self._freed.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._freed.wait(), 2.0)  # the heartbeat frees silently
+
+    def _release(self, runner: BrainRunner) -> None:
+        self._reserved.discard(runner)
+        self._freed.set()
+
+    async def run(self, task: str, runner: BrainRunner | None = None) -> BrainResult:
+        runner = runner or self.runner
+        result = await runner.run(self._prompt(task))
         if result.kind == "needs_owner":
             self.pending_question = (result.question, time.time())
+            self._asker = runner
         return result
 
-    async def _work(self, task: str) -> None:
+    async def _work(self, task: str, info: dict[str, object] | None = None) -> None:
         try:
-            result = await self.run(task)
+            runner = await self._acquire()
+            if info is not None:
+                info.update(state="running", since=time.time(), worker=runner.source)
+            try:
+                result = await self.run(task, runner)
+            finally:
+                self._release(runner)
             _tell_resident(task, result)
             line = self.describe(result)
             if self.deliver is not None:
@@ -207,6 +259,14 @@ class BrainService:
         return {
             "enabled": True,
             **self.runner.status(),
+            "workers": [
+                {"name": runner.source, "busy": runner.busy, "available": runner.available()}
+                for runner in self.runners
+            ],
+            "tasks": [
+                {**info, "elapsed_s": round(time.time() - float(info["since"]))}  # type: ignore[arg-type]
+                for info in self._jobs.values()
+            ],
             **(self.chat.status() if self.chat else {"chat_route": "local"}),
             "pending_question": self.pending_question[0] if self.pending_question else None,
         }

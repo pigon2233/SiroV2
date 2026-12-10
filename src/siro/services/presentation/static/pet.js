@@ -400,6 +400,19 @@
     } catch { /* snapshot already describes the switches */ }
   }
   const ASIDE = new Set(["assistant_started", "assistant_delta", "assistant_terminal", "assistant_retry_wait", "assistant_route_notice"]);
+  function releaseParked() {
+    if (!parkedAside.length) return;
+    const waiting = parkedAside.splice(0);
+    for (const item of waiting) handleControlMessage(item);
+  }
+  // A reply superseded by a newer turn is retired before its terminal arrives, so the
+  // foreground filter drops that terminal. Close the open bubble anyway, or every later
+  // reply stays parked behind it and the page shows nothing until it is reloaded.
+  function releaseOpenStream() {
+    assistantBubble = undefined; liveSpeech = undefined; openStream = null;
+    publishState();
+    releaseParked();
+  }
   function handleControlMessage(data) {
     if (!data || typeof data.type !== "string") return;
     // A pat line (or any other aside) that arrives mid-reply must not steal the open bubble.
@@ -409,8 +422,13 @@
     }
     if (!acceptRunEvent(data)) return;
     if (data.type === "assistant_terminal" && data.state !== "completed") settleRunningTools(data);
-    if (!foregroundControl.event(data)) return;
+    if (!foregroundControl.event(data)) {
+      if (data.type === "assistant_terminal" && openStream && data.stream_id === openStream) releaseOpenStream();
+      return;
+    }
     if (data.type === "snapshot") {
+      // A reconnect may have lost the open reply's terminal: never stay parked behind it.
+      if (openStream) releaseOpenStream();
       online = true; controlAuthenticated = true; lastError = "";
       if (typeof data.authorization_mode === "string") authorizationMode = data.authorization_mode;
       if (typeof data.kill_switches?.microphone === "boolean") {
@@ -476,10 +494,7 @@
       }
       assistantBubble = undefined; currentTurn = undefined; liveSpeech = undefined; openStream = null;
       publishState();
-      if (parkedAside.length) {
-        const waiting = parkedAside.splice(0);
-        for (const item of waiting) handleControlMessage(item);
-      }
+      releaseParked();
     }
     if (data.type === "tool_proposal") renderToolProposal(data);
     if (data.type === "tool_started") {

@@ -783,3 +783,22 @@ session id 存在 `data/claude-resident.json`，重開後 `--resume` 接續；�
   頁面隱藏時暫停，F9 切換顯示，`prefers-reduced-motion` 關動畫。一般桌寵 `/desktop` 不受影響。
 
 代價：背景大腦看不到主腦的對話，只靠主腦寫的交代（≤2000 字）；兩個程序同時跑會多用額度。
+
+## D88 / 2026-12-10 / 主腦只派工（以 CLI 參數強制）；背景大腦 3 個並行；前端被取代的回覆不再卡住畫面
+
+背景：v0.1.6（D87）上線後，主腦仍依「幾秒內的事自己做」自己跑短指令；主人要求不論多小的事都交給背景，主腦永遠保持能對話。
+另外主人回報回覆有送出但畫面看不到：伺服器在被取代時先送新回合的 `turn_started`，再送舊回覆的 `assistant_terminal`；
+`pet.js` 的 foreground 過濾在 `turn_started` 就把舊 stream 標成 retired，之後丟掉它的 terminal，`openStream` 永遠不清，
+後續每則回覆都被 `parkedAside` 暫存不顯示，直到重新整理頁面（14:49、16:41 各發生一次）。
+
+決定：
+- `SIRO_RESIDENT_DISPATCH_ONLY`（預設 1）：常駐主腦改用 `--permission-mode default --tools Bash --allowedTools`
+  只放行 `curl -s http://127.0.0.1:$PORT/v1/brain/task` 與 `/status` 兩個前綴；`-p` 無法詢問，其他指令一律被拒，
+  也沒有檔案、網路、subagent、排程工具（2.1.339 實測：`ls /` 被拒、status curl 成功）。工作目錄內的唯讀指令仍可能被
+  CLI 自動放行。設 0 退回 D85 的完整權限。提示詞改成所有需要動手的事都派工；問進度時 curl status。
+- 背景大腦 `SIRO_BRAIN_WORKERS`（預設 3，上限 6）個 `BrainRunner` 並行，各自有 `.session`／`.session-N` 與儀表板列
+  （`worker`、`worker2`…）；排隊上限 10；主人回答 NEEDS_OWNER 問題時交回提問的那個 worker。`/v1/brain/status`
+  多 `workers` 與 `tasks`（內容、queued／running、經過秒數）。heartbeat 與 chat route 仍用第 0 個。
+- `pet.js`：舊回覆的 terminal 被 foreground 過濾擋下時，若它是 `openStream` 仍收尾並放出暫存的回覆；重新連線
+  （snapshot）也清掉卡住的 `openStream`。
+- kiosk HUD：聊天視窗開著時兩欄都移到左側；背景大腦依名稱列出（背景1/2/3），顯示排隊數。

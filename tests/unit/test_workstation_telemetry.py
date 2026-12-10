@@ -96,11 +96,12 @@ emit({{"type": "result", "subtype": "success", "is_error": False, "result": "測
 """
 
 
-def _stream_runner(tmp_path: Path, pause: float = 0.0) -> BrainRunner:
+def _stream_runner(tmp_path: Path, pause: float = 0.0, slot: int = 0) -> BrainRunner:
     binary = tmp_path / "claude"
     binary.write_text(STREAM_FAKE.format(python=sys.executable, pause=pause), encoding="utf-8")
     binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
-    return BrainRunner(workspace.seed(tmp_path / "brain"), tmp_path / "data", {}, binary=binary)
+    root = workspace.seed(tmp_path / "brain")
+    return BrainRunner(root, tmp_path / "data", {}, binary=binary, slot=slot)
 
 
 @pytest.mark.asyncio
@@ -127,29 +128,40 @@ async def test_worker_streams_tool_calls_to_the_dashboard(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_dispatch_queues_then_tells_the_resident_brain(tmp_path: Path) -> None:
-    service = brain_service.BrainService(_stream_runner(tmp_path, pause=0.3))
+async def test_workers_run_in_parallel_queue_the_rest_and_tell_the_resident_brain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(brain_service, "MAX_QUEUE", 3)
+    first_worker = _stream_runner(tmp_path, pause=0.8)
+    second_worker = _stream_runner(tmp_path, pause=0.8, slot=1)
+    service = brain_service.BrainService(first_worker, [second_worker])
     delivered: list[str] = []
     done = asyncio.Event()
 
     async def deliver(text: str, spoken: str, remembered: str) -> None:
         delivered.append(text)
-        if len(delivered) == 2:
+        if len(delivered) == 3:
             done.set()
 
     service.deliver = deliver
     claude_resident._take_background_notes()
-    first = await service.task_tool({"task": "第一件事"})
-    second = await service.task_tool({"task": "第二件事"})
-    third = await service.task_tool({"task": "第三件事"})
+    replies = [await service.task_tool({"task": f"第{n}件事"}) for n in "一二三"]
     full = await service.task_tool({"task": "第四件事"})
-    assert (first["status"], second["status"], third["status"]) == ("started", "queued", "queued")
+    assert [r["status"] for r in replies] == ["started", "started", "queued"]
     assert full["status"] == "busy"
-    for job in list(service._tasks)[2:]:
-        job.cancel()
+    for _ in range(40):  # both workers pick up a task at the same time
+        await asyncio.sleep(0.05)
+        brains = telemetry.TELEMETRY.snapshot()["brains"]
+        if brains["worker"]["state"] == brains["worker2"]["state"] == "working":  # type: ignore[index]
+            break
+    else:
+        raise AssertionError("the two workers never ran together")
+    tasks = service.status()["tasks"]
+    assert sorted(t["state"] for t in tasks) == ["queued", "running", "running"]  # type: ignore[union-attr,index]
+    assert first_worker._session_file != second_worker._session_file
     await asyncio.wait_for(done.wait(), 20)
     notes = claude_resident._take_background_notes()
-    assert "第一件事" in notes and "測試都過了" in notes
+    assert "第一件事" in notes and "第三件事" in notes and "測試都過了" in notes
 
 
 @pytest.mark.asyncio

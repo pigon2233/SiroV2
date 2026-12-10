@@ -93,9 +93,14 @@ class BrainRunner:
         *,
         binary: Path | None = None,
         clock: Callable[[], float] = time.time,
+        slot: int = 0,
     ) -> None:
         values = os.environ if env is None else env
         self.root = root
+        # Each parallel worker keeps its own resumable session and its own dashboard row.
+        self._session_file = ".session" if slot == 0 else f".session-{slot + 1}"
+        self.source = "worker" if slot == 0 else f"worker{slot + 1}"
+        TELEMETRY.register(self.source)
         self._log_path = data_dir / RUN_LOG
         self._binary = binary
         self._clock = clock
@@ -144,32 +149,32 @@ class BrainRunner:
 
     def _session(self) -> tuple[str, int]:
         try:
-            data = json.loads(self._state_path(".session").read_text(encoding="utf-8"))
+            data = json.loads(self._state_path(self._session_file).read_text(encoding="utf-8"))
             return str(data["session_id"]), int(data.get("turns", 0))
         except (OSError, ValueError, KeyError, TypeError):
             return "", 0
 
     def _save_session(self, session_id: str, turns: int) -> None:
         try:
-            self._state_path(".session").write_text(
+            self._state_path(self._session_file).write_text(
                 json.dumps({"session_id": session_id, "turns": turns}), encoding="utf-8"
             )
         except OSError:
             log.warning("brain session state not saved")
 
     def _drop_session(self) -> None:
-        self._state_path(".session").unlink(missing_ok=True)
+        self._state_path(self._session_file).unlink(missing_ok=True)
 
     # ---- running ----
 
     async def run(self, task: str, *, timeout: float | None = None) -> BrainResult:
         """Run one task (one at a time). Never raises; failures come back as a result kind."""
         async with self._lock:
-            TELEMETRY.state("worker", "working", _TASK_PREFIX.sub("", task, count=1))
+            TELEMETRY.state(self.source, "working", _TASK_PREFIX.sub("", task, count=1))
             try:
                 return await self._run(task, timeout or self._timeout)
             finally:
-                TELEMETRY.state("worker", "idle")
+                TELEMETRY.state(self.source, "idle")
 
     async def _run(self, task: str, timeout: float) -> BrainResult:
         started = self._clock()
@@ -257,19 +262,23 @@ class BrainRunner:
         except OSError as error:
             return BrainResult("unavailable", detail=f"cannot start: {error}")
         try:
-            out, err = await asyncio.wait_for(self._stream(process, prompt), timeout=timeout)
+            out, err = await asyncio.wait_for(
+                self._stream(process, prompt, self.source), timeout=timeout
+            )
         except TimeoutError:
             process.kill()
             await process.wait()
             return BrainResult("error", detail="timeout")
         finally:
-            TELEMETRY.clear("worker")
+            TELEMETRY.clear(self.source)
         stdout = out.decode("utf-8", "replace")
         stderr = err.decode("utf-8", "replace")
         return self.parse(_result_line(stdout), stderr, process.returncode)
 
     @staticmethod
-    async def _stream(process: asyncio.subprocess.Process, prompt: str) -> tuple[bytes, bytes]:
+    async def _stream(
+        process: asyncio.subprocess.Process, prompt: str, source: str
+    ) -> tuple[bytes, bytes]:
         """Feed the prompt, read stdout line by line for the dashboard, keep everything."""
         assert process.stdin is not None and process.stdout is not None
         assert process.stderr is not None
@@ -285,7 +294,7 @@ class BrainRunner:
                 with contextlib.suppress(ValueError):
                     event = json.loads(line)
                     if isinstance(event, dict):
-                        TELEMETRY.observe("worker", event)
+                        TELEMETRY.observe(source, event)
             await process.wait()
             return b"".join(lines), await errors
         finally:
