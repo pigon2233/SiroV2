@@ -328,3 +328,12 @@ def test_dispatch_only_can_be_turned_off(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setenv("SIRO_RESIDENT_DISPATCH_ONLY", "0")
     argv = _model(tmp_path, Spawner())._argv("s", resume=False)
     assert "--dangerously-skip-permissions" in argv and "--tools" not in argv
+
+
+def test_prompt_says_a_blocked_command_means_dispatch_not_missing_permission() -> None:
+    """A denied Bash in the dispatch-only main brain must not be reported as 'no permission'."""
+    from siro.adapters.models.claude_resident import resident_prompt
+
+    prompt = resident_prompt({"SIRO_GATEWAY_PORT": "8000"})
+    assert "不要跟主人說沒權限" in prompt
+    assert "curl -s http://127.0.0.1:8000/v1/brain/task" in prompt
