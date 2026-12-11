@@ -2,8 +2,8 @@
 // Nothing here talks to SIRO's models. F9 shows or hides it.
 (() => {
   "use strict";
-  const POLL_MS = 1500;
-  const LOG_LINES = 16;
+  const POLL_MS = 3000;
+  const LOG_LINES = 60; // oldest lines are dropped, so the DOM stays bounded
   const STORE = "siro.workstation.hidden";
   const nameOf = (source) => {
     if (source === "main") return "主腦";
@@ -41,7 +41,7 @@
   const root = el("div");
   root.id = "workstation";
   root.setAttribute("aria-hidden", "true");
-  root.append(el("div", "ws-grid"), el("div", "ws-scan"));
+  root.append(el("div", "ws-grid"));
 
   const reactor = el("div", "ws-reactor");
   const ring = (cls, r, width, dash, hot) => {
@@ -72,8 +72,30 @@
     return { body, note };
   };
 
+  const mood = box(left, "SIRO 現在的狀態");
+  const doing = el("div", "ws-doing", "讀取中…");
+  mood.body.append(doing);
+  const bars = [["energy", "精神"], ["boredom", "無聊"], ["curiosity", "好奇"], ["miss", "想他"]].map(([key, label]) => {
+    const row = el("div", "ws-mood");
+    const track = el("span", "ws-mood-track");
+    const fill = el("i");
+    track.append(fill);
+    const number = el("span", "ws-mood-number", "--");
+    row.append(el("span", "", label), track, number);
+    mood.body.append(row);
+    return (values) => {
+      const known = Number.isFinite(values?.[key]);
+      const value = known ? Math.max(0, Math.min(100, Math.round(values[key]))) : 0;
+      fill.style.width = `${value}%`;
+      number.textContent = known ? String(value) : "--";
+    };
+  });
+  const why = el("div", "ws-mood-why");
+  mood.body.append(why);
+
   const brains = box(left, "S.I.R.O // CORES");
   const ops = box(left, "ACTIVE OPERATIONS");
+  // each box is only redrawn when what it shows has changed
   const log = box(left, "EVENT STREAM", true);
 
   const sys = box(right, "SYSTEM");
@@ -196,7 +218,7 @@
       procs.body.append(el("div", "ws-empty", "— 大腦目前沒有啟動程序 —"));
       return;
     }
-    for (const p of rows) {
+    for (const p of rows.slice(0, 16)) {
       const cls = ["ws-proc", p.depth === 0 ? "ws-root" : "", p.role === "worker" ? "ws-worker" : ""].join(" ");
       const line = el("div", cls);
       const cpu = el("span", p.cpu >= 20 ? "ws-proc-hot" : "", `${p.cpu}%`);
@@ -210,15 +232,48 @@
     }
   };
 
+  const drawn = {};
+  const changed = (key, value) => {
+    const next = JSON.stringify(value) || "";
+    if (drawn[key] === next) return false;
+    drawn[key] = next;
+    return true;
+  };
+
   const render = (data) => {
     const busy = Object.values(data.brains || {}).some((b) => b.state !== "idle");
     root.classList.toggle("ws-busy", busy);
-    renderBrains(data);
-    renderOps(data);
+    changed("brains", data.brains) && renderBrains(data);
+    changed("ops", [data.active, data.queue]) && renderOps(data);
     renderLog(data);
     renderSystem(data);
-    renderProcs(data);
+    changed("procs", data.processes) && renderProcs(data);
   };
+
+  // ---- state signal (written every 15s by the siro-state service) ----
+  const research = document.createElement("div");
+  const showResearch = (info) => {
+    if (!research.isConnected) { research.className = why.className; doing.after(research); }
+    if (!info) { research.textContent = ""; return; }
+    const now = info.active ? `在查：${info.topic}` : "沒在查東西";
+    research.textContent = info.last ? `${now}｜最近查到（${info.last.at}）：${info.last.text}` : now;
+  };
+  const pollMood = async () => {
+    if (document.hidden || root.hidden) return;
+    try {
+      const response = await fetch("/vrm/siro-state.json", { cache: "no-store" });
+      if (!response.ok) throw new Error(String(response.status));
+      const data = await response.json();
+      const stale = Date.now() / 1000 - data.t > 90;
+      doing.textContent = stale ? "狀態服務沒有在更新（下面是舊數值）" : `正在做：${data.reason.replaceAll("他", "你")}`;
+      showResearch(stale ? null : data.research);
+      for (const draw of bars) draw(data.values);
+      why.textContent = data.change ? `最近的改變 ${data.change.at}：${data.change.text.replaceAll("他", "你")}` : "";
+    } catch {
+      doing.textContent = "讀不到狀態";
+    }
+  };
+  setInterval(pollMood, 15000);
 
   // ---- loop ----
   let timer = 0;
@@ -272,4 +327,5 @@
   root.hidden = localStorage.getItem(STORE) === "1";
   document.body.prepend(root);
   schedule();
+  pollMood();
 })();

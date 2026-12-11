@@ -32,8 +32,7 @@ body.siro-kiosk #pet-state {
   z-index: 20;
   padding: 6px 14px;
   border-radius: 999px;
-  background: rgba(18, 16, 28, 0.72);
-  backdrop-filter: blur(10px);
+  background: rgba(18, 16, 28, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.12);
 }
 
@@ -57,13 +56,17 @@ body.siro-kiosk #desktop-bubble {
 body.siro-kiosk #pet-chat:not([hidden]) {
   position: fixed;
   top: 20px;
+  left: auto; /* pet.css pins it left; without this it lands on top of the dashboard */
   right: 20px;
   bottom: 92px;
-  width: min(420px, 38vw);
+  width: min(460px, 30vw);
+  height: auto;
+  max-height: none;
+  transform: none;
   z-index: 30;
   border-radius: 18px;
-  background: rgba(18, 16, 28, 0.86);
-  backdrop-filter: blur(14px);
+  background: rgba(18, 16, 28, 0.96);
+  backdrop-filter: none;
   border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
@@ -113,3 +116,6 @@ body.siro-kiosk #desktop-hide {
   border: 0;
   background: #0e0d15;
 }
+
+/* No live blur over the animated character: it is recomputed every frame. */
+body.siro-kiosk * { backdrop-filter: none !important; }

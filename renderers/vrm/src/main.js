@@ -1090,8 +1090,56 @@ function updateCarry() {
 // ---- Pastimes: left alone she does small things now and then; after a long quiet she sits
 // down until someone comes back. Never while talking, mid-gesture or held up.
 let ownAction = null; // the clip a pastime started, so its sounds are rate limited as her own
+// ---- State signal: while siro-state.json is fresh, her pastimes follow her state instead of
+// chance. To teach her something new, add an entry here (a held pose, clips, later a bone routine).
+const STATE_ACTIONS = {
+  sit: { hold: 'sit' },
+  sleep: { hold: 'sit', first: 'yawn' },
+  notebook: { hold: 'notebook' },
+  think: { clips: ['think'], every: 20 },
+  walk: { stroll: true, clips: ['stretch', 'look_around'], every: 30 },
+  look_around: { clips: ['look_around'], every: 40 },
+  idle: { clips: [] },
+  attention: { clips: [] },
+};
+let stateSignal = null;
+const signalRun = { action: '', next: 0, step: 0 };
+
+async function pollStateSignal() {
+  try {
+    const response = await fetch('siro-state.json', { cache: 'no-store' });
+    const data = response.ok ? await response.json() : null;
+    stateSignal = data?.v === 1 && Date.now() / 1000 - data.t < 90 && Object.hasOwn(STATE_ACTIONS, data.action)
+      ? data : null;
+  } catch (_) { stateSignal = null; }
+}
+window.setInterval(pollStateSignal, 10000);
+
+function followStateSignal() {
+  if (!stateSignal) return false;
+  const plan = STATE_ACTIONS[stateSignal.action];
+  // Someone is here or she is talking: leave her to the conversation.
+  if (elapsed - lastActive < BORED_SECONDS || mouth.talk > 0.1 || carry.active || stroll) return true;
+  if (hold?.auto) {
+    if (hold.kind === plan.hold) hold.until = Math.max(hold.until, elapsed + 30);
+    else hold.until = Math.min(hold.until, elapsed);
+  }
+  if (signalRun.action !== stateSignal.action)
+    Object.assign(signalRun, { action: stateSignal.action, next: elapsed, step: 0 });
+  if (hold || currentAction !== idleAction || elapsed < signalRun.next) return true;
+  signalRun.next = elapsed + (plan.every ?? 15);
+  if (plan.first && signalRun.step === 0 && playGesture(plan.first)) {
+    signalRun.step = 1;
+    ownAction = currentAction;
+  } else if (plan.hold) startHold(plan.hold, 30, true);
+  else if (!(plan.stroll && startStroll()) && plan.clips.length) {
+    if (playGesture(plan.clips[signalRun.step++ % plan.clips.length])) ownAction = currentAction;
+  }
+  return true;
+}
+
 function updatePastimes() {
-  if (!mixer || elapsed < nextIdleBehaviour) return;
+  if (!mixer || followStateSignal() || elapsed < nextIdleBehaviour) return;
   nextIdleBehaviour = elapsed + 20 + Math.random() * 40;
   const quiet = elapsed - lastActive;
   if (quiet < BORED_SECONDS || currentAction !== idleAction || mouth.talk > 0.1 || hold || carry.active) return;
@@ -1102,7 +1150,7 @@ function updatePastimes() {
   if (actions.yawn) add('yawn', hour >= 23 || hour < 5 ? 4 : 0);
   for (const name of ['fix_hair', 'hum', 'look_around']) if (actions[name]) add(name, 2);
   if (actions.stretch) add('stretch', 1);
-  if (HOLDS.notebook.every(name => actions[name])) add('notebook', 1);
+  // No notebook here: she only reads when she is really looking something up (state signal).
   if (!actions.look_around) add('look', 2);
   if (canStroll()) add('stroll', 2);
   const choice = choices[Math.floor(Math.random() * choices.length)];
