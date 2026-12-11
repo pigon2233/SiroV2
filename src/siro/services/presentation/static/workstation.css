@@ -328,3 +328,11 @@ body.siro-kiosk #companion {
 /* Chat open: it owns the right side. The log stays where it is; the right column steps aside. */
 #workstation.ws-chat-open .ws-left { width: min(580px, 31vw); }
 #workstation.ws-chat-open .ws-right { display: none; }
+
+/* State signal box: plain bars, no animation. */
+.ws-doing { font-size: 15px; font-weight: 700; margin-bottom: 6px; }
+.ws-mood { display: grid; grid-template-columns: 36px 1fr 30px; gap: 10px; align-items: center; font-size: 13px; line-height: 20px; }
+.ws-mood-track { height: 8px; background: rgba(94, 231, 255, 0.14); }
+.ws-mood-track i { display: block; height: 100%; width: 0; background: var(--ws-cyan); }
+.ws-mood-number { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+.ws-mood-why { margin-top: 6px; color: var(--ws-cyan-dim); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }

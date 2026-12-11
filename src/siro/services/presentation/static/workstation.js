@@ -72,6 +72,27 @@
     return { body, note };
   };
 
+  const mood = box(left, "SIRO 現在的狀態");
+  const doing = el("div", "ws-doing", "讀取中…");
+  mood.body.append(doing);
+  const bars = [["energy", "精神"], ["boredom", "無聊"], ["curiosity", "好奇"], ["miss", "想他"]].map(([key, label]) => {
+    const row = el("div", "ws-mood");
+    const track = el("span", "ws-mood-track");
+    const fill = el("i");
+    track.append(fill);
+    const number = el("span", "ws-mood-number", "--");
+    row.append(el("span", "", label), track, number);
+    mood.body.append(row);
+    return (values) => {
+      const known = Number.isFinite(values?.[key]);
+      const value = known ? Math.max(0, Math.min(100, Math.round(values[key]))) : 0;
+      fill.style.width = `${value}%`;
+      number.textContent = known ? String(value) : "--";
+    };
+  });
+  const why = el("div", "ws-mood-why");
+  mood.body.append(why);
+
   const brains = box(left, "S.I.R.O // CORES");
   const ops = box(left, "ACTIVE OPERATIONS");
   // each box is only redrawn when what it shows has changed
@@ -229,6 +250,23 @@
     changed("procs", data.processes) && renderProcs(data);
   };
 
+  // ---- state signal (written every 15s by the siro-state service) ----
+  const pollMood = async () => {
+    if (document.hidden || root.hidden) return;
+    try {
+      const response = await fetch("/vrm/siro-state.json", { cache: "no-store" });
+      if (!response.ok) throw new Error(String(response.status));
+      const data = await response.json();
+      const stale = Date.now() / 1000 - data.t > 90;
+      doing.textContent = stale ? "狀態服務沒有在更新（下面是舊數值）" : `正在做：${data.reason.replaceAll("他", "你")}`;
+      for (const draw of bars) draw(data.values);
+      why.textContent = data.change ? `最近的改變 ${data.change.at}：${data.change.text.replaceAll("他", "你")}` : "";
+    } catch {
+      doing.textContent = "讀不到狀態";
+    }
+  };
+  setInterval(pollMood, 15000);
+
   // ---- loop ----
   let timer = 0;
   let failures = 0;
@@ -281,4 +319,5 @@
   root.hidden = localStorage.getItem(STORE) === "1";
   document.body.prepend(root);
   schedule();
+  pollMood();
 })();
