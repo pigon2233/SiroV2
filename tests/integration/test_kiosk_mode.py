@@ -53,3 +53,9 @@ def test_kiosk_draws_the_workstation_hud_behind_the_character() -> None:
         assert script.status_code == 200 and "/v1/brain/workstation" in script.text
         css = client.get("/static/workstation.css")
         assert "pointer-events: none" in css.text
+
+
+def test_sway_kiosk_swallows_chrome_keys_that_open_pages_with_no_way_back() -> None:
+    conf = (REPO_ROOT / "config" / "kiosk" / "sway-kiosk.conf").read_text(encoding="utf-8")
+    for key in ("F1", "Ctrl+n", "Ctrl+t", "Ctrl+h", "Ctrl+Shift+i"):
+        assert f"bindsym {key} nop" in conf
