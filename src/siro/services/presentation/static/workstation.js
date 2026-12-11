@@ -251,6 +251,13 @@
   };
 
   // ---- state signal (written every 15s by the siro-state service) ----
+  const research = document.createElement("div");
+  const showResearch = (info) => {
+    if (!research.isConnected) { research.className = why.className; doing.after(research); }
+    if (!info) { research.textContent = ""; return; }
+    const now = info.active ? `在查：${info.topic}` : "沒在查東西";
+    research.textContent = info.last ? `${now}｜最近查到（${info.last.at}）：${info.last.text}` : now;
+  };
   const pollMood = async () => {
     if (document.hidden || root.hidden) return;
     try {
@@ -259,6 +266,7 @@
       const data = await response.json();
       const stale = Date.now() / 1000 - data.t > 90;
       doing.textContent = stale ? "狀態服務沒有在更新（下面是舊數值）" : `正在做：${data.reason.replaceAll("他", "你")}`;
+      showResearch(stale ? null : data.research);
       for (const draw of bars) draw(data.values);
       why.textContent = data.change ? `最近的改變 ${data.change.at}：${data.change.text.replaceAll("他", "你")}` : "";
     } catch {

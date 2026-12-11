@@ -1150,7 +1150,7 @@ function updatePastimes() {
   if (actions.yawn) add('yawn', hour >= 23 || hour < 5 ? 4 : 0);
   for (const name of ['fix_hair', 'hum', 'look_around']) if (actions[name]) add(name, 2);
   if (actions.stretch) add('stretch', 1);
-  if (HOLDS.notebook.every(name => actions[name])) add('notebook', 1);
+  // No notebook here: she only reads when she is really looking something up (state signal).
   if (!actions.look_around) add('look', 2);
   if (canStroll()) add('stroll', 2);
   const choice = choices[Math.floor(Math.random() * choices.length)];
