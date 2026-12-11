@@ -308,3 +308,23 @@ body.siro-kiosk #companion {
 @media (prefers-reduced-motion: reduce) {
   #workstation *, #workstation *::before { animation: none !important; }
 }
+
+/* 2026-12-11: wide raw log, no always-running animations or filters (they kept the GPU busy). */
+.ws-left { width: min(580px, 31vw); top: 64px; bottom: 90px; gap: 8px; }
+.ws-right { width: min(340px, 20vw); top: 64px; bottom: 90px; }
+.ws-box { background: rgba(8, 18, 30, 0.88); box-shadow: none; }
+.ws-box::before { box-shadow: none; }
+.ws-title, .ws-clock { text-shadow: none; }
+#workstation, #workstation *, #workstation.ws-busy * { animation: none !important; transition: none !important; }
+.ws-dot, .ws-brain.ws-on .ws-dot { box-shadow: none; }
+.ws-gauge .ws-fill, .ws-gauge.ws-high .ws-fill { filter: none; }
+.ws-op-bar { display: none; }
+.ws-op-detail { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.ws-log-line { grid-template-columns: 58px 40px minmax(0, 1fr); white-space: normal; padding: 2px 0; border-bottom: 1px solid rgba(94, 231, 255, 0.08); }
+.ws-log-line > span:last-child { overflow-wrap: anywhere; }
+.ws-grow > div:last-child { height: calc(100% - 24px); overflow: hidden; }
+.ws-log-line { overflow: visible; }
+
+/* Chat open: it owns the right side. The log stays where it is; the right column steps aside. */
+#workstation.ws-chat-open .ws-left { width: min(580px, 31vw); }
+#workstation.ws-chat-open .ws-right { display: none; }

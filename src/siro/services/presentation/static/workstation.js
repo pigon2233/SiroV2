@@ -2,8 +2,8 @@
 // Nothing here talks to SIRO's models. F9 shows or hides it.
 (() => {
   "use strict";
-  const POLL_MS = 1500;
-  const LOG_LINES = 16;
+  const POLL_MS = 3000;
+  const LOG_LINES = 60; // oldest lines are dropped, so the DOM stays bounded
   const STORE = "siro.workstation.hidden";
   const nameOf = (source) => {
     if (source === "main") return "主腦";
@@ -41,7 +41,7 @@
   const root = el("div");
   root.id = "workstation";
   root.setAttribute("aria-hidden", "true");
-  root.append(el("div", "ws-grid"), el("div", "ws-scan"));
+  root.append(el("div", "ws-grid"));
 
   const reactor = el("div", "ws-reactor");
   const ring = (cls, r, width, dash, hot) => {
@@ -74,6 +74,7 @@
 
   const brains = box(left, "S.I.R.O // CORES");
   const ops = box(left, "ACTIVE OPERATIONS");
+  // each box is only redrawn when what it shows has changed
   const log = box(left, "EVENT STREAM", true);
 
   const sys = box(right, "SYSTEM");
@@ -196,7 +197,7 @@
       procs.body.append(el("div", "ws-empty", "— 大腦目前沒有啟動程序 —"));
       return;
     }
-    for (const p of rows) {
+    for (const p of rows.slice(0, 16)) {
       const cls = ["ws-proc", p.depth === 0 ? "ws-root" : "", p.role === "worker" ? "ws-worker" : ""].join(" ");
       const line = el("div", cls);
       const cpu = el("span", p.cpu >= 20 ? "ws-proc-hot" : "", `${p.cpu}%`);
@@ -210,14 +211,22 @@
     }
   };
 
+  const drawn = {};
+  const changed = (key, value) => {
+    const next = JSON.stringify(value) || "";
+    if (drawn[key] === next) return false;
+    drawn[key] = next;
+    return true;
+  };
+
   const render = (data) => {
     const busy = Object.values(data.brains || {}).some((b) => b.state !== "idle");
     root.classList.toggle("ws-busy", busy);
-    renderBrains(data);
-    renderOps(data);
+    changed("brains", data.brains) && renderBrains(data);
+    changed("ops", [data.active, data.queue]) && renderOps(data);
     renderLog(data);
     renderSystem(data);
-    renderProcs(data);
+    changed("procs", data.processes) && renderProcs(data);
   };
 
   // ---- loop ----
