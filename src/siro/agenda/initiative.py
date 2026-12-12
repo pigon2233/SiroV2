@@ -26,6 +26,9 @@ STATE_FILE = "initiative.json"
 PRIORITY = 50
 OWNER_SILENT = timedelta(minutes=45)  # never cut into a conversation that just happened
 BETWEEN_THOUGHTS = timedelta(minutes=90)
+EAGER_BETWEEN_THOUGHTS = timedelta(minutes=40)  # when she misses him a lot
+MISS_AT = 70.0
+MAX_UNANSWERED = 3
 EXPIRES = timedelta(minutes=30)  # a thought is about this moment; stale ones are dropped
 REPLY_WINDOW = timedelta(minutes=15)
 LONG_SILENCE = timedelta(hours=6)
@@ -121,7 +124,17 @@ class Initiative:
 
     # ---- thinking ---------------------------------------------------------------------
 
-    async def consider(self, now: datetime, *, force: bool = False) -> dict[str, Any] | None:
+    def unanswered_streak(self) -> int:
+        streak = 0
+        for entry in reversed(self.state().get("history", [])):
+            if entry.get("replied"):
+                break
+            streak += 1
+        return streak
+
+    async def consider(
+        self, now: datetime, *, force: bool = False, miss: float = 0.0
+    ) -> dict[str, Any] | None:
         """An agenda item when she decides to say something, else None.
 
         ``force`` skips the timing rules (for a manual check), never the owner's pause.
@@ -130,11 +143,13 @@ class Initiative:
             return None
         state = self.state()
         thought_at = state.get("thought_at")
-        if (
-            not force
-            and thought_at
-            and now - datetime.fromisoformat(str(thought_at)) < BETWEEN_THOUGHTS
-        ):
+        streak = self.unanswered_streak()
+        if not force and streak >= MAX_UNANSWERED:
+            return None  # three in a row with no answer: wait for him to speak first
+        # Missing him a lot shortens the wait; unanswered lines stretch it (x2 each).
+        base = EAGER_BETWEEN_THOUGHTS if miss >= MISS_AT else BETWEEN_THOUGHTS
+        between = min(base * (2 ** max(0, streak - 1)), timedelta(hours=6))
+        if not force and thought_at and now - datetime.fromisoformat(str(thought_at)) < between:
             return None
         last = await self._last_chat()
         if not force and last is not None and now - last < OWNER_SILENT:

@@ -258,6 +258,13 @@
     const now = info.active ? `在查：${info.topic}` : "沒在查東西";
     research.textContent = info.last ? `${now}｜最近查到（${info.last.at}）：${info.last.text}` : now;
   };
+  const quotaLine = document.createElement("div");
+  const showQuota = (q) => {
+    if (!quotaLine.isConnected) { quotaLine.className = why.className; research.after(quotaLine); }
+    if (!q || !q.per_slot) { quotaLine.textContent = ""; return; }
+    const slots = Object.entries(q.per_slot).map(([name, n]) => `${name}${n}/${q.per_slot_max}`).join(" ");
+    quotaLine.textContent = `今天自由時間 ${q.total}/${q.total_max}（${slots}）${q.night ? "｜夜間不跑" : ""}`;
+  };
   const pollMood = async () => {
     if (document.hidden || root.hidden) return;
     try {
@@ -267,6 +274,7 @@
       const stale = Date.now() / 1000 - data.t > 90;
       doing.textContent = stale ? "狀態服務沒有在更新（下面是舊數值）" : `正在做：${data.reason.replaceAll("他", "你")}`;
       showResearch(stale ? null : data.research);
+      showQuota(stale ? null : data.quota);
       for (const draw of bars) draw(data.values);
       why.textContent = data.change ? `最近的改變 ${data.change.at}：${data.change.text.replaceAll("他", "你")}` : "";
     } catch {

@@ -132,3 +132,18 @@ def test_think_runner_is_read_only_and_keeps_no_session(tmp_path: Path) -> None:
     runner._save_session("other", 1)
     runner._drop_session()
     assert "main" in (tmp_path / ".session").read_text(encoding="utf-8")
+
+
+
+def test_unanswered_streak_counts_trailing_unreplied(tmp_path):
+    from siro.agenda import initiative
+
+    class Thinker(initiative.Initiative):
+        def __init__(self, history):
+            self._h = history
+
+        def state(self):
+            return {"history": self._h}
+
+    thinker = Thinker([{"replied": True}, {"replied": False}, {"replied": False}])
+    assert thinker.unanswered_streak() == 2

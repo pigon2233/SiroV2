@@ -1098,6 +1098,7 @@ const STATE_ACTIONS = {
   notebook: { hold: 'notebook' },
   think: { clips: ['think'], every: 20 },
   walk: { stroll: true, clips: ['stretch', 'look_around'], every: 30 },
+  stretch: { clips: ['stretch', 'look_around'], every: 30 },
   look_around: { clips: ['look_around'], every: 40 },
   idle: { clips: [] },
   attention: { clips: [] },
