@@ -383,6 +383,38 @@ class TelegramBridge:
         except OSError:
             LOGGER.warning("could not write the telegram log")
 
+    def _media_context(self, limit: int = 3000) -> str:
+        """Notes about files sent / summaries given since the last typed message.
+
+        Those never go through the chat turn, so the model would not remember them; the
+        next typed message carries them in front. Read from log.jsonl, so it survives
+        a bridge restart.
+        """
+
+        if self.inbox_dir is None:
+            return ""
+        try:
+            lines = (self.inbox_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()[-60:]
+        except OSError:
+            return ""
+        notes: list[str] = []
+        for raw in reversed(lines):
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if entry.get("dir") == "in" and entry.get("kind") == "text":
+                break
+            if entry.get("dir") == "in" and entry.get("saved"):
+                caption = entry.get("caption") or ""
+                notes.append(f"庫洛米傳了{entry.get('kind')}（{entry['saved']}）{caption}")
+            elif entry.get("dir") == "out" and entry.get("kind") == "file_summary":
+                notes.append(f"我（SIRO）看完後回覆：{str(entry.get('text'))[:1200]}")
+        if not notes:
+            return ""
+        body = "\n".join(reversed(notes))[:limit]
+        return f"[Telegram 前情，不是庫洛米打的字：\n{body}\n]\n\n"
+
     async def _say(self, chat_id: int, text: str, *, kind: str = "reply") -> None:
         try:
             await self.api.send_message(chat_id, text)
@@ -481,6 +513,7 @@ class TelegramBridge:
         if not isinstance(text, str) or not text.strip():
             await self._handle_media(chat_id, message)
             return
+        context = self._media_context()
         self._record("in", kind="text", text=text.strip()[:32_768])
         command = text.strip().split()[0].split("@")[0].lower()
         if command in ("/start", "/help"):
@@ -497,7 +530,9 @@ class TelegramBridge:
         async with self._lock:
             try:
                 reply = await self.conversation.ask(
-                    f"telegram-{chat_id}", text.strip()[:32_768], self.reply_timeout
+                    f"telegram-{chat_id}",
+                    (context + text.strip())[:32_768],
+                    self.reply_timeout,
                 )
             except Exception as error:
                 LOGGER.warning("gateway turn failed: %s", type(error).__name__)

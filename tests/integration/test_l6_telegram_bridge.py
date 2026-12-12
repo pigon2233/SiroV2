@@ -272,3 +272,33 @@ def test_files_are_read_summarised_and_limited(tmp_path):
     assert any("不認得" in text or "還不會讀" in text for text in sent)
     assert len(prompts) == 2 and "第二段文字" not in prompts[1]  # the brain gets a path, not the content
     assert list(tmp_path.glob("*.extracted.txt"))
+
+
+def test_next_text_carries_media_context(tmp_path):
+    import asyncio
+    import json
+
+    from siro.services.remote.telegram import Reply, TelegramBridge
+
+    asked = []
+
+    class Conv:
+        async def ask(self, session_id, text, timeout):
+            asked.append(text)
+            return Reply(text="ok", state="completed")
+
+    class Api:
+        async def send_message(self, chat_id, text):
+            pass
+
+    rows = [
+        {"dir": "in", "kind": "photo", "saved": "/x/a.jpg", "caption": "這是什麼"},
+        {"dir": "out", "kind": "file_summary", "text": "一張動漫圖"},
+    ]
+    (tmp_path / "log.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    bridge = TelegramBridge(Api(), Conv(), frozenset({7}), inbox_dir=tmp_path)  # type: ignore[arg-type]
+    msg = {"chat": {"id": 7, "type": "private"}, "from": {"id": 7}}
+    asyncio.run(bridge.handle_update({"message": {**msg, "text": "那張圖呢"}}))
+    asyncio.run(bridge.handle_update({"message": {**msg, "text": "再問一次"}}))
+    assert "一張動漫圖" in asked[0] and asked[0].endswith("那張圖呢")
+    assert asked[1] == "再問一次"
