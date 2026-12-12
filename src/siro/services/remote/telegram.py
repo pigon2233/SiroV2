@@ -31,6 +31,7 @@ import httpx
 import websockets
 
 from siro.core.addressing import owner_name
+from siro.services.remote import telegram_files
 
 LOGGER = logging.getLogger("siro.telegram")
 TELEGRAM_TEXT_LIMIT = 4096
@@ -287,6 +288,24 @@ class BotApi:
         return path
 
 
+class BrainDescriber:
+    """Ask the background brain (Claude, loopback only) to open a saved file and summarise it."""
+
+    def __init__(self, port: int, timeout: float = 240.0) -> None:
+        self._url = f"http://127.0.0.1:{port}/v1/brain/task"
+        self._timeout = timeout
+
+    async def __call__(self, prompt: str) -> str:
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            response = await client.post(self._url, json={"task": prompt, "wait": True})
+        if response.status_code != 200:
+            raise GatewayError(f"brain task rejected: HTTP {response.status_code}")
+        data = response.json()
+        if data.get("kind") != "done":
+            raise GatewayError(f"brain did not finish: {data.get('kind')}")
+        return str(data.get("text", ""))
+
+
 class TelegramConflict(Exception):
     """Another program is polling the same bot token."""
 
@@ -329,8 +348,11 @@ class TelegramBridge:
         *,
         reply_timeout: float = 180.0,
         inbox_dir: Path | None = None,
+        describe: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
         self.inbox_dir = inbox_dir
+        self.describe = describe
+        self._reading: set[asyncio.Task[None]] = set()
         self.api = api
         self.conversation = conversation
         self.allowed = allowed_chat_ids
@@ -385,6 +407,14 @@ class TelegramBridge:
                     name, size = item.get("file_name"), item.get("file_size")
                     break
         caption = message.get("caption") if isinstance(message.get("caption"), str) else None
+        if isinstance(size, int) and size > telegram_files.MAX_DOWNLOAD_BYTES:
+            self._record("in", kind=kind, name=name, size=size, caption=caption, saved=None, error="too large")
+            await self._say(
+                chat_id,
+                f"這個檔案有 {size // 2**20}MB，超過 {telegram_files.MAX_DOWNLOAD_BYTES // 2**20}MB 上限，我沒收。",
+                kind="notice",
+            )
+            return
         if kind is None or not isinstance(file_id, str) or self.inbox_dir is None:
             self._record("in", kind=kind or "unsupported", caption=caption, saved=None)
             await self._say(chat_id, TEXT_ONLY, kind="notice")
@@ -408,9 +438,32 @@ class TelegramBridge:
         note = f"收到了，{kind} 存在 {path}。"
         if kind in ("voice", "audio", "video_note"):
             note += "語音我暫時不能轉成文字，先幫你存起來。"
-        else:
+        elif self.describe is None:
             note += "我之後可以請背景大腦看。"
+        else:
+            note = "收到，我看一下（大概要半分鐘到一分鐘）。"
         await self._say(chat_id, note, kind="notice")
+        if kind not in ("voice", "audio", "video_note") and self.describe is not None:
+            task = asyncio.create_task(self._read_saved(chat_id, path, caption or ""))
+            self._reading.add(task)
+            task.add_done_callback(self._reading.discard)
+
+    async def _read_saved(self, chat_id: int, path: Path, caption: str) -> None:
+        """Have the background brain open the saved file and answer with a summary."""
+
+        try:
+            item = await asyncio.to_thread(telegram_files.prepare, path)
+            if item.path is None:
+                text = f"{item.note}。檔案存在 {path}。"
+            else:
+                assert self.describe is not None
+                text = (await self.describe(telegram_files.brain_prompt(item, caption))).strip()
+                text = text or "我看了，但沒有得到內容。"
+        except Exception as error:
+            LOGGER.warning("reading a Telegram file failed: %s", type(error).__name__)
+            text = f"這個檔案我沒讀成功（{type(error).__name__}），檔案還在 {path}。"
+        for part in split_message(text):
+            await self._say(chat_id, part, kind="file_summary")
 
     async def handle_update(self, update: Mapping[str, Any]) -> None:
         message = update.get("message")
@@ -501,6 +554,7 @@ async def serve(config: TelegramConfig) -> None:
         conversation,
         config.allowed_chat_ids,
         reply_timeout=config.reply_timeout_seconds,
+        describe=BrainDescriber(config.gateway_port),
         inbox_dir=Path(
             os.environ.get("SIRO_TELEGRAM_INBOX_DIR", "/home/siro/siro/brain/inbox/telegram")
         ),
