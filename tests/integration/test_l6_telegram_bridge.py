@@ -191,3 +191,35 @@ async def test_round_trip_through_real_gateway(
     assert received == [(f"telegram-{OWNER}", "今天好嗎")]
     assert api.sent == [(OWNER, "收到：今天好嗎"), (STRANGER, REFUSAL)]
     assert status["ready"] is not None
+
+
+def test_photo_is_saved_and_logged(tmp_path):
+    import asyncio
+    import json
+
+    from siro.services.remote.telegram import TelegramBridge
+
+    sent = []
+
+    class Api:
+        async def send_message(self, chat_id, text):
+            sent.append(text)
+
+        async def download_file(self, file_id, dest_dir, stem):
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            path = dest_dir / f"{stem}.jpg"
+            path.write_bytes(b"x")
+            return path
+
+    bridge = TelegramBridge(Api(), None, frozenset({7}), inbox_dir=tmp_path)  # type: ignore[arg-type]
+    update = {
+        "message": {
+            "chat": {"id": 7, "type": "private"},
+            "from": {"id": 7},
+            "photo": [{"file_id": "a", "file_size": 1}, {"file_id": "b", "file_size": 2}],
+        }
+    }
+    asyncio.run(bridge.handle_update(update))
+    lines = [json.loads(x) for x in (tmp_path / "log.jsonl").read_text().splitlines()]
+    assert lines[0]["kind"] == "photo" and lines[0]["saved"].endswith(".jpg")
+    assert "存在" in sent[0] and lines[1]["dir"] == "out"
