@@ -1,0 +1,4 @@
+# ACE milestone treasure shelf (hard cap: 15 entries, immune to 30-day decay)
+version: 1
+max_entries: 15
+anchors: []

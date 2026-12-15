@@ -53,3 +53,9 @@ renderers/vrm/node_modules/
 !config/body-assets/siro-vrm/
 
 tools/siro-hands/target/
+
+# SIRO 2.1 runtime telemetry and cold-archived stigmergy workspace
+logs/*.jsonl
+env_workspace/cold_archive/*
+!env_workspace/cold_archive/.gitkeep
+rust/siro-companion/target/

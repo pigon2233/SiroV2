@@ -1,0 +1,103 @@
+# SIRO 2.1 centralized companion configuration (zero magic numbers in code).
+# All modules remain OFF by default until their respective SIRO_COMPANION_* env flags are set to 1.
+
+heartbeat_guard:
+  daily_call_limit: 30
+  realtime_ratio: 0.8
+  # Optional daily token budget; null means disabled until an explicit limit is desired.
+  daily_token_limit: null
+  quiet_start: "01:00"
+  quiet_end: "08:00"
+
+cooldown_gate:
+  welcome_cooldown_minutes: 60
+  topic_expiry_minutes: 60
+
+rhythm:
+  initial_peak_hour: 20.0
+  coupling_rate: 0.05
+  min_phase_offset_hours: 1.5
+  awake_threshold: 0.65
+  idle_threshold: 0.35
+  speak_energy_threshold: 0.50
+  min_silence_minutes: 10
+  low_focus_states:
+    - "idle_light"
+    - "late_night"
+
+anti_sycophancy:
+  rewrite_on_match: true
+  max_rewrites: 1
+  patterns:
+    - "我完全理解您的感受"
+    - "我非常理解您的感受"
+    - "如果您還有任何需要"
+    - "如果您有任何其他問題"
+    - "隨時告訴我"
+    - "隨時都可以找我"
+    - "很樂意為您效勞"
+    - "很高興能為您服務"
+    - "希望這對您有所幫助"
+    - "祝您有美好的一天"
+  rewrite_instruction: "移除客服與諮商罐頭句，依照 Core Stance 用自然、簡短的繁體中文口語重說一次。"
+  min_tokens_ratio: 0.45
+  max_tokens_ratio: 1.0
+
+rules_fep:
+  promotion_min_evidence: 3
+  promotion_min_confidence: 0.80
+  default_half_life_days: 30.0
+  demotion_confidence_threshold: 0.60
+  evidence_confidence_step: 0.15
+  negative_confidence_step: 0.25
+
+user_state:
+  away_idle_minutes: 15
+  focused_recent_input_minutes: 5
+  late_night_start: "23:30"
+  late_night_end: "01:00"
+  focused_app_classes:
+    - "editor"
+    - "terminal"
+    - "document"
+  gaming_processes:
+    - "slaythespire"
+    - "sts2"
+    - "steam"
+    - "eldenring"
+    - "valorant"
+    - "leagueclient"
+    - "genshinimpact"
+
+outcome:
+  reply_window_minutes: 15
+  annoyed_keywords:
+    - "先安靜"
+    - "安靜一點"
+    - "不要主動"
+    - "別主動"
+    - "不要一直講話"
+    - "別吵"
+    - "很煩"
+    - "閉嘴"
+    - "不用了"
+    - "別再提"
+  short_brushoff_max_chars: 2
+  short_brushoff_words:
+    - "喔"
+    - "嗯"
+    - "哦"
+    - "好吧"
+    - "。"
+    - "."
+    - "ok"
+  ui_close_window_seconds: 30
+
+telemetry:
+  log_path: "logs/telemetry.jsonl"
+  min_reliable_samples: 20
+  age_buckets_minutes:
+    - 15.0
+    - 30.0
+    - 45.0
+    - 60.0

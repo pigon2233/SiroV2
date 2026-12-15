@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "siro-companion"
+version = "0.1.0"
+requires-python = ">=3.12"
+description = "Rust core logic for SIRO 2.1 silicon companion architecture"
+
+[tool.maturin]
+features = ["extension-module"]
+module-name = "siro_companion"

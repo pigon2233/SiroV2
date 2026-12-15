@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from siro.adapters.body.web import MinimalWebBodyAdapter
 from siro.adapters.models.claude_resident import resident_enabled
 from siro.agenda.core import clean_line as clean_agenda_line
+from siro.companion.runtime import CompanionRuntime
 from siro.config import ProactivitySettings
 from siro.contracts.events import (
     MemoryCorrectedEvent,
@@ -31,7 +32,7 @@ from siro.core.affect import AffectSystem, SelfConcern, concern_outcome_from_tex
 from siro.core.companion import CompanionCore
 from siro.core.context import asks_about_research
 from siro.core.conversation import ConversationEngine, TurnState
-from siro.core.expression import ExpressionPolicy, expression_context_from_text
+from siro.core.expression import ExpressionDecision, ExpressionPolicy, expression_context_from_text
 from siro.core.identity import IdentityService, ImmutableCore
 from siro.core.memory import LIVE_CONTEXT_MARKER, Memory, MemoryKind, MemoryService
 from siro.core.memory_autonomy import (
@@ -237,6 +238,7 @@ class IntegratedCompanion:
         self._active_sessions: set[str] = set()
         self._affect = AffectSystem()
         self._expression = ExpressionPolicy()
+        self._companion = CompanionRuntime.from_env()
         self._touch = touch_replies or TouchReplies()
         self._touches = TouchMemory()
         self._touch_zone = ZoneInfo(ProactivitySettings().timezone)
@@ -981,101 +983,116 @@ class IntegratedCompanion:
                     1,
                 )
             )
-        previous = await self._affect_repository.state("siro", session_id)
-        mood, drives = await self._affect_repository.dynamics("siro", session_id)
         relationship = await self._relationships.current("siro", "owner")
         owner_preferences = await self._affect_repository.preferences("siro", "owner")
         self_preferences = await self._affect_repository.preferences("siro", "siro")
-        if previous is not None:
-            self._affect.restore(session_id, previous, mood, drives)
-            elapsed = await self._affect_repository.elapsed_hours("siro", session_id, now)
-            self._affect.advance_time(session_id, elapsed)
-        concerns = tuple(
-            SelfConcern(
-                item.subject,
-                item.polarity,
-                item.strength,
-                item.confidence,
-                item.source_ids,
-            )
-            for item in self_preferences
-            if item.status == "committed"
-        )
-        concern_outcome = concern_outcome_from_text(text, concerns)
-        if concern_outcome is None:
-            affect_result = self._affect.appraise_user_event(
-                session_id,
-                str(source_event.event_id),
-                text,
-                relationship_significance=relationship.significance,
+        affect_context: str | None = None
+        if self._companion.core_stance_active:
+            expression = ExpressionDecision(
+                "neutral", 0.0, True, "core_stance_active", 1.0, 0.0, 0.5
             )
         else:
-            concern, outcome_value = concern_outcome
-            affect_result = self._affect.appraise_concern_outcome(
+            previous = await self._affect_repository.state("siro", session_id)
+            mood, drives = await self._affect_repository.dynamics("siro", session_id)
+            if previous is not None:
+                self._affect.restore(session_id, previous, mood, drives)
+                elapsed = await self._affect_repository.elapsed_hours("siro", session_id, now)
+                self._affect.advance_time(session_id, elapsed)
+            concerns = tuple(
+                SelfConcern(
+                    item.subject,
+                    item.polarity,
+                    item.strength,
+                    item.confidence,
+                    item.source_ids,
+                )
+                for item in self_preferences
+                if item.status == "committed"
+            )
+            concern_outcome = concern_outcome_from_text(text, concerns)
+            if concern_outcome is None:
+                affect_result = self._affect.appraise_user_event(
+                    session_id,
+                    str(source_event.event_id),
+                    text,
+                    relationship_significance=relationship.significance,
+                )
+            else:
+                concern, outcome_value = concern_outcome
+                affect_result = self._affect.appraise_concern_outcome(
+                    session_id,
+                    str(source_event.event_id),
+                    concern,
+                    outcome_value=outcome_value,
+                    certainty=0.9,
+                    relationship_significance=relationship.significance,
+                )
+            affect = affect_result.state
+            await self._affect_repository.record(
+                "siro", session_id, affect, str(source_event.event_id)
+            )
+            await self._affect_repository.record_result(
+                "siro",
                 session_id,
+                affect_result,
                 str(source_event.event_id),
-                concern,
-                outcome_value=outcome_value,
-                certainty=0.9,
-                relationship_significance=relationship.significance,
+                algorithm_config=self._affect.configuration(),
             )
-        affect = affect_result.state
-        await self._affect_repository.record("siro", session_id, affect, str(source_event.event_id))
-        await self._affect_repository.record_result(
-            "siro",
-            session_id,
-            affect_result,
-            str(source_event.event_id),
-            algorithm_config=self._affect.configuration(),
-        )
-        relational_event = relationship_event_from_text(text)
-        if relational_event is not None:
-            update = RelationshipSystem.update(
-                relationship,
-                relational_event,
-                str(source_event.event_id),
-                intensity=max(0.25, affect.intensity),
+            relational_event = relationship_event_from_text(text)
+            if relational_event is not None:
+                update = RelationshipSystem.update(
+                    relationship,
+                    relational_event,
+                    str(source_event.event_id),
+                    intensity=max(0.25, affect.intensity),
+                )
+                await self._relationships.record("siro", "owner", update)
+                relationship = update.state
+            await emit(
+                {
+                    "type": "affect_state",
+                    "session_id": session_id,
+                    "dominant": affect.emotion,
+                    "valence": affect.valence,
+                    "arousal": affect.arousal,
+                    "intensity": affect.intensity,
+                    "reason": affect.reason,
+                    "mixed_emotions": [
+                        {"name": item.emotion, "intensity": item.intensity}
+                        for item in affect_result.emotions
+                    ],
+                    "mood": {
+                        "pleasure": affect_result.mood.pleasure,
+                        "arousal": affect_result.mood.arousal,
+                        "dominance": affect_result.mood.dominance,
+                    },
+                    "drives": {
+                        "safety": affect_result.drives.safety,
+                        "connection": affect_result.drives.connection,
+                        "competence": affect_result.drives.competence,
+                        "curiosity": affect_result.drives.curiosity,
+                        "autonomy": affect_result.drives.autonomy,
+                        "rest": affect_result.drives.rest,
+                    },
+                    "coping": affect_result.coping.strategy.value,
+                    "relationship": {
+                        "trust": relationship.trust,
+                        "familiarity": relationship.familiarity,
+                        "attachment": relationship.attachment,
+                        "rupture": relationship.rupture,
+                        "repair_history": relationship.repair_history,
+                    },
+                }
             )
-            await self._relationships.record("siro", "owner", update)
-            relationship = update.state
-        await emit(
-            {
-                "type": "affect_state",
-                "session_id": session_id,
-                "dominant": affect.emotion,
-                "valence": affect.valence,
-                "arousal": affect.arousal,
-                "intensity": affect.intensity,
-                "reason": affect.reason,
-                "mixed_emotions": [
-                    {"name": item.emotion, "intensity": item.intensity}
-                    for item in affect_result.emotions
-                ],
-                "mood": {
-                    "pleasure": affect_result.mood.pleasure,
-                    "arousal": affect_result.mood.arousal,
-                    "dominance": affect_result.mood.dominance,
-                },
-                "drives": {
-                    "safety": affect_result.drives.safety,
-                    "connection": affect_result.drives.connection,
-                    "competence": affect_result.drives.competence,
-                    "curiosity": affect_result.drives.curiosity,
-                    "autonomy": affect_result.drives.autonomy,
-                    "rest": affect_result.drives.rest,
-                },
-                "coping": affect_result.coping.strategy.value,
-                "relationship": {
-                    "trust": relationship.trust,
-                    "familiarity": relationship.familiarity,
-                    "attachment": relationship.attachment,
-                    "rupture": relationship.rupture,
-                    "repair_history": relationship.repair_history,
-                },
-            }
-        )
-        expression = self._expression.decide(affect_result, expression_context_from_text(text))
-        await self._body.set_emotion(EmotionIntent(expression.expression, expression.intensity))
+            expression = self._expression.decide(affect_result, expression_context_from_text(text))
+            await self._body.set_emotion(EmotionIntent(expression.expression, expression.intensity))
+            affect_context = (
+                f"SIRO internal affect: {affect.emotion} intensity={affect.intensity:.2f}; "
+                f"coping={affect_result.coping.strategy.value}; "
+            )
+            if privacy is not Privacy.CLOUD_ALLOWED:
+                affect_context += f"reason={affect.reason} "
+            affect_context += f"[source:{source_event.event_id}]"
 
         async def delta(value: str) -> None:
             if agent_run.run_id in self._terminated:
@@ -1217,13 +1234,12 @@ class IntegratedCompanion:
             input_source = (
                 "microphone speech recognition" if input_mode == "speech" else "typed text"
             )
-            affect_context = (
-                f"SIRO internal affect: {affect.emotion} intensity={affect.intensity:.2f}; "
-                f"coping={affect_result.coping.strategy.value}; "
+            stance_block = self._companion.core_stance_prompt_block()
+            stance_or_affect = (
+                (f"{stance_block} [source:core-stance]",)
+                if stance_block is not None
+                else ((affect_context,) if affect_context is not None else ())
             )
-            if privacy is not Privacy.CLOUD_ALLOWED:
-                affect_context += f"reason={affect.reason} "
-            affect_context += f"[source:{source_event.event_id}]"
             verified_preferences += (
                 "SIRO has speech recognition, local speech synthesis and Live2D integration "
                 "interfaces. Actual readiness and complete playback require observations; "
@@ -1232,24 +1248,49 @@ class IntegratedCompanion:
                 f"Current user input arrived through {input_source} "
                 f"[source:{source_event.event_id}]",
                 *filter(None, (self._touches.context(now, self._touch_zone),)),
-                affect_context,
+                *stance_or_affect,
                 f"Relationship with owner: trust={relationship.trust:.2f}, "
                 f"familiarity={relationship.familiarity:.2f}, "
                 f"attachment={relationship.attachment:.2f}, rupture={relationship.rupture:.2f} "
                 f"[source:{source_event.event_id}]",
             )
+            if self._companion.heartbeat_guard_active:
+                rt_budget = self._companion.check_llm_budget(
+                    lane="realtime",
+                    now=now.astimezone(self._touch_zone),
+                    is_proactive_or_background=False,
+                )
+                if not rt_budget.allowed:
+                    notice = "今天的陪伴對話額度先用完了，明天再接著聊。"  # noqa: RUF001
+                    await emit(
+                        {"type": "assistant_delta", "session_id": session_id, "text": notice}
+                    )
+                    if self._runtime_profile == "candidate":
+                        await self._finish_candidate(
+                            agent_run.run_id, session_id, TurnState.COMPLETED, None, notice
+                        )
+                    return
             tools, capability_context = self._model_capabilities()
             tools = await route_tools(text, tools, recent_user_texts(recent_messages))
             if (tool_hint := unavailable_hint(text, tools)) is not None:
                 verified_preferences += (tool_hint,)
             decided = await self._decide_tool(session_id, text, tools, recent_messages, privacy)
+            buffer_for_filter = self._companion.anti_sycophancy_active
+            buffered_chunks: list[str] = []
+
+            async def active_delta(value: str) -> None:
+                if buffer_for_filter:
+                    buffered_chunks.append(value)
+                else:
+                    await delta(value)
+
             with decided_tool_call(decided):
                 result = await self._core.respond(
                     session_id,
                     "siro",
                     text,
                     privacy=privacy,
-                    on_delta=delta,
+                    on_delta=active_delta,
                     on_motion=self._emit_motion,
                     verified_context=verified_preferences,
                     tools=tools,
@@ -1262,6 +1303,33 @@ class IntegratedCompanion:
                     if self._runtime_profile == "candidate"
                     else None,
                 )
+            if buffer_for_filter and result.state is TurnState.COMPLETED and not result.tool_calls:
+                check = self._companion.inspect_reply(result.text)
+                if check.should_rewrite:
+                    rewrite_budget = self._companion.check_llm_budget(
+                        lane="realtime",
+                        now=now.astimezone(self._touch_zone),
+                        is_proactive_or_background=False,
+                    )
+                    if rewrite_budget.allowed:
+                        rewrite_prompt = (
+                            f"{check.rewrite_instruction}\n\n"
+                            f"原句：{result.text}"  # noqa: RUF001
+                        )
+                        rewritten = await self._core.respond(
+                            session_id,
+                            "siro",
+                            rewrite_prompt,
+                            privacy=privacy,
+                            on_delta=None,
+                            verified_context=stance_or_affect,
+                        )
+                        if rewritten.state is TurnState.COMPLETED and rewritten.text.strip():
+                            result = replace(result, text=rewritten.text)
+                if result.text:
+                    await delta(result.text)
+            elif buffer_for_filter and buffered_chunks:
+                await delta("".join(buffered_chunks))
             if agent_run.run_id in self._terminated:
                 return
             if result.state is TurnState.COMPLETED and result.tool_calls:

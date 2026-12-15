@@ -1,0 +1,5 @@
+# ACE private lexicon (hard cap: 50 entries, default TTL: 30 days)
+version: 1
+max_entries: 50
+default_ttl_days: 30
+entries: []

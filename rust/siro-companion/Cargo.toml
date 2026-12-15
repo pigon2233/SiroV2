@@ -1,0 +1,27 @@
+[package]
+name = "siro-companion"
+version = "0.1.0"
+edition = "2024"
+license = "Proprietary"
+rust-version = "1.97"
+
+[lib]
+name = "siro_companion"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "siro-telemetry-report"
+path = "src/bin/siro_telemetry_report.rs"
+
+[features]
+default = []
+python = ["dep:pyo3"]
+extension-module = ["python", "pyo3/extension-module"]
+
+[dependencies]
+chrono = { version = "0.4.41", features = ["serde"] }
+pyo3 = { version = "0.25.1", optional = true, features = ["abi3-py312"] }
+regex = "1.11.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+serde_yaml_ng = "0.10.0"

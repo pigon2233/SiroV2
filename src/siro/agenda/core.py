@@ -14,6 +14,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from siro.agenda import feedback, initiative, producers, store
+from siro.companion.runtime import CompanionRuntime
 from siro.config import ProactivitySettings
 from siro.core.addressing import address_rule
 from siro.core.proactivity import ProactivityChoice, ProactivityContext, ProactivityRules
@@ -147,14 +148,28 @@ class Agenda:
         mark_told: Callable[[dict[str, Any]], None] | None = None,
         settings: ProactivitySettings | None = None,
         thinker: initiative.Initiative | None = None,
+        companion: CompanionRuntime | None = None,
+        user_state_provider: Callable[[datetime], str] | None = None,
     ) -> None:
         self.data = data
         self._say, self._ask, self._present, self._busy = say, ask, present, busy
         self._reminders, self._goals, self._notes = reminders, goals, notes
         self._mark_told = mark_told
         self._thinker = thinker
+        self._companion = companion or CompanionRuntime.from_env()
+        self._user_state_provider = user_state_provider
         self.settings = settings or settings_from_env()
         self._lock = asyncio.Lock()
+
+    def _current_user_state(self, now: datetime) -> str:
+        if self._user_state_provider is not None:
+            return self._user_state_provider(now)
+        busy = bool(self._busy and self._busy())
+        return self._companion.classify_user_state(
+            now,
+            idle_minutes=0 if busy else 5,
+            active_app_class="editor" if busy else None,
+        )
 
     # ---- producing -----------------------------------------------------------------------
     async def produce(self, now: datetime) -> list[dict[str, Any]]:
@@ -210,9 +225,26 @@ class Agenda:
         state = store.load(self.data)
         if any(i["status"] == "pending" and i["kind"] == initiative.KIND for i in state["items"]):
             return
-        busy = bool(self._busy and self._busy())
-        if not gate(self.settings, now, state["spoken"], busy=busy).should_speak:
-            return
+        if self._companion.heartbeat_guard_active:
+            budget = self._companion.check_llm_budget(
+                lane="background",
+                now=now,
+                is_proactive_or_background=True,
+            )
+            if not budget.allowed:
+                return
+        if self._companion.cooldown_gate_active or self._companion.rhythm_active:
+            decision = self._companion.check_proactive_gate(
+                now=now,
+                current_user_state=self._current_user_state(now),
+                topic_created_at=now,
+            )
+            if not decision.allowed:
+                return
+        else:
+            busy = bool(self._busy and self._busy())
+            if not gate(self.settings, now, state["spoken"], busy=busy).should_speak:
+                return
         try:
             item = await self._thinker.consider(now)
         except Exception:
@@ -226,6 +258,7 @@ class Agenda:
     async def tick(self, now: datetime | None = None, *, force: bool = False) -> dict[str, Any]:
         async with self._lock:
             now = now or datetime.now().astimezone()
+            self._companion.flush_ignored_if_expired(now)
             await self.produce(now)
             if not force:
                 if self._thinker is not None and self._thinker.paused(now):
@@ -235,18 +268,46 @@ class Agenda:
             item = pick(state["items"], now)
             if item is None:
                 return {"spoke": None, "reason": "nothing_due"}
+            user_state = self._current_user_state(now)
+            topic_created_at = datetime.fromisoformat(
+                str(item.get("created_at") or item.get("due_at") or now.isoformat())
+            )
             if not force:
                 if self._present is not None and not await self._present():
                     item = pick([i for i in state["items"] if i.get("anytime")], now)
                     if item is None:
                         return {"spoke": None, "reason": "owner_not_around"}
-                choice = gate(
-                    self.settings, now, state["spoken"], busy=bool(self._busy and self._busy())
-                )
-                if not choice.should_speak:
-                    return {"spoke": None, "reason": choice.reason}
+                if (
+                    self._companion.cooldown_gate_active
+                    or self._companion.rhythm_active
+                    or self._companion.heartbeat_guard_active
+                ):
+                    decision = self._companion.check_proactive_gate(
+                        now=now,
+                        current_user_state=user_state,
+                        topic_created_at=topic_created_at,
+                    )
+                    if not decision.allowed:
+                        return {"spoke": None, "reason": decision.reason}
+                else:
+                    choice = gate(
+                        self.settings,
+                        now,
+                        state["spoken"],
+                        busy=bool(self._busy and self._busy()),
+                    )
+                    if not choice.should_speak:
+                        return {"spoke": None, "reason": choice.reason}
             if self._say is None:
                 return {"spoke": None, "reason": "no_voice"}
+            if not force and self._companion.heartbeat_guard_active:
+                budget = self._companion.check_llm_budget(
+                    lane="background",
+                    now=now,
+                    is_proactive_or_background=True,
+                )
+                if not budget.allowed:
+                    return {"spoke": None, "reason": budget.reason}
             own = item["kind"] == initiative.KIND  # already worded by her; do not rephrase
             line = await self._say("" if own else build_prompt(item), fallback_line(item))
             if line is None:
@@ -263,6 +324,13 @@ class Agenda:
             if item["kind"] == "growth":
                 state["report"] = {"item_id": item["id"], "at": now.isoformat(), "ref": item["ref"]}
             store.save(self.data, state)
+            self._companion.record_proactive_opening(
+                event_id=str(item["id"]),
+                trigger_source=str(item["kind"]),
+                now=now,
+                topic_created_at=topic_created_at,
+                user_system_state=user_state,
+            )
             if own and self._thinker is not None:
                 self._thinker.said(line, now)
             if item["kind"] == "self_note" and self._mark_told is not None:
@@ -272,14 +340,18 @@ class Agenda:
     async def owner_said(self, text: str, now: datetime | None = None) -> dict[str, Any] | None:
         """Called for each owner message: pause/resume and reply tracking for her initiative,
         and feedback within 10 minutes after a growth report."""
+        ts = now or datetime.now().astimezone()
+        self._companion.record_user_message(
+            text=text,
+            now=ts,
+            user_system_state=self._current_user_state(ts),
+        )
         if self._thinker is not None:
-            self._thinker.owner_said(text, now or datetime.now().astimezone())
+            self._thinker.owner_said(text, ts)
         state = store.load(self.data)
         if not state["report"]:
             return None
-        result = await asyncio.to_thread(
-            feedback.handle, self.data, state, text, now or datetime.now().astimezone()
-        )
+        result = await asyncio.to_thread(feedback.handle, self.data, state, text, ts)
         if result is not None:
             store.save(self.data, state)
         return result

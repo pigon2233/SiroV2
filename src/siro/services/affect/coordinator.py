@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from siro.companion.flags import flags_from_env
 from siro.contracts.events import (
     ActionResultEvent,
     ActionResultPayload,
@@ -13,7 +15,17 @@ from siro.contracts.events import (
     Priority,
     Privacy,
 )
-from siro.core.affect import AffectResult, AffectSystem, OutcomeKind
+from siro.core.affect import (
+    AffectResult,
+    AffectState,
+    AffectSystem,
+    Appraisal,
+    CopingDecision,
+    CopingStrategy,
+    DriveState,
+    MoodState,
+    OutcomeKind,
+)
 from siro.core.outcomes import ActionOutcome
 from siro.core.relationships import RelationshipRepository
 from siro.persistence.affect import SQLiteAffectRepository
@@ -27,11 +39,14 @@ class AffectCoordinator:
         repository: SQLiteAffectRepository,
         relationships: RelationshipRepository,
         system: AffectSystem | None = None,
+        *,
+        core_stance_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self._store = store
         self._repository = repository
         self._relationships = relationships
         self._system = system or AffectSystem()
+        self._core_stance_enabled = core_stance_enabled or (lambda: flags_from_env().core_stance)
 
     async def ingest(
         self, event: ActionResultEvent | GoalTransitionEvent | MemoryCorrectedEvent
@@ -39,6 +54,15 @@ class AffectCoordinator:
         if event.session_id is None:
             raise ValueError("affect outcome events require a session")
         await self._store.record_event(event)
+        if self._core_stance_enabled():
+            return AffectResult(
+                state=AffectState("neutral", 0.0, 0.0, 0.0, "core_stance_active"),
+                emotions=(),
+                mood=MoodState(),
+                drives=DriveState(),
+                coping=CopingDecision(CopingStrategy.NONE, 0.0, "core_stance_active"),
+                appraisal=Appraisal(str(event.event_id)),
+            )
         previous = await self._repository.state("siro", event.session_id)
         mood, drives = await self._repository.dynamics("siro", event.session_id)
         if previous is not None:

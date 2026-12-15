@@ -1,0 +1,4 @@
+# SIRO Benign Agenda (max 2 active/pocketed entries)
+version: 1
+max_entries: 2
+items: []
