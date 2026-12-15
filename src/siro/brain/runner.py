@@ -44,7 +44,10 @@ LIMIT = re.compile(
     re.I,
 )
 _RESET_EPOCH = re.compile(r"\|\s*(\d{10})\b")
-_RESET_CLOCK = re.compile(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", re.I)
+_RESET_CLOCK = re.compile(
+    r"resets?\s+(?:at\s+)?(?:([A-Z][a-z]{2})[a-z]*\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?",
+    re.I,
+)
 _TASK_PREFIX = re.compile(r"^\[[^\]]*\]\s*(?:主人透過 SIRO 交辦[:：]\s*)?")
 _STREAM_LIMIT = 16 * 1024 * 1024
 BACKOFF = (15 * 60, 30 * 60, 60 * 60, 2 * 3600, 4 * 3600)
@@ -72,12 +75,21 @@ def parse_reset(text: str, now: datetime) -> float | None:
     if match := _RESET_EPOCH.search(text):
         return max(0.0, int(match.group(1)) - now.timestamp())
     if match := _RESET_CLOCK.search(text):
-        hour, minute, meridiem = int(match.group(1)), int(match.group(2) or 0), match.group(3)
+        month, day, hour_text, minute_text, meridiem = match.groups()
+        hour, minute = int(hour_text), int(minute_text or 0)
         if meridiem:
             hour = hour % 12 + (12 if meridiem.lower() == "pm" else 0)
         if hour > 23 or minute > 59:
             return None
         target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if month:  # "resets Dec 15, 5am": a weekly limit names the day
+            try:
+                target = target.replace(month=datetime.strptime(month, "%b").month, day=int(day))
+            except ValueError:
+                return None
+            if target < now - timedelta(days=1):
+                target = target.replace(year=now.year + 1)
+            return max(0.0, (target - now).total_seconds())
         if target <= now:
             target += timedelta(days=1)
         return (target - now).total_seconds()
