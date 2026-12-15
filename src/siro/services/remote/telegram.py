@@ -21,6 +21,8 @@ import logging
 import os
 import signal
 import time
+from datetime import datetime
+from pathlib import Path
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -29,6 +31,7 @@ import httpx
 import websockets
 
 from siro.core.addressing import owner_name
+from siro.services.remote import telegram_files
 
 LOGGER = logging.getLogger("siro.telegram")
 TELEGRAM_TEXT_LIMIT = 4096
@@ -246,6 +249,7 @@ class BotApi:
         self._client = client or httpx.AsyncClient(
             base_url=f"https://api.telegram.org/bot{token}", timeout=60
         )
+        self._file_base = f"https://api.telegram.org/file/bot{token}/"
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -267,6 +271,39 @@ class BotApi:
     async def send_message(self, chat_id: int, text: str) -> None:
         response = await self._client.post("/sendMessage", json={"chat_id": chat_id, "text": text})
         response.raise_for_status()
+
+
+    async def download_file(self, file_id: str, dest_dir: Path, stem: str) -> Path:
+        """Fetch a Telegram file into dest_dir (never logs the token-bearing URL)."""
+
+        response = await self._client.get("/getFile", params={"file_id": file_id})
+        response.raise_for_status()
+        remote = str(response.json()["result"]["file_path"])
+        data = await self._client.get(self._file_base + remote, timeout=120)
+        data.raise_for_status()
+        suffix = Path(remote).suffix
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        path = dest_dir / f"{stem}{suffix}"
+        path.write_bytes(data.content)
+        return path
+
+
+class BrainDescriber:
+    """Ask the background brain (Claude, loopback only) to open a saved file and summarise it."""
+
+    def __init__(self, port: int, timeout: float = 240.0) -> None:
+        self._url = f"http://127.0.0.1:{port}/v1/brain/task"
+        self._timeout = timeout
+
+    async def __call__(self, prompt: str) -> str:
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            response = await client.post(self._url, json={"task": prompt, "wait": True})
+        if response.status_code != 200:
+            raise GatewayError(f"brain task rejected: HTTP {response.status_code}")
+        data = response.json()
+        if data.get("kind") != "done":
+            raise GatewayError(f"brain did not finish: {data.get('kind')}")
+        return str(data.get("text", ""))
 
 
 class TelegramConflict(Exception):
@@ -310,7 +347,12 @@ class TelegramBridge:
         allowed_chat_ids: frozenset[int],
         *,
         reply_timeout: float = 180.0,
+        inbox_dir: Path | None = None,
+        describe: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
+        self.inbox_dir = inbox_dir
+        self.describe = describe
+        self._reading: set[asyncio.Task[None]] = set()
         self.api = api
         self.conversation = conversation
         self.allowed = allowed_chat_ids
@@ -327,6 +369,134 @@ class TelegramBridge:
             and not sender.get("is_bot", False)
         )
 
+    def _record(self, direction: str, **fields: Any) -> None:
+        """Append one line to <inbox>/log.jsonl; never raises, never stores the token."""
+
+        if self.inbox_dir is None:
+            return
+        entry = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "dir": direction}
+        entry.update(fields)
+        try:
+            self.inbox_dir.mkdir(parents=True, exist_ok=True)
+            with (self.inbox_dir / "log.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            LOGGER.warning("could not write the telegram log")
+
+    def _media_context(self, limit: int = 3000) -> str:
+        """Notes about files sent / summaries given since the last typed message.
+
+        Those never go through the chat turn, so the model would not remember them; the
+        next typed message carries them in front. Read from log.jsonl, so it survives
+        a bridge restart.
+        """
+
+        if self.inbox_dir is None:
+            return ""
+        try:
+            lines = (self.inbox_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()[-60:]
+        except OSError:
+            return ""
+        notes: list[str] = []
+        for raw in reversed(lines):
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if entry.get("dir") == "in" and entry.get("kind") == "text":
+                break
+            if entry.get("dir") == "in" and entry.get("saved"):
+                caption = entry.get("caption") or ""
+                notes.append(f"庫洛米傳了{entry.get('kind')}（{entry['saved']}）{caption}")
+            elif entry.get("dir") == "out" and entry.get("kind") == "file_summary":
+                notes.append(f"我（SIRO）看完後回覆：{str(entry.get('text'))[:1200]}")
+        if not notes:
+            return ""
+        body = "\n".join(reversed(notes))[:limit]
+        return f"[Telegram 前情，不是庫洛米打的字：\n{body}\n]\n\n"
+
+    async def _say(self, chat_id: int, text: str, *, kind: str = "reply") -> None:
+        try:
+            await self.api.send_message(chat_id, text)
+        except Exception as error:
+            self._record("out", kind=kind, text=text, ok=False, error=type(error).__name__)
+            raise
+        self._record("out", kind=kind, text=text, ok=True)
+
+    async def _handle_media(self, chat_id: int, message: Mapping[str, Any]) -> None:
+        """Save a photo/file/voice/video into the inbox and tell the owner where it went."""
+
+        kind = file_id = name = None
+        size = None
+        if message.get("photo"):
+            best = message["photo"][-1]
+            kind, file_id, size = "photo", best.get("file_id"), best.get("file_size")
+        else:
+            for key in ("document", "voice", "audio", "video", "video_note", "animation", "sticker"):
+                item = message.get(key)
+                if isinstance(item, dict):
+                    kind, file_id = key, item.get("file_id")
+                    name, size = item.get("file_name"), item.get("file_size")
+                    break
+        caption = message.get("caption") if isinstance(message.get("caption"), str) else None
+        if isinstance(size, int) and size > telegram_files.MAX_DOWNLOAD_BYTES:
+            self._record("in", kind=kind, name=name, size=size, caption=caption, saved=None, error="too large")
+            await self._say(
+                chat_id,
+                f"這個檔案有 {size // 2**20}MB，超過 {telegram_files.MAX_DOWNLOAD_BYTES // 2**20}MB 上限，我沒收。",
+                kind="notice",
+            )
+            return
+        if kind is None or not isinstance(file_id, str) or self.inbox_dir is None:
+            self._record("in", kind=kind or "unsupported", caption=caption, saved=None)
+            await self._say(chat_id, TEXT_ONLY, kind="notice")
+            return
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        stem = f"{stamp}-{kind}"
+        try:
+            path = await self.api.download_file(file_id, self.inbox_dir, stem)  # type: ignore[attr-defined]
+        except Exception as error:
+            self._record(
+                "in", kind=kind, name=name, size=size, caption=caption, saved=None,
+                error=type(error).__name__,
+            )
+            await self._say(
+                chat_id,
+                f"我收到你傳的{kind}了，但存檔失敗（{type(error).__name__}），可能是網路不穩，再傳一次看看。",
+                kind="notice",
+            )
+            return
+        self._record("in", kind=kind, name=name, size=size, caption=caption, saved=str(path))
+        note = f"收到了，{kind} 存在 {path}。"
+        if kind in ("voice", "audio", "video_note"):
+            note += "語音我暫時不能轉成文字，先幫你存起來。"
+        elif self.describe is None:
+            note += "我之後可以請背景大腦看。"
+        else:
+            note = "收到，我看一下（大概要半分鐘到一分鐘）。"
+        await self._say(chat_id, note, kind="notice")
+        if kind not in ("voice", "audio", "video_note") and self.describe is not None:
+            task = asyncio.create_task(self._read_saved(chat_id, path, caption or ""))
+            self._reading.add(task)
+            task.add_done_callback(self._reading.discard)
+
+    async def _read_saved(self, chat_id: int, path: Path, caption: str) -> None:
+        """Have the background brain open the saved file and answer with a summary."""
+
+        try:
+            item = await asyncio.to_thread(telegram_files.prepare, path)
+            if item.path is None:
+                text = f"{item.note}。檔案存在 {path}。"
+            else:
+                assert self.describe is not None
+                text = (await self.describe(telegram_files.brain_prompt(item, caption))).strip()
+                text = text or "我看了，但沒有得到內容。"
+        except Exception as error:
+            LOGGER.warning("reading a Telegram file failed: %s", type(error).__name__)
+            text = f"這個檔案我沒讀成功（{type(error).__name__}），檔案還在 {path}。"
+        for part in split_message(text):
+            await self._say(chat_id, part, kind="file_summary")
+
     async def handle_update(self, update: Mapping[str, Any]) -> None:
         message = update.get("message")
         if not isinstance(message, dict):
@@ -336,12 +506,15 @@ class TelegramBridge:
             return
         if not self.authorized(message):
             LOGGER.warning("refused a Telegram message from an unauthorised chat")
+            self._record("in", kind="refused")
             await self.api.send_message(chat_id, refusal())
             return
         text = message.get("text")
         if not isinstance(text, str) or not text.strip():
-            await self.api.send_message(chat_id, TEXT_ONLY)
+            await self._handle_media(chat_id, message)
             return
+        context = self._media_context()
+        self._record("in", kind="text", text=text.strip()[:32_768])
         command = text.strip().split()[0].split("@")[0].lower()
         if command in ("/start", "/help"):
             await self.api.send_message(chat_id, HELP)
@@ -357,21 +530,26 @@ class TelegramBridge:
         async with self._lock:
             try:
                 reply = await self.conversation.ask(
-                    f"telegram-{chat_id}", text.strip()[:32_768], self.reply_timeout
+                    f"telegram-{chat_id}",
+                    (context + text.strip())[:32_768],
+                    self.reply_timeout,
                 )
             except Exception as error:
                 LOGGER.warning("gateway turn failed: %s", type(error).__name__)
-                await self.api.send_message(chat_id, BUSY_FAILURE)
+                self._record("error", stage="gateway turn", error=type(error).__name__)
+                await self._say(chat_id, BUSY_FAILURE, kind="failure")
                 return
+        if reply.state not in (None, "completed") or reply.error:
+            self._record("error", stage="reply", state=reply.state, error=reply.error)
         for notice in reply.notices:
-            await self.api.send_message(chat_id, notice)
+            await self._say(chat_id, notice, kind="notice")
         parts = split_message(reply.text)
         if reply.state == "timeout":
             parts.append(TIMEOUT_NOTICE)
         elif not parts and reply.state not in (None, "completed"):
             parts.append(BUSY_FAILURE)
         for part in parts:
-            await self.api.send_message(chat_id, part)
+            await self._say(chat_id, part)
 
     async def run(self, stop: asyncio.Event, *, poll_timeout: int = 30) -> None:
         offset: int | None = None
@@ -407,7 +585,14 @@ async def serve(config: TelegramConfig) -> None:
     api = BotApi(config.token)
     conversation = GatewayConversation(f"http://127.0.0.1:{config.gateway_port}")
     bridge = TelegramBridge(
-        api, conversation, config.allowed_chat_ids, reply_timeout=config.reply_timeout_seconds
+        api,
+        conversation,
+        config.allowed_chat_ids,
+        reply_timeout=config.reply_timeout_seconds,
+        describe=BrainDescriber(config.gateway_port),
+        inbox_dir=Path(
+            os.environ.get("SIRO_TELEGRAM_INBOX_DIR", "/home/siro/siro/brain/inbox/telegram")
+        ),
     )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

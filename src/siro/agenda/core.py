@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -29,7 +30,15 @@ STALE_AFTER = timedelta(days=3)
 MAX_LINE = 90
 TICK_SECONDS = 180
 DEFAULT_QUIET = "23:00-06:00"
-DAILY_LIMIT = 4
+DAILY_LIMIT = 100  # no daily cap on speaking (owner, 2026-12-12); quiet hours + cooldown still apply
+STATE_NOW = Path("/home/siro/siro/brain/state/now.json")
+
+
+def read_miss() -> float:
+    try:
+        return float(json.loads(STATE_NOW.read_text())["values"]["miss"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0
 
 Say = Callable[[str, str | None], Awaitable[str | None]]
 Ask = Callable[[str], Awaitable[str | None]]
@@ -246,7 +255,7 @@ class Agenda:
             if not gate(self.settings, now, state["spoken"], busy=busy).should_speak:
                 return
         try:
-            item = await self._thinker.consider(now)
+            item = await self._thinker.consider(now, miss=read_miss())
         except Exception:
             log.exception("initiative failed")
             return

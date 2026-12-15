@@ -177,6 +177,9 @@ def test_cooldown_backoff_without_reset_time(tmp_path: Path) -> None:
     assert brain.cooldown_until - time.time() > 29 * 60
     now = datetime(2026, 12, 1, 10, 0).astimezone()
     assert parse_reset("limit reached, resets 3pm", now) == 5 * 3600
+    # weekly limit names the date: wait until that day, not a blind 15-minute probe
+    dated = parse_reset("You've hit your weekly limit · resets Dec 15, 5am (Asia/Taipei)", now)
+    assert dated is not None and dated > 24 * 3600 or dated == 0.0
 
 
 @pytest.mark.asyncio
