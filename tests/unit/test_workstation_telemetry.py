@@ -200,3 +200,21 @@ def test_workstation_route_is_loopback_only_and_read_only(tmp_path: Path) -> Non
     assert {"events", "active", "brains", "processes", "system", "queue"} <= set(body)
     remote = TestClient(app, client=("10.0.0.5", 5000))
     assert remote.get("/v1/brain/workstation").status_code == 403
+
+
+def test_companion_view_is_loopback_only_and_reads_telemetry_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs/telemetry.jsonl").write_text(
+        json.dumps({"spoken_at": "2026-12-15T10:00:00", "trigger_source": "x", "outcome": "replied"})
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    app = FastAPI()
+    app.include_router(brain_service.build_router(None))
+    body = TestClient(app).get("/v1/brain/companion").json()
+    assert set(body["flags"]) >= {"heartbeat_guard", "rhythm", "telemetry"}
+    assert body["telemetry"][0]["outcome"] == "replied"
+    assert TestClient(app, client=("10.0.0.5", 5000)).get("/v1/brain/companion").status_code == 403

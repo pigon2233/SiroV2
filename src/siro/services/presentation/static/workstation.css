@@ -336,3 +336,5 @@ body.siro-kiosk #companion {
 .ws-mood-track i { display: block; height: 100%; width: 0; background: var(--ws-cyan); }
 .ws-mood-number { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
 .ws-mood-why { margin-top: 6px; color: var(--ws-cyan-dim); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.ws-comp > summary { cursor: pointer; list-style: none; }
+.ws-comp:not([open]) { padding-bottom: 0; }

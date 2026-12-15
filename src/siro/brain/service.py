@@ -277,6 +277,54 @@ class TaskBody(BaseModel):
     wait: bool = False
 
 
+def _companion_view() -> dict[str, object]:
+    """Flags, guard limits and the tail of the proactive-opening telemetry; cheap file reads."""
+    import json
+
+    from siro.companion.flags import flags_from_env
+
+    flags = flags_from_env()
+    view: dict[str, object] = {
+        "flags": {
+            "core_stance": flags.core_stance,
+            "heartbeat_guard": flags.heartbeat_guard,
+            "cooldown_gate": flags.cooldown_gate,
+            "rhythm": flags.rhythm,
+            "anti_sycophancy": flags.anti_sycophancy,
+            "fep": flags.fep,
+            "telemetry": flags.telemetry,
+        },
+        "limits": {},
+        "telemetry": [],
+    }
+    try:
+        import yaml
+
+        config = yaml.safe_load((Path.cwd() / "config/companion.yaml").read_text("utf-8")) or {}
+        guard = config.get("heartbeat_guard") or {}
+        view["limits"] = {
+            "daily_call_limit": guard.get("daily_call_limit"),
+            "realtime_ratio": guard.get("realtime_ratio"),
+            "quiet": f"{guard.get('quiet_start')}-{guard.get('quiet_end')}",
+        }
+    except Exception:  # noqa: BLE001 - display only
+        log.debug("companion config unreadable", exc_info=True)
+    try:
+        path = Path.cwd() / "logs/telemetry.jsonl"
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 8192))
+            lines = handle.read().decode("utf-8", "replace").splitlines()[-10:]
+        rows = []
+        for line in lines:
+            with contextlib.suppress(ValueError):
+                rows.append(json.loads(line))
+        view["telemetry"] = rows
+    except OSError:
+        pass
+    return view
+
+
 def build_router(service: BrainService | None) -> APIRouter:
     router = APIRouter(prefix="/v1/brain")
 
@@ -290,6 +338,12 @@ def build_router(service: BrainService | None) -> APIRouter:
         if service is None:
             return {"enabled": False, "available": False, "cooldown_until": None, "last_run": None}
         return service.status()
+
+    @router.get("/companion")
+    async def companion(request: Request) -> dict[str, object]:
+        """Read-only view of the SIRO 2.1 companion core for the dashboard (no model call)."""
+        local(request)
+        return await asyncio.to_thread(_companion_view)
 
     @router.get("/workstation")
     async def workstation(request: Request, after: int = 0) -> dict[str, object]:

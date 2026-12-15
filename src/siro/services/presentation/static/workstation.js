@@ -72,24 +72,11 @@
     return { body, note };
   };
 
-  const mood = box(left, "SIRO 現在的狀態");
+  const mood = box(left, "狀態總覽");
   const doing = el("div", "ws-doing", "讀取中…");
-  mood.body.append(doing);
-  const bars = [["energy", "精神"], ["boredom", "無聊"], ["curiosity", "好奇"], ["miss", "想他"]].map(([key, label]) => {
-    const row = el("div", "ws-mood");
-    const track = el("span", "ws-mood-track");
-    const fill = el("i");
-    track.append(fill);
-    const number = el("span", "ws-mood-number", "--");
-    row.append(el("span", "", label), track, number);
-    mood.body.append(row);
-    return (values) => {
-      const known = Number.isFinite(values?.[key]);
-      const value = known ? Math.max(0, Math.min(100, Math.round(values[key]))) : 0;
-      fill.style.width = `${value}%`;
-      number.textContent = known ? String(value) : "--";
-    };
-  });
+  const overview = el("div", "ws-mood-why", "");
+  mood.body.append(doing, overview);
+  const bars = []; // the four invented state numbers are gone; only real data is shown
   const why = el("div", "ws-mood-why");
   mood.body.append(why);
 
@@ -282,6 +269,56 @@
     }
   };
   setInterval(pollMood, 15000);
+  const hhmm = (iso) => new Date(iso).toTimeString().slice(0, 5);
+  const pollStatus = async () => {
+    if (document.hidden || root.hidden) return;
+    try {
+      const response = await fetch("/v1/brain/status", { cache: "no-store" });
+      if (!response.ok) throw new Error(String(response.status));
+      const d = await response.json();
+      let usage = "用量可用";
+      if (d.cooldown_until) {
+        const mins = Math.max(0, Math.round((new Date(d.cooldown_until) - Date.now()) / 60000));
+        usage = `用量冷卻到 ${hhmm(d.cooldown_until)}（還 ${mins} 分）`;
+      } else if (!d.available) usage = "主腦目前不可用";
+      const tasks = (d.tasks || []).length;
+      const text = `主腦${d.busy ? "忙" : "閒"}｜${usage}｜路由 ${d.chat_route || "?"}｜${d.model || ""}｜背景任務 ${tasks}`;
+      if (changed("overview", text)) overview.textContent = text;
+    } catch {
+      overview.textContent = "讀不到主腦狀態";
+    }
+  };
+  setInterval(pollStatus, 10000);
+
+  // Companion core (collapsed by default; only fetched while open).
+  const comp = el("details", "ws-box ws-comp");
+  comp.append(el("summary", "ws-title", "陪伴核心（點開看）"));
+  const compBody = el("div", "ws-mood-why");
+  comp.append(compBody);
+  right.append(comp);
+  const pollComp = async () => {
+    if (!comp.open || document.hidden || root.hidden) return;
+    try {
+      const response = await fetch("/v1/brain/companion", { cache: "no-store" });
+      if (!response.ok) throw new Error(String(response.status));
+      const d = await response.json();
+      const on = Object.entries(d.flags || {}).map(([k, v]) => `${v ? "●" : "○"}${k}`).join(" ");
+      const lim = d.limits || {};
+      const rows = (d.telemetry || []).slice(-5).reverse().map((r) =>
+        `${String(r.spoken_at || r.at || "").slice(11, 16)} ${r.trigger_source || ""} → ${r.outcome || ""}`);
+      compBody.textContent = [
+        on,
+        lim.daily_call_limit ? `每日呼叫上限 ${lim.daily_call_limit}｜安靜時段 ${lim.quiet}` : "",
+        rows.length ? "主動開口：" + rows.join("；") : "還沒有主動開口紀錄",
+      ].filter(Boolean).join("\n");
+      compBody.style.whiteSpace = "pre-line";
+    } catch {
+      compBody.textContent = "讀不到陪伴核心狀態";
+    }
+  };
+  comp.addEventListener("toggle", pollComp);
+  setInterval(pollComp, 30000);
+
 
   // ---- loop ----
   let timer = 0;
@@ -336,4 +373,5 @@
   document.body.prepend(root);
   schedule();
   pollMood();
+  pollStatus();
 })();
