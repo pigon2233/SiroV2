@@ -3,10 +3,13 @@ use crate::audio::NativeAudio;
 use crate::vrm::VrmRenderer;
 use crate::vrma::MENU_GESTURES;
 use egui::{Color32, CornerRadius, Frame, Pos2, Rect, RichText, Stroke, Vec2};
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+
+const SNOOZE_SECONDS: u64 = 3 * 3600;
 
 const GLASS_BG: Color32 = Color32::from_rgba_premultiplied(8, 13, 22, 198);
 const GLASS_SUBTLE: Color32 = Color32::from_rgba_premultiplied(11, 18, 30, 170);
@@ -27,12 +30,54 @@ pub struct SiroOsApp {
     started_at: Instant,
     input: String,
     question_draft: String,
-    snoozed_questions: HashSet<String>,
+    snoozed_questions: HashMap<String, u64>,
+    cached_state: ShellState,
+    cached_version: u64,
     show_hud: bool,
     show_chat_history: bool,
     show_companion_core: bool,
     show_gesture_menu: bool,
     last_pointer_pos: Option<Pos2>,
+}
+
+fn snooze_file_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("siro-os/snooze.json");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/state/siro-os/snooze.json");
+    }
+    std::env::temp_dir().join("siro-os-snooze.json")
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_snoozes() -> HashMap<String, u64> {
+    let path = snooze_file_path();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut map: HashMap<String, u64> = serde_json::from_str(&raw).unwrap_or_default();
+    let now = now_epoch();
+    map.retain(|_, &mut until| until > now);
+    map
+}
+
+fn save_snoozes(map: &HashMap<String, u64>) {
+    let path = snooze_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 impl SiroOsApp {
@@ -52,7 +97,9 @@ impl SiroOsApp {
             started_at: Instant::now(),
             input: String::new(),
             question_draft: String::new(),
-            snoozed_questions: HashSet::new(),
+            snoozed_questions: load_snoozes(),
+            cached_state: ShellState::default(),
+            cached_version: 0,
             show_hud: true,
             show_chat_history: false,
             show_companion_core: false,
@@ -68,11 +115,17 @@ impl SiroOsApp {
 
 impl eframe::App for SiroOsApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        let (snap, spoken_cue) = {
+        // Only clone ShellState when its version changed (zero per-frame deep clones while idle!)
+        let spoken_cue = {
             let mut guard = self.state.lock().unwrap();
             let cue = guard.last_spoken_for_gesture.take();
-            (guard.clone(), cue)
+            if guard.version != self.cached_version {
+                self.cached_state = guard.clone();
+                self.cached_version = guard.version;
+            }
+            cue
         };
+        let snap = self.cached_state.clone();
         let elapsed = self.started_at.elapsed().as_secs_f32();
         if let Some(vrm) = self.vrm.as_mut() {
             vrm.set_emotion(&snap.emotion_name, snap.emotion_intensity);
@@ -86,8 +139,18 @@ impl eframe::App for SiroOsApp {
             self.show_hud = !self.show_hud;
         }
 
-        // Smooth 30 FPS VRM animation on AMD iGPU (~33ms) — low power, silky breathing
-        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        // Adaptive FPS: 30 fps when speaking/busy/tracking cursor, 12 fps (~83ms) when calm idle
+        let cursor_active = self
+            .vrm
+            .as_ref()
+            .is_some_and(|v| v.is_cursor_active(elapsed));
+        let active_motion = snap.is_streaming
+            || snap.brain.busy
+            || self.audio.is_playing()
+            || cursor_active
+            || snap.avatar.pose != "idle";
+        let frame_ms = if active_motion { 33 } else { 83 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(frame_ms));
 
         // ---- 1. FULL-SCREEN 3D VRM STAGE (ALWAYS THE HERO OF SIRO OS) ------------------
         egui::CentralPanel::default()
@@ -226,14 +289,13 @@ impl eframe::App for SiroOsApp {
                             if ui.small_button("終端").clicked() {
                                 self.send_cmd(UiCommand::OsCommand {
                                     action: "launch".to_string(),
-                                    target: "x-terminal-emulator".to_string(),
+                                    target: "terminal".to_string(),
                                 });
                             }
                             if ui.small_button("瀏覽器").clicked() {
                                 self.send_cmd(UiCommand::OsCommand {
                                     action: "launch".to_string(),
-                                    target: "google-chrome --ozone-platform=wayland --enable-wayland-ime"
-                                        .to_string(),
+                                    target: "browser".to_string(),
                                 });
                             }
 
@@ -509,9 +571,31 @@ impl eframe::App for SiroOsApp {
                                 ui.label(RichText::new(format!("⚠ {err}")).color(ACCENT_ROSE).size(11.5));
                             }
                             ui.horizontal(|ui| {
-                                let mic_lbl = if snap.is_recording { "⏹ 停止" } else { "🎤 說話" };
+                                let auto_lbl = if snap.auto_stt_enabled {
+                                    "🎙 自動"
+                                } else {
+                                    "🎙 手動"
+                                };
+                                let auto_color = if snap.auto_stt_enabled && snap.microphone_allowed
+                                {
+                                    ACCENT_EMERALD
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                if ui
+                                    .button(RichText::new(auto_lbl).color(auto_color))
+                                    .on_hover_text("切換免手動自動收音（VAD）")
+                                    .clicked()
+                                {
+                                    self.send_cmd(UiCommand::ToggleAutoStt);
+                                }
+                                let mic_lbl = if snap.is_recording { "⏹" } else { "🎤" };
                                 let mic_color = if snap.is_recording { ACCENT_ROSE } else { ACCENT_CYAN };
-                                if ui.button(RichText::new(mic_lbl).color(mic_color)).clicked() {
+                                if ui
+                                    .button(RichText::new(mic_lbl).color(mic_color))
+                                    .on_hover_text("手動按一下錄音／再按送出")
+                                    .clicked()
+                                {
                                     self.send_cmd(UiCommand::ToggleMic);
                                 }
                                 let spk_lbl = if snap.voice_enabled { "🔊" } else { "🔇" };
@@ -527,7 +611,7 @@ impl eframe::App for SiroOsApp {
 
                                 let edit = egui::TextEdit::singleline(&mut self.input)
                                     .hint_text("對 SIRO 說話、下系統指令，或 Enter 送出…")
-                                    .desired_width((bar_w - 268.0).max(150.0));
+                                    .desired_width((bar_w - 300.0).max(140.0));
                                 let resp = ui.add(edit);
                                 let enter =
                                     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -561,10 +645,19 @@ impl eframe::App for SiroOsApp {
         }
 
         // ---- 6. NON-FOCUS-STEALING PROJECTION CARDS (questions.md + SIRO pushes) -------
+        let now_sec = now_epoch();
         let pending_q = snap
             .questions
             .iter()
-            .find(|q| !q.answered && !self.snoozed_questions.contains(&q.id))
+            .find(|q| {
+                !q.answered
+                    && self
+                        .snoozed_questions
+                        .get(&q.id)
+                        .copied()
+                        .unwrap_or(0)
+                        <= now_sec
+            })
             .cloned();
 
         if let Some(q) = pending_q {
@@ -592,7 +685,9 @@ impl eframe::App for SiroOsApp {
                             });
                         }
                         if ui.button("稍後").clicked() {
-                            self.snoozed_questions.insert(q.id.clone());
+                            self.snoozed_questions
+                                .insert(q.id.clone(), now_epoch() + SNOOZE_SECONDS);
+                            save_snoozes(&self.snoozed_questions);
                         }
                         if ui.button("略過").clicked() {
                             self.send_cmd(UiCommand::AnswerQuestion {

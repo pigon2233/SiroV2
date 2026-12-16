@@ -17,4 +17,8 @@ if [[ ! -x "$bin" ]]; then
   (cd "$project_root" && "$cargo_cmd" build --release --locked -p siro-deploy)
 fi
 
+if [[ -z "${SIRO_DEPLOY_REPO:-}" && -d /srv/siro.git ]]; then
+  export SIRO_DEPLOY_REPO=/srv/siro.git
+fi
+
 exec "$bin" deploy "$@"

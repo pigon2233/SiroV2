@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use siro_deploy::{
     Layout, http_health_ready, latest_backup, perform_rollback, preserve_model_assets, run_cmd,
-    smoke_test_release, switch_with_auto_rollback, validate_tag, wait_health_ready,
+    smoke_test_release, switch_with_auto_rollback, validate_tag, verify_tag_in_repo,
+    wait_health_ready,
     write_auto_update_units,
 };
 
@@ -218,8 +219,13 @@ fn cmd_deploy(args: &[String]) -> Result<(), String> {
     validate_tag(tag)?;
 
     let mut base = default_base();
-    let mut repo = env::var("SIRO_DEPLOY_REPO")
-        .unwrap_or_else(|_| "https://github.com/pigon2233/SiroV2.git".to_string());
+    let mut repo = env::var("SIRO_DEPLOY_REPO").unwrap_or_else(|_| {
+        if Path::new("/srv/siro.git").exists() {
+            "/srv/siro.git".to_string()
+        } else {
+            "https://github.com/pigon2233/SiroV2.git".to_string()
+        }
+    });
     let mut port: u16 = 8000;
     let mut smoke_port: u16 = 18765;
     let mut use_systemd = true;
@@ -267,6 +273,7 @@ fn cmd_deploy(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed to prepare layout dirs: {e}"))?;
 
     let target_release = layout.release_dir(tag);
+    verify_tag_in_repo(&repo, tag)?;
     println!("Deploying tag '{tag}' -> {}", target_release.display());
     checkout_tag(&repo, tag, &target_release)?;
     match preserve_model_assets(&layout, &target_release) {

@@ -50,7 +50,6 @@ fn locate_vrm_model() -> Option<PathBuf> {
     let candidates = [
         PathBuf::from("config/body-assets/siro-vrm/model.vrm"),
         PathBuf::from("/home/siro/siro/current/config/body-assets/siro-vrm/model.vrm"),
-        PathBuf::from("/home/jasonliao/文件/Siro/SiroV2/config/body-assets/siro-vrm/model.vrm"),
     ];
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -65,7 +64,6 @@ fn locate_motions_dir() -> Option<PathBuf> {
     let candidates = [
         PathBuf::from("models/vrm-renderer/motions"),
         PathBuf::from("/home/siro/siro/current/models/vrm-renderer/motions"),
-        PathBuf::from("/home/jasonliao/文件/Siro/SiroV2/models/vrm-renderer/motions"),
     ];
     candidates.into_iter().find(|p| p.is_dir())
 }

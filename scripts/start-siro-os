@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Launch SIRO OS (pure Rust siro-os-shell on Sway) for the `siro` account.
-# Keeps NVIDIA RTX 3050 free for GPT-SoVITS voice inference by preferring the AMD iGPU.
+# Includes log rotation, exponential crash backoff, and automatic fallback to start-kiosk
+# if siro-os-shell crashes 3 times within 5 minutes.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -8,6 +9,17 @@ repo_root="$(cd "$script_dir/.." && pwd)"
 port="${SIRO_GATEWAY_PORT:-8000}"
 shell_bin="${SIRO_OS_SHELL_BIN:-$repo_root/rust/siro-os/target/release/siro-os-shell}"
 sway_template="$repo_root/config/siro-os/sway-siro-os.conf"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/siro-os"
+mkdir -p "$state_dir"
+log_file="$state_dir/shell.log"
+fallback_flag="$state_dir/fallback-to-kiosk"
+
+# If previous session tripped the crash-fallback flag, fall back to start-kiosk safely
+if [[ -f "$fallback_flag" && -x "$script_dir/start-kiosk" ]]; then
+  echo "$(date -Iseconds) fallback flag present; launching start-kiosk" >> "$log_file"
+  rm -f "$fallback_flag"
+  exec "$script_dir/start-kiosk"
+fi
 
 # Prefer AMD iGPU for Sway & wgpu so RTX 3050 stays dedicated to voice/inference
 if [[ -z "${WLR_DRM_DEVICES:-}" ]]; then
@@ -43,12 +55,47 @@ export SIRO_GATEWAY_URL="http://127.0.0.1:${port}"
 export SIRO_VRM_PATH="${SIRO_VRM_PATH:-$repo_root/config/body-assets/siro-vrm/model.vrm}"
 export SIRO_VRM_MOTIONS_DIR="${SIRO_VRM_MOTIONS_DIR:-$repo_root/models/vrm-renderer/motions}"
 
+# Supervisor loop script with exponential backoff & 3-crash fallback to start-kiosk
+runner="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/siro-os-runner.XXXXXX")"
+cat >"$runner" <<EOF
+#!/usr/bin/env bash
+crashes=0
+window_start=\$(date +%s)
+backoff=1
+while true; do
+  echo "\$(date -Iseconds) starting siro-os-shell" >> "$log_file"
+  "$shell_bin" >> "$log_file" 2>&1 || true
+  now=\$(date +%s)
+  if (( now - window_start > 300 )); then
+    crashes=0
+    window_start=\$now
+    backoff=1
+  fi
+  crashes=\$((crashes + 1))
+  echo "\$(date -Iseconds) siro-os-shell exited (crash #\$crashes in 5m window)" >> "$log_file"
+  if (( crashes >= 3 )); then
+    echo "\$(date -Iseconds) 3 crashes in 5m -> tripping fallback to start-kiosk" >> "$log_file"
+    touch "$fallback_flag"
+    swaymsg exit >/dev/null 2>&1 || true
+    exit 1
+  fi
+  sleep "\$backoff"
+  backoff=\$(( backoff < 8 ? backoff * 2 : 8 ))
+done
+EOF
+chmod +x "$runner"
+
 conf="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/siro-os-sway.XXXXXX")"
 {
   cat "$sway_template"
   printf '\nexec fcitx5 -d --replace\n'
-  printf 'exec sh -c '\''while true; do %q; sleep 1; done'\''\n' "$shell_bin"
+  printf 'exec %q\n' "$runner"
 } >"$conf"
 
-trap 'rm -f "$conf"' EXIT
-exec sway --unsupported-gpu -c "$conf"
+trap 'rm -f "$conf" "$runner"' EXIT
+sway --unsupported-gpu -c "$conf" || {
+  if [[ -x "$script_dir/start-kiosk" ]]; then
+    exec "$script_dir/start-kiosk"
+  fi
+  exit 1
+}

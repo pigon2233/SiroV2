@@ -21,10 +21,10 @@ import logging
 import os
 import signal
 import time
-from datetime import datetime
-from pathlib import Path
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
@@ -432,7 +432,16 @@ class TelegramBridge:
             best = message["photo"][-1]
             kind, file_id, size = "photo", best.get("file_id"), best.get("file_size")
         else:
-            for key in ("document", "voice", "audio", "video", "video_note", "animation", "sticker"):
+            media_keys = (
+                "document",
+                "voice",
+                "audio",
+                "video",
+                "video_note",
+                "animation",
+                "sticker",
+            )
+            for key in media_keys:
                 item = message.get(key)
                 if isinstance(item, dict):
                     kind, file_id = key, item.get("file_id")
@@ -440,10 +449,19 @@ class TelegramBridge:
                     break
         caption = message.get("caption") if isinstance(message.get("caption"), str) else None
         if isinstance(size, int) and size > telegram_files.MAX_DOWNLOAD_BYTES:
-            self._record("in", kind=kind, name=name, size=size, caption=caption, saved=None, error="too large")
+            self._record(
+                "in",
+                kind=kind,
+                name=name,
+                size=size,
+                caption=caption,
+                saved=None,
+                error="too large",
+            )
+            max_mb = telegram_files.MAX_DOWNLOAD_BYTES // 2**20
             await self._say(
                 chat_id,
-                f"這個檔案有 {size // 2**20}MB，超過 {telegram_files.MAX_DOWNLOAD_BYTES // 2**20}MB 上限，我沒收。",
+                f"這個檔案有 {size // 2**20}MB，超過 {max_mb}MB 上限，我沒收。",
                 kind="notice",
             )
             return

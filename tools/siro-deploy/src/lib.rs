@@ -109,6 +109,27 @@ pub fn validate_tag(tag: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Verify that `tag` actually exists in `repo` (e.g. `/srv/siro.git`) before deploying,
+/// so no untracked or unrecorded release tag can ever go live.
+pub fn verify_tag_in_repo(repo: &str, tag: &str) -> Result<(), String> {
+    validate_tag(tag)?;
+    let out = Command::new("git")
+        .args(["ls-remote", "--tags", "--refs", repo, &format!("refs/tags/{tag}")])
+        .output()
+        .map_err(|e| format!("failed to run git ls-remote against '{repo}': {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("git ls-remote failed for '{repo}': {stderr}"));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if stdout.trim().is_empty() {
+        return Err(format!(
+            "refusing to deploy tag '{tag}': tag does not exist in '{repo}'"
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically point `link` at `target` by creating a sibling temp symlink and renaming it.
 pub fn atomic_switch_symlink(link: &Path, target: &Path) -> io::Result<()> {
     let parent = link
@@ -611,5 +632,27 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&layout.base);
+    }
+
+    #[test]
+    fn verify_tag_in_repo_accepts_existing_tag_and_rejects_missing_tag() {
+        let base = temp_layout("verify-tag").base;
+        let repo = base.join("origin.git");
+        let work = base.join("work");
+        fs::create_dir_all(&work).unwrap();
+        assert!(Command::new("git").args(["init", "--bare", repo.to_str().unwrap()]).status().unwrap().success());
+        assert!(Command::new("git").args(["init"]).current_dir(&work).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.email", "t@t"]).current_dir(&work).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.name", "t"]).current_dir(&work).status().unwrap().success());
+        fs::write(work.join("README"), "hi").unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(&work).status().unwrap().success());
+        assert!(Command::new("git").args(["commit", "-m", "init"]).current_dir(&work).status().unwrap().success());
+        assert!(Command::new("git").args(["tag", "v0.1.99-laptop"]).current_dir(&work).status().unwrap().success());
+        assert!(Command::new("git").args(["push", repo.to_str().unwrap(), "HEAD:refs/heads/main", "refs/tags/v0.1.99-laptop"]).current_dir(&work).status().unwrap().success());
+
+        assert!(verify_tag_in_repo(repo.to_str().unwrap(), "v0.1.99-laptop").is_ok());
+        assert!(verify_tag_in_repo(repo.to_str().unwrap(), "v0.1.404-laptop").is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

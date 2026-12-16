@@ -244,7 +244,8 @@ def test_files_are_read_summarised_and_limited(tmp_path):
             path = dest_dir / f"{stem}.{file_id}"
             if file_id == "docx":
                 with zipfile.ZipFile(path, "w") as z:
-                    z.writestr("word/document.xml", "<d xmlns:w='x'><w:p><w:t>第二段文字</w:t></w:p></d>")
+                    xml = "<d xmlns:w='x'><w:p><w:t>第二段文字</w:t></w:p></d>"
+                    z.writestr("word/document.xml", xml)
             else:
                 path.write_bytes(b"a,b\n1,2\n")
             return path
@@ -257,8 +258,13 @@ def test_files_are_read_summarised_and_limited(tmp_path):
         bridge = TelegramBridge(Api(), None, frozenset({7}), inbox_dir=tmp_path, describe=describe)  # type: ignore[arg-type]
 
         def doc(file_id, name, size=10):
-            return {"message": {"chat": {"id": 7, "type": "private"}, "from": {"id": 7},
-                                "document": {"file_id": file_id, "file_name": name, "file_size": size}}}
+            return {
+                "message": {
+                    "chat": {"id": 7, "type": "private"},
+                    "from": {"id": 7},
+                    "document": {"file_id": file_id, "file_name": name, "file_size": size},
+                }
+            }
 
         for update in (doc("csv", "a.csv"), doc("docx", "b.docx"), doc("mp4", "c.mp4"),
                        doc("big", "d.pdf", telegram_files.MAX_DOWNLOAD_BYTES + 1)):
@@ -270,7 +276,8 @@ def test_files_are_read_summarised_and_limited(tmp_path):
     assert sent.count("摘要：很簡單") == 2  # csv and docx; mp4 is unsupported
     assert any("超過" in text and "上限" in text for text in sent)
     assert any("不認得" in text or "還不會讀" in text for text in sent)
-    assert len(prompts) == 2 and "第二段文字" not in prompts[1]  # the brain gets a path, not the content
+    # the brain gets a path, not the content
+    assert len(prompts) == 2 and "第二段文字" not in prompts[1]
     assert list(tmp_path.glob("*.extracted.txt"))
 
 

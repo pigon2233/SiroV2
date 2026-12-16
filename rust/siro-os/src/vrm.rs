@@ -297,7 +297,7 @@ impl VrmRenderer {
             ],
         });
 
-        // Upload textures
+        // Upload textures (downsample textures > 1024px to save GPU/RAM footprint)
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("vrm_sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -310,8 +310,8 @@ impl VrmRenderer {
         let fallback_view = upload_rgba_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
         let mut gpu_image_views: Vec<wgpu::TextureView> = Vec::with_capacity(images.len());
         for img in &images {
-            let rgba = image_data_to_rgba8(img);
-            gpu_image_views.push(upload_rgba_texture(device, queue, img.width, img.height, &rgba));
+            let (tw, th, rgba) = image_data_to_capped_rgba8(img, 1024);
+            gpu_image_views.push(upload_rgba_texture(device, queue, tw, th, &rgba));
         }
 
         // Materials
@@ -530,6 +530,10 @@ impl VrmRenderer {
 
     pub fn set_emotion(&mut self, emotion: &str, intensity: f32) {
         self.motions.set_emotion(emotion, intensity);
+    }
+
+    pub fn is_cursor_active(&self, now: f32) -> bool {
+        (now - self.look_last_active) <= 4.0
     }
 
     /// Updates cursor look-at target from normalized pointer coordinates relative to the stage
@@ -987,6 +991,22 @@ fn compute_world_mat(
     out[idx] = w;
     done[idx] = true;
     w
+}
+
+fn image_data_to_capped_rgba8(img: &gltf::image::Data, max_dim: u32) -> (u32, u32, Vec<u8>) {
+    let raw = image_data_to_rgba8(img);
+    if img.width <= max_dim && img.height <= max_dim {
+        return (img.width, img.height, raw);
+    }
+    let scale = (max_dim as f32 / img.width.max(img.height) as f32).min(1.0);
+    let nw = ((img.width as f32 * scale).round() as u32).max(1);
+    let nh = ((img.height as f32 * scale).round() as u32).max(1);
+    if let Some(buf) = image::RgbaImage::from_raw(img.width, img.height, raw.clone()) {
+        let resized =
+            image::imageops::resize(&buf, nw, nh, image::imageops::FilterType::Triangle);
+        return (nw, nh, resized.into_raw());
+    }
+    (img.width, img.height, raw)
 }
 
 fn image_data_to_rgba8(img: &gltf::image::Data) -> Vec<u8> {

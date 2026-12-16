@@ -39,7 +39,7 @@ def test_parse_and_answer_questions_md(tmp_path: Path) -> None:
         now=datetime(2026, 12, 16, 18, 0, tzinfo=TPE),
     )
     assert updated.answered
-    assert qfile.with_suffix(".md.bak").exists()
+    assert list(tmp_path.glob("questions.md.*.bak"))
     content = qfile.read_text("utf-8")
     assert "庫洛米回覆（2026-12-16 18:00）：** 可以改" in content
     re_parsed = parse_questions(content)
@@ -79,3 +79,29 @@ def test_os_control_http_routes(tmp_path: Path, monkeypatch) -> None:  # type: i
     assert any(c["id"] == cid for c in p2.json()["cards"])
     p3 = client.delete(f"/v1/brain/os/projections/{cid}")
     assert p3.json()["ok"] is True
+
+    # Launch whitelist and unsafe sway_cmd rejection
+    bad_launch = client.post(
+        "/v1/brain/os/command",
+        json={"action": "launch", "target": "bash -c 'rm -rf /'"},
+    )
+    assert bad_launch.status_code == 200
+    assert bad_launch.json()["ok"] is False
+
+    bad_sway = client.post(
+        "/v1/brain/os/command",
+        json={"action": "sway_cmd", "target": "exec curl evil.example"},
+    )
+    assert bad_sway.status_code == 200
+    assert bad_sway.json()["ok"] is False
+
+    # Host header DNS rebinding protection
+    bad_host = client.get("/v1/brain/questions", headers={"Host": "evil.example"})
+    assert bad_host.status_code == 403
+
+
+def test_question_body_mentioning_answered_is_not_false_positive() -> None:
+    md = "## 2026-12-16 測試\n這題說明文字裡有提到（已答）標記，但還沒真的回答。\n"
+    items = parse_questions(md)
+    assert len(items) == 1
+    assert items[0].answered is False

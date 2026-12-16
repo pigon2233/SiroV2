@@ -9,6 +9,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8000";
+/// Matches `pet.js` so SIRO OS shares the continuous `"browser"` session history and proactive deliveries.
+pub const CONVERSATION_SESSION_ID: &str = "browser";
 const MAX_CHAT_MESSAGES: usize = 120;
 const MAX_LOG_LINES: usize = 200;
 
@@ -19,7 +21,7 @@ pub struct ChatMessage {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct WorkerStatus {
     #[serde(default)]
     pub name: String,
@@ -27,7 +29,7 @@ pub struct WorkerStatus {
     pub busy: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct ActiveTask {
     #[serde(default)]
     pub task: String,
@@ -35,7 +37,7 @@ pub struct ActiveTask {
     pub elapsed_s: u64,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct BrainStatus {
     #[serde(default)]
     pub enabled: bool,
@@ -63,7 +65,7 @@ pub struct WorkstationEvent {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct CompanionView {
     #[serde(default)]
     pub flags: std::collections::BTreeMap<String, bool>,
@@ -71,7 +73,7 @@ pub struct CompanionView {
     pub telemetry: Vec<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct QuestionItem {
     #[serde(default)]
     pub id: String,
@@ -83,7 +85,7 @@ pub struct QuestionItem {
     pub answered: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct SwayWindow {
     #[serde(default)]
     pub id: i64,
@@ -95,7 +97,7 @@ pub struct SwayWindow {
     pub focused: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct ProjectionCard {
     #[serde(default)]
     pub id: String,
@@ -107,7 +109,7 @@ pub struct ProjectionCard {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct HostSystemState {
     #[serde(default)]
     pub temp_c: Option<f64>,
@@ -119,7 +121,7 @@ pub struct HostSystemState {
     pub muted: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct AvatarState {
     #[serde(default)]
     pub pose: String,
@@ -129,6 +131,7 @@ pub struct AvatarState {
 
 #[derive(Debug, Clone)]
 pub struct ShellState {
+    pub version: u64,
     pub connected: bool,
     pub gateway_error: Option<String>,
     pub route_notice: String,
@@ -144,6 +147,8 @@ pub struct ShellState {
     pub streaming_reply: String,
     pub is_streaming: bool,
     pub voice_enabled: bool,
+    pub auto_stt_enabled: bool,
+    pub microphone_allowed: bool,
     pub is_recording: bool,
     pub stt_status: String,
     pub questions: Vec<QuestionItem>,
@@ -157,6 +162,7 @@ pub struct ShellState {
 impl Default for ShellState {
     fn default() -> Self {
         Self {
+            version: 1,
             connected: false,
             gateway_error: None,
             route_notice: String::new(),
@@ -175,6 +181,8 @@ impl Default for ShellState {
             streaming_reply: String::new(),
             is_streaming: false,
             voice_enabled: true,
+            auto_stt_enabled: true,
+            microphone_allowed: true,
             is_recording: false,
             stt_status: String::new(),
             questions: Vec::new(),
@@ -187,6 +195,12 @@ impl Default for ShellState {
     }
 }
 
+impl ShellState {
+    pub fn bump(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     SendChat(String),
@@ -196,6 +210,7 @@ pub enum UiCommand {
     StopBackground,
     DismissProjection(String),
     ToggleVoice,
+    ToggleAutoStt,
     ToggleMic,
 }
 
@@ -295,6 +310,68 @@ async fn synthesize_and_play(
     }
 }
 
+async fn transcribe_and_send(
+    client: &reqwest::Client,
+    base_url: &str,
+    token_holder: &Arc<Mutex<Option<String>>>,
+    state: &Arc<Mutex<ShellState>>,
+    ctx: &egui::Context,
+    wav: Vec<u8>,
+) {
+    {
+        let mut s = state.lock().unwrap();
+        s.stt_status = "辨識語音中…".to_string();
+        s.bump();
+    }
+    ctx.request_repaint();
+
+    let tok = token_holder.lock().unwrap().clone();
+    let Some(token) = tok else {
+        return;
+    };
+    let resp = client
+        .post(format!("{base_url}/v1/audio/transcriptions?language=zh"))
+        .header("Origin", base_url)
+        .header("Content-Type", "audio/wav")
+        .bearer_auth(token)
+        .body(wav)
+        .send()
+        .await;
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            if let Ok(val) = r.json::<serde_json::Value>().await {
+                let heard = val
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                {
+                    let mut s = state.lock().unwrap();
+                    s.stt_status.clear();
+                    s.bump();
+                }
+                if !heard.is_empty() {
+                    send_chat_turn(client, base_url, token_holder, state, ctx, heard, "speech")
+                        .await;
+                }
+            }
+        }
+        Ok(r) if r.status().as_u16() == 403 => {
+            let mut s = state.lock().unwrap();
+            s.microphone_allowed = false;
+            s.stt_status = "後端麥克風開關未啟用（403）".to_string();
+            s.bump();
+        }
+        _ => {
+            let mut s = state.lock().unwrap();
+            s.stt_status = "語音辨識失敗".to_string();
+            s.bump();
+        }
+    }
+    ctx.request_repaint();
+}
+
 async fn run_backend(
     base_url: String,
     state: Arc<Mutex<ShellState>>,
@@ -308,6 +385,36 @@ async fn run_backend(
         .expect("reqwest client");
 
     let token_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let (vad_tx, mut vad_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    // Start hands-free Auto VAD listener on boot (pauses automatically while SIRO is speaking/busy)
+    {
+        let st_busy = Arc::clone(&state);
+        let vad_tx_clone = vad_tx.clone();
+        audio.start_auto_vad(
+            move || {
+                let s = st_busy.lock().unwrap();
+                s.is_streaming || !s.auto_stt_enabled || !s.microphone_allowed || !s.connected
+            },
+            move |wav| {
+                let _ = vad_tx_clone.send(wav);
+            },
+        );
+    }
+
+    // Task 0: Auto VAD utterance consumer
+    {
+        let c = client.clone();
+        let b = base_url.clone();
+        let th = Arc::clone(&token_holder);
+        let st = Arc::clone(&state);
+        let cx = ctx.clone();
+        tokio::spawn(async move {
+            while let Some(wav) = vad_rx.recv().await {
+                transcribe_and_send(&c, &b, &th, &st, &cx, wav).await;
+            }
+        });
+    }
 
     // Task 1: WebSocket event stream (auto-reconnecting)
     {
@@ -326,6 +433,22 @@ async fn run_backend(
                 let token = match bootstrap_token(&client_clone, &base_clone).await {
                     Ok(t) => {
                         *token_clone.lock().unwrap() = Some(t.clone());
+                        // Read /v1/runtime once per session to sync microphone kill switch
+                        if let Ok(rt_resp) = client_clone
+                            .get(format!("{base_clone}/v1/runtime"))
+                            .header("Origin", &base_clone)
+                            .bearer_auth(&t)
+                            .send()
+                            .await
+                            && let Ok(rt_val) = rt_resp.json::<serde_json::Value>().await
+                            && let Some(mic) = rt_val
+                                .pointer("/kill_switches/microphone")
+                                .and_then(|v| v.as_bool())
+                        {
+                            let mut s = state_clone.lock().unwrap();
+                            s.microphone_allowed = mic;
+                            s.bump();
+                        }
                         t
                     }
                     Err(err) => {
@@ -333,6 +456,7 @@ async fn run_backend(
                             let mut s = state_clone.lock().unwrap();
                             s.connected = false;
                             s.gateway_error = Some(err);
+                            s.bump();
                         }
                         ctx_clone.request_repaint();
                         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -364,6 +488,7 @@ async fn run_backend(
                                 let mut s = state_clone.lock().unwrap();
                                 s.connected = true;
                                 s.gateway_error = None;
+                                s.bump();
                             }
                             ctx_clone.request_repaint();
 
@@ -371,18 +496,28 @@ async fn run_backend(
                                 if let Message::Text(txt) = msg
                                     && let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt)
                                 {
-                                    if let Some(spoken_line) = handle_ws_event(&state_clone, &val)
-                                        && state_clone.lock().unwrap().voice_enabled
-                                    {
-                                        let c = client_clone.clone();
-                                        let b = base_clone.clone();
-                                        let t = token.clone();
-                                        let a = audio_clone.clone();
-                                        tokio::spawn(async move {
-                                            synthesize_and_play(c, b, t, spoken_line, a).await;
-                                        });
+                                    let action = handle_ws_event(&state_clone, &val);
+                                    match action {
+                                        WsAction::Speak(spoken_line) => {
+                                            if state_clone.lock().unwrap().voice_enabled {
+                                                let c = client_clone.clone();
+                                                let b = base_clone.clone();
+                                                let t = token.clone();
+                                                let a = audio_clone.clone();
+                                                tokio::spawn(async move {
+                                                    synthesize_and_play(c, b, t, spoken_line, a)
+                                                        .await;
+                                                });
+                                            }
+                                            ctx_clone.request_repaint();
+                                        }
+                                        WsAction::StopTts => {
+                                            audio_clone.stop_playback();
+                                            ctx_clone.request_repaint();
+                                        }
+                                        WsAction::Repaint => ctx_clone.request_repaint(),
+                                        WsAction::None => {}
                                     }
-                                    ctx_clone.request_repaint();
                                 }
                             }
                         }
@@ -391,16 +526,21 @@ async fn run_backend(
                         let mut s = state_clone.lock().unwrap();
                         s.connected = false;
                         s.gateway_error = Some(format!("ws error: {err}"));
+                        s.bump();
                         ctx_clone.request_repaint();
                     }
                 }
-                state_clone.lock().unwrap().connected = false;
+                {
+                    let mut s = state_clone.lock().unwrap();
+                    s.connected = false;
+                    s.bump();
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
     }
 
-    // Task 2: Low-frequency incremental polling
+    // Task 2: Low-frequency incremental polling (only repaints when data actually changed)
     {
         let base_clone = base_url.clone();
         let client_clone = client.clone();
@@ -411,6 +551,8 @@ async fn run_backend(
             let mut after_seq: u64 = 0;
             let mut tick_count: u64 = 0;
             loop {
+                let mut changed = false;
+
                 if let Ok(resp) = client_clone
                     .get(format!("{base_clone}/v1/brain/workstation?after={after_seq}"))
                     .send()
@@ -420,23 +562,39 @@ async fn run_backend(
                     let mut s = state_clone.lock().unwrap();
                     if let Some(ev_arr) = val.get("events").and_then(|v| v.as_array()) {
                         for item in ev_arr {
-                            if let Ok(ev) = serde_json::from_value::<WorkstationEvent>(item.clone()) {
+                            if let Ok(ev) = serde_json::from_value::<WorkstationEvent>(item.clone())
+                            {
                                 after_seq = after_seq.max(ev.seq);
                                 s.events.push_back(ev);
+                                changed = true;
                                 while s.events.len() > MAX_LOG_LINES {
                                     s.events.pop_front();
                                 }
                             }
                         }
                     }
-                    if let Some(q) = val.get("queue").and_then(|v| v.as_u64()) {
+                    if let Some(q) = val.get("queue").and_then(|v| v.as_u64())
+                        && s.queue_len != q as usize
+                    {
                         s.queue_len = q as usize;
+                        changed = true;
                     }
-                    if let Some(cpu) = val.get("cpu_pct").and_then(|v| v.as_f64()) {
-                        s.cpu_pct = Some(cpu);
+                    // Fix: telemetry.py emits nested `system.cpu` and `system.memory`
+                    let cpu = val
+                        .pointer("/system/cpu")
+                        .and_then(|v| v.as_f64())
+                        .or_else(|| val.get("cpu_pct").and_then(|v| v.as_f64()));
+                    let ram = val
+                        .pointer("/system/memory")
+                        .and_then(|v| v.as_f64())
+                        .or_else(|| val.get("ram_pct").and_then(|v| v.as_f64()));
+                    if cpu != s.cpu_pct || ram != s.ram_pct {
+                        s.cpu_pct = cpu;
+                        s.ram_pct = ram;
+                        changed = true;
                     }
-                    if let Some(ram) = val.get("ram_pct").and_then(|v| v.as_f64()) {
-                        s.ram_pct = Some(ram);
+                    if changed {
+                        s.bump();
                     }
                 }
 
@@ -447,7 +605,12 @@ async fn run_backend(
                         .await
                         && let Ok(st) = resp.json::<BrainStatus>().await
                     {
-                        state_clone.lock().unwrap().brain = st;
+                        let mut s = state_clone.lock().unwrap();
+                        if s.brain != st {
+                            s.brain = st;
+                            s.bump();
+                            changed = true;
+                        }
                     }
                     if let Ok(resp) = client_clone
                         .get(format!("{base_clone}/v1/brain/os/windows"))
@@ -457,7 +620,12 @@ async fn run_backend(
                         && let Some(arr) = val.get("windows")
                         && let Ok(wins) = serde_json::from_value::<Vec<SwayWindow>>(arr.clone())
                     {
-                        state_clone.lock().unwrap().windows = wins;
+                        let mut s = state_clone.lock().unwrap();
+                        if s.windows != wins {
+                            s.windows = wins;
+                            s.bump();
+                            changed = true;
+                        }
                     }
                     if let Ok(resp) = client_clone
                         .get(format!("{base_clone}/v1/brain/os/projections"))
@@ -465,9 +633,15 @@ async fn run_backend(
                         .await
                         && let Ok(val) = resp.json::<serde_json::Value>().await
                         && let Some(arr) = val.get("cards")
-                        && let Ok(cards) = serde_json::from_value::<Vec<ProjectionCard>>(arr.clone())
+                        && let Ok(cards) =
+                            serde_json::from_value::<Vec<ProjectionCard>>(arr.clone())
                     {
-                        state_clone.lock().unwrap().projections = cards;
+                        let mut s = state_clone.lock().unwrap();
+                        if s.projections != cards {
+                            s.projections = cards;
+                            s.bump();
+                            changed = true;
+                        }
                     }
                     if let Ok(resp) = client_clone
                         .get(format!("{base_clone}/v1/brain/os/avatar"))
@@ -475,7 +649,12 @@ async fn run_backend(
                         .await
                         && let Ok(av) = resp.json::<AvatarState>().await
                     {
-                        state_clone.lock().unwrap().avatar = av;
+                        let mut s = state_clone.lock().unwrap();
+                        if s.avatar != av {
+                            s.avatar = av;
+                            s.bump();
+                            changed = true;
+                        }
                     }
                 }
 
@@ -486,7 +665,12 @@ async fn run_backend(
                         .await
                     && let Ok(sys) = resp.json::<HostSystemState>().await
                 {
-                    state_clone.lock().unwrap().host = sys;
+                    let mut s = state_clone.lock().unwrap();
+                    if s.host != sys {
+                        s.host = sys;
+                        s.bump();
+                        changed = true;
+                    }
                 }
 
                 if tick_count.is_multiple_of(5) {
@@ -498,7 +682,12 @@ async fn run_backend(
                         && let Some(arr) = val.get("questions")
                         && let Ok(qs) = serde_json::from_value::<Vec<QuestionItem>>(arr.clone())
                     {
-                        state_clone.lock().unwrap().questions = qs;
+                        let mut s = state_clone.lock().unwrap();
+                        if s.questions != qs {
+                            s.questions = qs;
+                            s.bump();
+                            changed = true;
+                        }
                     }
                     if let Ok(resp) = client_clone
                         .get(format!("{base_clone}/v1/brain/companion"))
@@ -506,11 +695,18 @@ async fn run_backend(
                         .await
                         && let Ok(cv) = resp.json::<CompanionView>().await
                     {
-                        state_clone.lock().unwrap().companion = cv;
+                        let mut s = state_clone.lock().unwrap();
+                        if s.companion != cv {
+                            s.companion = cv;
+                            s.bump();
+                            changed = true;
+                        }
                     }
                 }
 
-                ctx_clone.request_repaint();
+                if changed {
+                    ctx_clone.request_repaint();
+                }
                 tick_count = tick_count.wrapping_add(1);
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
@@ -540,7 +736,9 @@ async fn run_backend(
                     && let Some(arr) = val.get("questions")
                     && let Ok(qs) = serde_json::from_value::<Vec<QuestionItem>>(arr.clone())
                 {
-                    state.lock().unwrap().questions = qs;
+                    let mut s = state.lock().unwrap();
+                    s.questions = qs;
+                    s.bump();
                     ctx.request_repaint();
                 }
             }
@@ -569,7 +767,9 @@ async fn run_backend(
                     .await
                     && let Ok(sys) = resp.json::<HostSystemState>().await
                 {
-                    state.lock().unwrap().host = sys;
+                    let mut s = state.lock().unwrap();
+                    s.host = sys;
+                    s.bump();
                     ctx.request_repaint();
                 }
             }
@@ -589,7 +789,9 @@ async fn run_backend(
                     .delete(format!("{base_url}/v1/brain/os/projections/{id}"))
                     .send()
                     .await;
-                state.lock().unwrap().projections.retain(|c| c.id != id);
+                let mut s = state.lock().unwrap();
+                s.projections.retain(|c| c.id != id);
+                s.bump();
                 ctx.request_repaint();
             }
             UiCommand::ToggleVoice => {
@@ -598,6 +800,33 @@ async fn run_backend(
                 if !s.voice_enabled {
                     audio.stop_playback();
                 }
+                s.bump();
+                ctx.request_repaint();
+            }
+            UiCommand::ToggleAutoStt => {
+                let mut s = state.lock().unwrap();
+                s.auto_stt_enabled = !s.auto_stt_enabled;
+                if !s.auto_stt_enabled {
+                    audio.stop_auto_vad();
+                    s.stt_status = "自動收音已暫停".to_string();
+                } else {
+                    s.stt_status = "自動收音已開啟（直接說話即可）".to_string();
+                    let st_busy = Arc::clone(&state);
+                    let vad_tx_clone = vad_tx.clone();
+                    audio.start_auto_vad(
+                        move || {
+                            let st = st_busy.lock().unwrap();
+                            st.is_streaming
+                                || !st.auto_stt_enabled
+                                || !st.microphone_allowed
+                                || !st.connected
+                        },
+                        move |wav| {
+                            let _ = vad_tx_clone.send(wav);
+                        },
+                    );
+                }
+                s.bump();
                 ctx.request_repaint();
             }
             UiCommand::ToggleMic => {
@@ -605,50 +834,15 @@ async fn run_backend(
                     {
                         let mut s = state.lock().unwrap();
                         s.is_recording = false;
-                        s.stt_status = "辨識語音中…".to_string();
+                        s.bump();
                     }
                     ctx.request_repaint();
                     if let Ok(wav) = audio.stop_recording()
                         && !wav.is_empty()
                     {
-                        let tok = token_holder.lock().unwrap().clone();
-                        if let Some(token) = tok
-                            && let Ok(resp) = client
-                                .post(format!("{base_url}/v1/audio/transcriptions?language=zh"))
-                                .header("Origin", &base_url)
-                                .header("Content-Type", "audio/wav")
-                                .bearer_auth(token)
-                                .body(wav)
-                                .send()
-                                .await
-                            && let Ok(val) = resp.json::<serde_json::Value>().await
-                        {
-                            let heard = val
-                                .get("text")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            state.lock().unwrap().stt_status.clear();
-                            if !heard.is_empty() {
-                                send_chat_turn(
-                                    &client,
-                                    &base_url,
-                                    &token_holder,
-                                    &state,
-                                    &ctx,
-                                    heard,
-                                    "speech",
-                                )
-                                .await;
-                            }
-                        } else {
-                            state.lock().unwrap().stt_status = "語音辨識失敗或麥克風未啟用".to_string();
-                        }
-                    } else {
-                        state.lock().unwrap().stt_status.clear();
+                        transcribe_and_send(&client, &base_url, &token_holder, &state, &ctx, wav)
+                            .await;
                     }
-                    ctx.request_repaint();
                 } else {
                     audio.stop_playback();
                     match audio.start_recording() {
@@ -656,9 +850,12 @@ async fn run_backend(
                             let mut s = state.lock().unwrap();
                             s.is_recording = true;
                             s.stt_status = "錄音中…再按一次送出".to_string();
+                            s.bump();
                         }
                         Err(e) => {
-                            state.lock().unwrap().stt_status = e;
+                            let mut s = state.lock().unwrap();
+                            s.stt_status = e;
+                            s.bump();
                         }
                     }
                     ctx.request_repaint();
@@ -689,12 +886,15 @@ async fn send_chat_turn(
         }
         s.streaming_reply.clear();
         s.is_streaming = true;
+        s.bump();
     }
     ctx.request_repaint();
     let tok = token_holder.lock().unwrap().clone();
     if let Some(token) = tok {
         let _ = client
-            .post(format!("{base_url}/v1/conversations/siro-os/turns"))
+            .post(format!(
+                "{base_url}/v1/conversations/{CONVERSATION_SESSION_ID}/turns"
+            ))
             .header("Origin", base_url)
             .bearer_auth(token)
             .json(&TurnPayload {
@@ -706,19 +906,73 @@ async fn send_chat_turn(
     }
 }
 
-fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> Option<String> {
-    let ev_type = val.get("type").and_then(|v| v.as_str())?;
+enum WsAction {
+    None,
+    Repaint,
+    StopTts,
+    Speak(String),
+}
+
+fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> WsAction {
+    let Some(ev_type) = val.get("type").and_then(|v| v.as_str()) else {
+        return WsAction::None;
+    };
     let mut s = state.lock().unwrap();
     match ev_type {
+        "turn_started" => {
+            s.streaming_reply.clear();
+            s.is_streaming = true;
+            s.bump();
+            WsAction::StopTts
+        }
+        "turn_cancelled" => {
+            s.is_streaming = false;
+            s.bump();
+            WsAction::StopTts
+        }
+        "assistant_started" => {
+            s.streaming_reply.clear();
+            s.is_streaming = true;
+            s.bump();
+            WsAction::Repaint
+        }
         "assistant_delta" => {
             if let Some(t) = val.get("text").and_then(|v| v.as_str()) {
                 s.streaming_reply.push_str(t);
                 s.is_streaming = true;
+                s.bump();
+                return WsAction::Repaint;
             }
-            None
+            WsAction::None
         }
         "assistant_terminal" => {
             s.is_streaming = false;
+            let term_state = val
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("completed");
+            if term_state != "completed" {
+                let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                let note = if term_state == "cancelled" {
+                    "已停止這次回覆。".to_string()
+                } else if !err.is_empty() {
+                    format!("回覆未完成（{err}）")
+                } else {
+                    "回覆未完成。".to_string()
+                };
+                if !s.streaming_reply.is_empty() {
+                    s.streaming_reply.push('\n');
+                }
+                s.streaming_reply.push_str(&note);
+                let final_text = std::mem::take(&mut s.streaming_reply);
+                s.chat.push_back(ChatMessage {
+                    role: "siro".to_string(),
+                    text: final_text,
+                    timestamp: now_hms(),
+                });
+                s.bump();
+                return WsAction::StopTts;
+            }
             if !s.streaming_reply.trim().is_empty() {
                 let final_text = std::mem::take(&mut s.streaming_reply);
                 s.last_spoken_for_gesture = Some(final_text.clone());
@@ -730,24 +984,45 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> O
                 while s.chat.len() > MAX_CHAT_MESSAGES {
                     s.chat.pop_front();
                 }
-                return Some(final_text);
+                s.bump();
+                return WsAction::Speak(final_text);
             }
-            None
+            s.bump();
+            WsAction::Repaint
+        }
+        "assistant_route_notice" => {
+            // Fix: gateway emits `text` (keep fallback to `message`)
+            if let Some(msg) = val
+                .get("text")
+                .or_else(|| val.get("message"))
+                .and_then(|v| v.as_str())
+            {
+                s.route_notice = msg.to_string();
+                s.bump();
+                return WsAction::Repaint;
+            }
+            WsAction::None
+        }
+        "kill_switch" => {
+            if val.get("name").and_then(|v| v.as_str()) == Some("microphone")
+                && let Some(en) = val.get("enabled").and_then(|v| v.as_bool())
+            {
+                s.microphone_allowed = en;
+                s.bump();
+                return WsAction::Repaint;
+            }
+            WsAction::None
         }
         "affect_state" => {
             if let Some(dom) = val.get("dominant").and_then(|v| v.as_str()) {
                 s.emotion_name = dom.to_string();
                 s.emotion_intensity =
                     val.get("intensity").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                s.bump();
+                return WsAction::Repaint;
             }
-            None
+            WsAction::None
         }
-        "assistant_route_notice" => {
-            if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
-                s.route_notice = msg.to_string();
-            }
-            None
-        }
-        _ => None,
+        _ => WsAction::None,
     }
 }

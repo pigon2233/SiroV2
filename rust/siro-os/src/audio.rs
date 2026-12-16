@@ -1,7 +1,10 @@
+use std::collections::VecDeque;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct EnvelopePlayback {
     started_at: Instant,
@@ -9,23 +12,56 @@ struct EnvelopePlayback {
     samples: Vec<f32>,
 }
 
-/// Native PipeWire audio controller with real-time WAV loudness envelope for VRM lip-sync.
+/// Hands-free VAD parameters ported from `src/siro/services/presentation/static/pet.js`.
+pub const VAD_RATE: u32 = 16_000;
+const VAD_FRAME_MS: f32 = 30.0;
+const VAD_FRAME_SAMPLES: usize = (VAD_RATE as usize * 30) / 1000; // 480 samples
+const VAD_FRAME_BYTES: usize = VAD_FRAME_SAMPLES * 2; // s16le mono
+const VAD_START_MS: f32 = 150.0;
+const VAD_END_SILENCE_MS: f32 = 800.0;
+const VAD_PREROLL_FRAMES: usize = 10; // 300ms
+const VAD_TAIL_HOLD_MS: u64 = 1500;
+const VAD_MIN_VOICED_MS: f32 = 350.0;
+const VAD_MAX_MS: f32 = 29_000.0;
+const VAD_MAX_FLOOR: f32 = 0.05;
+
+fn private_audio_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.trim().is_empty()
+    {
+        let dir = PathBuf::from(xdg).join("siro-os-audio");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Native PipeWire audio controller:
+/// - TTS playback via `pw-play` (private XDG_RUNTIME_DIR temp file, deleted after play) + RMS lip-sync
+/// - Manual Push-to-Talk via `pw-record`
+/// - Hands-free Auto VAD STT streaming PCM from `pw-record` with 1500ms post-TTS echo suppression
 #[derive(Clone, Default)]
 pub struct NativeAudio {
     recorder: Arc<Mutex<Option<(Child, PathBuf)>>>,
-    player: Arc<Mutex<Option<Child>>>,
+    player: Arc<Mutex<Option<(Child, PathBuf)>>>,
     envelope: Arc<Mutex<Option<EnvelopePlayback>>>,
+    auto_stop: Arc<AtomicBool>,
+    auto_running: Arc<AtomicBool>,
 }
 
 impl NativeAudio {
-    /// Plays WAV/MP3 audio bytes via native `pw-play` and computes a 30fps RMS loudness envelope.
     pub fn play_bytes(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         self.stop_playback();
         let ext = if bytes.starts_with(b"RIFF") { "wav" } else { "mp3" };
-        let path = std::env::temp_dir().join(format!("siro-os-tts-{}.{ext}", std::process::id()));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = private_audio_dir().join(format!("tts-{}-{stamp}.{ext}", std::process::id()));
         if std::fs::write(&path, bytes).is_err() {
             return;
         }
@@ -38,7 +74,7 @@ impl NativeAudio {
             .stderr(Stdio::null())
             .spawn()
         {
-            *self.player.lock().unwrap() = Some(child);
+            *self.player.lock().unwrap() = Some((child, path));
             if !env_samples.is_empty() {
                 *self.envelope.lock().unwrap() = Some(EnvelopePlayback {
                     started_at: Instant::now(),
@@ -46,10 +82,27 @@ impl NativeAudio {
                     samples: env_samples,
                 });
             }
+        } else {
+            let _ = std::fs::remove_file(&path);
         }
     }
 
-    /// Returns current spoken audio loudness in `[0.0, 1.0]` for real lip-sync.
+    pub fn is_playing(&self) -> bool {
+        let mut guard = self.player.lock().unwrap();
+        let Some((child, path)) = guard.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                let cleanup = path.clone();
+                *guard = None;
+                let _ = std::fs::remove_file(cleanup);
+                false
+            }
+            Ok(None) => true,
+        }
+    }
+
     pub fn current_mouth_level(&self) -> f32 {
         let mut guard = self.envelope.lock().unwrap();
         let Some(pb) = guard.as_ref() else {
@@ -64,20 +117,20 @@ impl NativeAudio {
     }
 
     pub fn stop_playback(&self) {
-        if let Some(mut child) = self.player.lock().unwrap().take() {
+        if let Some((mut child, path)) = self.player.lock().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = std::fs::remove_file(path);
         }
         *self.envelope.lock().unwrap() = None;
     }
 
-    /// Starts native 16kHz mono WAV microphone capture via `pw-record`.
     pub fn start_recording(&self) -> Result<(), String> {
         let mut guard = self.recorder.lock().unwrap();
         if guard.is_some() {
             return Ok(());
         }
-        let path = std::env::temp_dir().join(format!("siro-os-mic-{}.wav", std::process::id()));
+        let path = private_audio_dir().join(format!("mic-{}.wav", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let child = Command::new("pw-record")
             .args(["--format=s16", "--rate=16000", "--channels=1"])
@@ -91,7 +144,6 @@ impl NativeAudio {
         Ok(())
     }
 
-    /// Stops recording and returns the captured WAV bytes ready for `/v1/audio/transcriptions`.
     pub fn stop_recording(&self) -> Result<Vec<u8>, String> {
         let item = self.recorder.lock().unwrap().take();
         let Some((mut child, path)) = item else {
@@ -109,9 +161,182 @@ impl NativeAudio {
     pub fn is_recording(&self) -> bool {
         self.recorder.lock().unwrap().is_some()
     }
+
+    /// Starts background hands-free VAD listener streaming raw s16le PCM from `pw-record`.
+    /// Calls `on_utterance(wav_bytes)` whenever a complete utterance is detected.
+    pub fn start_auto_vad<F, B>(&self, is_busy: B, on_utterance: F)
+    where
+        F: Fn(Vec<u8>) + Send + 'static,
+        B: Fn() -> bool + Send + 'static,
+    {
+        if self.auto_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.auto_stop.store(false, Ordering::SeqCst);
+        let stop_flag = Arc::clone(&self.auto_stop);
+        let running_flag = Arc::clone(&self.auto_running);
+        let audio = self.clone();
+
+        std::thread::spawn(move || {
+            let mut child = match Command::new("pw-record")
+                .args([
+                    "--raw",
+                    "--format=s16",
+                    "--rate=16000",
+                    "--channels=1",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    running_flag.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+
+            let Some(mut stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                running_flag.store(false, Ordering::SeqCst);
+                return;
+            };
+
+            let mut frame = vec![0u8; VAD_FRAME_BYTES];
+            let mut preroll: VecDeque<Vec<u8>> = VecDeque::with_capacity(VAD_PREROLL_FRAMES + 1);
+            let mut captured: Vec<u8> = Vec::new();
+            let mut speaking = false;
+            let mut loud_ms: f32 = 0.0;
+            let mut quiet_ms: f32 = 0.0;
+            let mut spoken_ms: f32 = 0.0;
+            let mut floor: f32 = 0.01;
+            let mut hold_until = Instant::now();
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                if stdout.read_exact(&mut frame).is_err() {
+                    break;
+                }
+                if audio.is_playing() || audio.is_recording() || is_busy() {
+                    hold_until = Instant::now() + Duration::from_millis(VAD_TAIL_HOLD_MS);
+                    if speaking {
+                        speaking = false;
+                        captured.clear();
+                        loud_ms = 0.0;
+                        quiet_ms = 0.0;
+                        spoken_ms = 0.0;
+                    }
+                    preroll.clear();
+                    continue;
+                }
+                if !speaking && Instant::now() < hold_until {
+                    preroll.clear();
+                    loud_ms = 0.0;
+                    continue;
+                }
+
+                let level = pcm_rms(&frame);
+                let threshold = (floor * 3.0).max(0.012);
+
+                if !speaking {
+                    preroll.push_back(frame.clone());
+                    while preroll.len() > VAD_PREROLL_FRAMES {
+                        preroll.pop_front();
+                    }
+                    if level > threshold {
+                        loud_ms += VAD_FRAME_MS;
+                        floor = (floor * 0.995 + level * 0.005).min(VAD_MAX_FLOOR);
+                        if loud_ms >= VAD_START_MS {
+                            speaking = true;
+                            quiet_ms = 0.0;
+                            spoken_ms = loud_ms;
+                            captured.clear();
+                            for f in preroll.drain(..) {
+                                captured.extend_from_slice(&f);
+                            }
+                        }
+                    } else {
+                        loud_ms = 0.0;
+                        floor = (floor * 0.97 + level * 0.03).clamp(0.002, VAD_MAX_FLOOR);
+                    }
+                } else {
+                    captured.extend_from_slice(&frame);
+                    spoken_ms += VAD_FRAME_MS;
+                    if level > threshold * 0.7 {
+                        quiet_ms = 0.0;
+                    } else {
+                        quiet_ms += VAD_FRAME_MS;
+                    }
+                    if quiet_ms >= VAD_END_SILENCE_MS || spoken_ms >= VAD_MAX_MS {
+                        let valid = spoken_ms - quiet_ms >= VAD_MIN_VOICED_MS;
+                        speaking = false;
+                        loud_ms = 0.0;
+                        quiet_ms = 0.0;
+                        spoken_ms = 0.0;
+                        if valid && !captured.is_empty() {
+                            let wav = wrap_pcm_as_wav(&captured, VAD_RATE, 1);
+                            on_utterance(wav);
+                        }
+                        captured.clear();
+                    }
+                }
+            }
+
+            let _ = child.kill();
+            let _ = child.wait();
+            running_flag.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn stop_auto_vad(&self) {
+        self.auto_stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_auto_vad_running(&self) -> bool {
+        self.auto_running.load(Ordering::Relaxed)
+    }
 }
 
-/// Parses 16-bit PCM WAV and computes normalized RMS envelope at `fps` Hz.
+pub fn pcm_rms(bytes: &[u8]) -> f32 {
+    if bytes.len() < 2 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0usize;
+    for chunk in bytes.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+        sum_sq += s * s;
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum_sq / count as f64).sqrt() as f32
+    }
+}
+
+pub fn wrap_pcm_as_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let byte_rate = sample_rate * u32::from(channels) * 2;
+    let block_align = channels * 2;
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes()); // 16-bit
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm);
+    wav
+}
+
 fn extract_wav_envelope(bytes: &[u8], fps: usize) -> Vec<f32> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Vec::new();
@@ -178,4 +403,24 @@ fn extract_wav_envelope(bytes: &[u8], fps: usize) -> Vec<f32> {
         f = end;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_pcm_as_wav_produces_valid_riff_header_and_rms() {
+        let mut pcm = Vec::new();
+        for _ in 0..480 {
+            pcm.extend_from_slice(&16384i16.to_le_bytes());
+        }
+        let rms = pcm_rms(&pcm);
+        assert!((rms - 0.5).abs() < 0.01);
+
+        let wav = wrap_pcm_as_wav(&pcm, 16_000, 1);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + pcm.len());
+    }
 }

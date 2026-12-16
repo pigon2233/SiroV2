@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +25,23 @@ from pydantic import BaseModel, Field
 log = logging.getLogger("siro.brain.os_control")
 
 _HEADING_RE = re.compile(r"^##\s+(.+)$", re.MULTILINE)
-_ANSWERED_MARKERS = ("庫洛米回覆", "庫洛米略過", "（已答）", "(已答)", "[已答]")
+_TITLE_ANSWERED = ("（已答）", "(已答)", "[已答]")
+_BODY_ANSWERED = ("**庫洛米回覆", "**庫洛米略過")
+_QUESTIONS_LOCK = threading.Lock()
+
+# Whitelisted app launchers (prevents arbitrary shell command execution via /v1/brain/os/command)
+_ALLOWED_LAUNCHERS: dict[str, str] = {
+    "terminal": "x-terminal-emulator",
+    "x-terminal-emulator": "x-terminal-emulator",
+    "browser": "google-chrome --ozone-platform=wayland --enable-wayland-ime",
+    "chrome": "google-chrome --ozone-platform=wayland --enable-wayland-ime",
+    "google-chrome": "google-chrome --ozone-platform=wayland --enable-wayland-ime",
+    "files": "nautilus",
+    "code": "code",
+}
+_SAFE_SWAY_CMD_RE = re.compile(
+    r"^(workspace\s+(number\s+[1-9]|back_and_forth)|layout\s+(splith|splitv|tabbed|stacking)|fullscreen\s+toggle|focus\s+(left|right|up|down))$",
+)
 
 
 def _questions_path() -> Path:
@@ -57,7 +74,9 @@ def parse_questions(text: str) -> list[QuestionItem]:
         start = match.end()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
         body = text[start:end].strip()
-        answered = any(marker in title or marker in body for marker in _ANSWERED_MARKERS)
+        answered = any(m in title for m in _TITLE_ANSWERED) or any(
+            m in body for m in _BODY_ANSWERED
+        )
         items.append(QuestionItem(_question_id(title), title, body, answered))
     return items
 
@@ -70,49 +89,55 @@ def write_question_answer(
     text: str,
     now: datetime | None = None,
 ) -> QuestionItem:
-    if not path.exists():
-        raise FileNotFoundError(f"questions file not found: {path}")
-    raw = path.read_text(encoding="utf-8")
-    matches = list(_HEADING_RE.finditer(raw))
-    ts = (now or datetime.now().astimezone()).strftime("%Y-%m-%d %H:%M")
+    with _QUESTIONS_LOCK:
+        if not path.exists():
+            raise FileNotFoundError(f"questions file not found: {path}")
+        raw = path.read_text(encoding="utf-8")
+        matches = list(_HEADING_RE.finditer(raw))
+        now_dt = now or datetime.now().astimezone()
+        ts = now_dt.strftime("%Y-%m-%d %H:%M")
 
-    for idx, match in enumerate(matches):
-        title = match.group(1).strip()
-        if _question_id(title) != question_id:
-            continue
-        start = match.end()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
-        body = raw[start:end].rstrip()
-        if action == "skip":
-            note = f"\n\n**庫洛米略過（{ts}）**\n"
-            new_title = title if "已答" in title else f"{title}（已答）"
-        else:
-            cleaned = text.strip()
-            if not cleaned:
-                raise ValueError("answer text cannot be empty")
-            note = f"\n\n**庫洛米回覆（{ts}）：** {cleaned}\n"
-            new_title = title if "已答" in title else f"{title}（已答）"
+        for idx, match in enumerate(matches):
+            title = match.group(1).strip()
+            if _question_id(title) != question_id:
+                continue
+            start = match.end()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+            body = raw[start:end].rstrip()
+            if action == "skip":
+                note = f"\n\n**庫洛米略過（{ts}）**\n"
+                new_title = title if "已答" in title else f"{title}（已答）"
+            else:
+                cleaned = text.strip()
+                if not cleaned:
+                    raise ValueError("answer text cannot be empty")
+                note = f"\n\n**庫洛米回覆（{ts}）：** {cleaned}\n"
+                new_title = title if "已答" in title else f"{title}（已答）"
 
-        updated = (
-            raw[: match.start()]
-            + f"## {new_title}"
-            + raw[match.end() : start]
-            + body
-            + note
-            + ("\n" if end < len(raw) else "")
-            + raw[end:]
-        )
+            updated = (
+                raw[: match.start()]
+                + f"## {new_title}"
+                + raw[match.end() : start]
+                + body
+                + note
+                + ("\n" if end < len(raw) else "")
+                + raw[end:]
+            )
 
-        # Backup before atomic write + touch
-        backup = path.with_suffix(".md.bak")
-        shutil.copy2(path, backup)
-        tmp = path.with_suffix(".md.tmp")
-        tmp.write_text(updated, encoding="utf-8")
-        os.replace(tmp, path)
-        os.utime(path, None)
-        return QuestionItem(question_id, new_title, f"{body}{note}".strip(), True)
+            # Timestamped backup (keep latest 5) + atomic write + touch
+            stamp = now_dt.strftime("%Y%m%d-%H%M%S")
+            backup = path.with_name(f"{path.name}.{stamp}.bak")
+            shutil.copy2(path, backup)
+            old_backups = sorted(path.parent.glob(f"{path.name}.*.bak"))
+            for stale in old_backups[:-5]:
+                stale.unlink(missing_ok=True)
+            tmp = path.with_suffix(".md.tmp")
+            tmp.write_text(updated, encoding="utf-8")
+            os.replace(tmp, path)
+            os.utime(path, None)
+            return QuestionItem(question_id, new_title, f"{body}{note}".strip(), True)
 
-    raise KeyError(f"question not found: {question_id}")
+        raise KeyError(f"question not found: {question_id}")
 
 
 # ---- Sway IPC helpers ---------------------------------------------------------------
@@ -201,9 +226,12 @@ def execute_os_command(action: str, target: str = "") -> dict[str, object]:
         ok, out = _run_swaymsg(f"[con_id={target}] kill")
         return {"ok": ok, "detail": out}
     if action == "launch":
-        cmd = target.strip()
-        if not cmd:
-            return {"ok": False, "detail": "empty launch target"}
+        key = target.strip().lower().split()[0] if target.strip() else ""
+        cmd = _ALLOWED_LAUNCHERS.get(key)
+        if cmd is None:
+            log.warning("siro-os audit: rejected non-whitelisted launch target=%r", target)
+            return {"ok": False, "detail": f"launch target not in whitelist: {key}"}
+        log.info("siro-os audit: launch key=%s", key)
         ok, out = _run_swaymsg("exec", "--", cmd)
         return {"ok": ok, "detail": out}
     if action == "split_side_by_side":
@@ -211,8 +239,9 @@ def execute_os_command(action: str, target: str = "") -> dict[str, object]:
         return {"ok": ok, "detail": out}
     if action == "sway_cmd":
         cmd = target.strip()
-        if not cmd:
-            return {"ok": False, "detail": "empty sway_cmd"}
+        if not _SAFE_SWAY_CMD_RE.fullmatch(cmd):
+            log.warning("siro-os audit: rejected unsafe sway_cmd=%r", cmd)
+            return {"ok": False, "detail": "sway_cmd restricted to safe layout/workspace commands"}
         ok, out = _run_swaymsg(cmd)
         return {"ok": ok, "detail": out}
     return {"ok": False, "detail": f"unknown action: {action}"}
@@ -422,6 +451,9 @@ def register_os_routes(router: APIRouter) -> None:
     def local(request: Request) -> None:
         if request.client is None or request.client.host not in {"127.0.0.1", "testclient"}:
             raise HTTPException(status_code=403, detail="loopback only")
+        host = (request.headers.get("host") or "").split(":")[0].lower()
+        if host and host not in {"127.0.0.1", "localhost", "testserver"}:
+            raise HTTPException(status_code=403, detail="invalid host header")
 
     @router.get("/questions")
     async def list_questions(request: Request) -> dict[str, object]:

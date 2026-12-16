@@ -179,7 +179,7 @@ def test_cooldown_backoff_without_reset_time(tmp_path: Path) -> None:
     assert parse_reset("limit reached, resets 3pm", now) == 5 * 3600
     # weekly limit names the date: wait until that day, not a blind 15-minute probe
     dated = parse_reset("You've hit your weekly limit · resets Dec 15, 5am (Asia/Taipei)", now)
-    assert dated is not None and dated > 24 * 3600 or dated == 0.0
+    assert (dated is not None and dated > 24 * 3600) or dated == 0.0
 
 
 @pytest.mark.asyncio
@@ -244,9 +244,14 @@ def test_describe_failures_are_spoken_apologies() -> None:
     assert "連不上" in brain_service.BrainService.describe(BrainResult("unavailable"))[0]
 
 
-def test_status_route(tmp_path: Path) -> None:
+def test_status_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     binary, _ = fake_claude(tmp_path)
     service = brain_service.BrainService(runner(tmp_path, binary))
+    monkeypatch.setenv("SIRO_CLAUDE_RESIDENT", "1")
+    monkeypatch.setenv("SIRO_CHAT_ROUTE", "claude")
+    assert service.status()["chat_route"] == "claude-resident"
+    monkeypatch.setenv("SIRO_CLAUDE_RESIDENT", "0")
+    assert service.status()["chat_route"] == "local"
     app = FastAPI()
     app.include_router(brain_service.build_router(service))
     client = TestClient(app)

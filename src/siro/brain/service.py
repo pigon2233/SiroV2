@@ -16,6 +16,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from siro.adapters.models.claude_resident import resident_enabled
 from siro.brain import telemetry, workspace
 from siro.brain.chat import ClaudeChatModel, route_is_claude
 from siro.brain.runner import BrainResult, BrainRunner, seed_workspace
@@ -163,11 +164,12 @@ class BrainService:
         os_hint = (
             "\n（SIRO OS 本機控制 API，免 token："
             "視窗/開程式 POST /v1/brain/os/command "
-            '{"action":"launch|focus_home|focus_window|split_side_by_side|close_window|sway_cmd","target":"..."}；'
+            '{"action":"launch|focus_home|focus_window|'
+            'split_side_by_side|close_window|sway_cmd","target":"..."}；'
             "查視窗 GET /v1/brain/os/windows；"
-            '投射卡片到螢幕 POST /v1/brain/os/projections {"title":"...","body":"...","kind":"info|alert"}；'
-            '硬體音量/電源 GET|POST /v1/brain/os/system {"action":"set_volume|toggle_mute|power_profile","value":"..."}；'
-            '3D角色姿態 POST /v1/brain/os/avatar {"pose":"idle|attention|think|notebook|stretch|sleep","caption":"..."}）'
+            '投射卡片 POST /v1/brain/os/projections {"title":"...","body":"..."}；'
+            '音量/電源 GET|POST /v1/brain/os/system {"action":"...","value":"..."}；'
+            '3D姿態 POST /v1/brain/os/avatar {"pose":"...","caption":"..."}）'
         )
         if answering and pending is not None:
             return f"[{now}] 主人回答了你剛才的問題（{pending[0]}）：{task}{os_hint}"
@@ -265,6 +267,12 @@ class BrainService:
         return self.chat
 
     def status(self) -> dict[str, object]:
+        if resident_enabled(os.environ):
+            chat_status: dict[str, object] = {"chat_route": "claude-resident"}
+        elif self.chat:
+            chat_status = self.chat.status()
+        else:
+            chat_status = {"chat_route": "local"}
         return {
             "enabled": True,
             **self.runner.status(),
@@ -276,7 +284,7 @@ class BrainService:
                 {**info, "elapsed_s": round(time.time() - float(info["since"]))}  # type: ignore[arg-type]
                 for info in self._jobs.values()
             ],
-            **(self.chat.status() if self.chat else {"chat_route": "local"}),
+            **chat_status,
             "pending_question": self.pending_question[0] if self.pending_question else None,
         }
 
@@ -307,7 +315,7 @@ def _companion_view() -> dict[str, object]:
         "telemetry": [],
     }
     try:
-        import yaml
+        import yaml  # type: ignore[import-untyped]
 
         config = yaml.safe_load((Path.cwd() / "config/companion.yaml").read_text("utf-8")) or {}
         guard = config.get("heartbeat_guard") or {}
@@ -316,7 +324,7 @@ def _companion_view() -> dict[str, object]:
             "realtime_ratio": guard.get("realtime_ratio"),
             "quiet": f"{guard.get('quiet_start')}-{guard.get('quiet_end')}",
         }
-    except Exception:  # noqa: BLE001 - display only
+    except Exception:
         log.debug("companion config unreadable", exc_info=True)
     try:
         path = Path.cwd() / "logs/telemetry.jsonl"
