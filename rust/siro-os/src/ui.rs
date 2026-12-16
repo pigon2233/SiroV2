@@ -38,6 +38,7 @@ pub struct SiroOsApp {
     show_companion_core: bool,
     show_gesture_menu: bool,
     last_pointer_pos: Option<Pos2>,
+    last_user_activity_at: f32,
 }
 
 fn snooze_file_path() -> PathBuf {
@@ -105,6 +106,7 @@ impl SiroOsApp {
             show_companion_core: false,
             show_gesture_menu: false,
             last_pointer_pos: None,
+            last_user_activity_at: 0.0,
         }
     }
 
@@ -139,16 +141,37 @@ impl eframe::App for SiroOsApp {
             self.show_hud = !self.show_hud;
         }
 
-        // Adaptive FPS: 30 fps when speaking/busy/tracking cursor, 12 fps (~83ms) when calm idle
+        // Track live user interaction so SIRO wakes up & opens her eyes whenever you are here
+        let had_input = ctx.input(|i| {
+            !i.events.is_empty() || i.pointer.any_click() || i.pointer.delta().length_sq() > 0.5
+        });
+        if had_input || snap.is_streaming || self.audio.is_playing() || self.audio.is_vad_speaking()
+        {
+            self.last_user_activity_at = elapsed;
+        }
+        let user_awake = (elapsed - self.last_user_activity_at) <= 180.0
+            || snap.is_streaming
+            || snap.brain.busy
+            || self.audio.is_playing();
+        let effective_pose = if snap.avatar.pose == "sleep" && user_awake {
+            "idle"
+        } else {
+            snap.avatar.pose.as_str()
+        };
+
+        // Adaptive FPS: 30 fps when speaking/busy/typing/tracking cursor, 12 fps (~83ms) when calm idle
         let cursor_active = self
             .vrm
             .as_ref()
             .is_some_and(|v| v.is_cursor_active(elapsed));
+        let text_focused = ctx.wants_keyboard_input();
         let active_motion = snap.is_streaming
             || snap.brain.busy
             || self.audio.is_playing()
             || cursor_active
-            || snap.avatar.pose != "idle";
+            || text_focused
+            || had_input
+            || effective_pose != "idle";
         let frame_ms = if active_motion { 33 } else { 83 };
         ctx.request_repaint_after(std::time::Duration::from_millis(frame_ms));
 
@@ -207,7 +230,7 @@ impl eframe::App for SiroOsApp {
                             px_w,
                             px_h,
                             elapsed,
-                            &snap.avatar.pose,
+                            effective_pose,
                             snap.is_streaming,
                             snap.brain.busy,
                             mouth_level,

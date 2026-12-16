@@ -60,18 +60,58 @@ if [[ -n "$OLD" && -d "$OLD" && "$OLD" != "$CUR" ]]; then
     fi
   done
   # Replace Git-LFS pointer stub in models/siro-gsv-v3 with real local weights if present
-  if [[ -f "$OLD/models/siro-gsv-v3/siro_v3-e12.ckpt" ]]; then
-    old_sz="$(stat -c%s "$OLD/models/siro-gsv-v3/siro_v3-e12.ckpt" 2>/dev/null || echo 0)"
-    cur_sz="$(stat -c%s "$CUR/models/siro-gsv-v3/siro_v3-e12.ckpt" 2>/dev/null || echo 0)"
-    if (( old_sz >= 1024 && cur_sz < 1024 )); then
-      rm -rf "$CUR/models/siro-gsv-v3"
-      mkdir -p "$CUR/models"
-      cp -a "$OLD/models/siro-gsv-v3" "$CUR/models/siro-gsv-v3"
-    fi
+  cur_sz="$(stat -c%s "$CUR/models/siro-gsv-v3/siro_v3-e12.ckpt" 2>/dev/null || echo 0)"
+  if (( cur_sz < 1024 )); then
+    for gsv_src in "$STAGE_DIR/siro-gsv-v3" /home/siro/siro/models/siro-gsv-v3 "$OLD/models/siro-gsv-v3"; do
+      if [[ -f "$gsv_src/siro_v3-e12.ckpt" ]]; then
+        src_sz="$(stat -c%s "$gsv_src/siro_v3-e12.ckpt" 2>/dev/null || echo 0)"
+        if (( src_sz >= 1024 )); then
+          rm -rf "$CUR/models/siro-gsv-v3"
+          mkdir -p "$CUR/models"
+          cp -a "$gsv_src" "$CUR/models/siro-gsv-v3"
+          if [[ "$gsv_src" != "/home/siro/siro/models/siro-gsv-v3" && ! -f /home/siro/siro/models/siro-gsv-v3/siro_v3-e12.ckpt ]]; then
+            mkdir -p /home/siro/siro/models
+            cp -a "$gsv_src" /home/siro/siro/models/siro-gsv-v3
+          fi
+          break
+        fi
+      fi
+    done
   fi
   if [[ -f "$OLD/config/.env.local" ]]; then
     cp -a "$OLD/config/.env.local" "$CUR/config/.env.local"
     chmod u+w "$CUR/config/.env.local" || true
+  fi
+fi
+
+# Configure fcitx5 Chewing (新酷音注音) for siro account so Chinese input works in Sway/Wayland
+mkdir -p /home/siro/.config/fcitx5
+cat >/home/siro/.config/fcitx5/profile <<'FCITX_EOF'
+[Groups/0]
+Name=預設
+Default Layout=us
+DefaultIM=chewing
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=chewing
+Layout=
+
+[GroupOrder]
+0=預設
+FCITX_EOF
+
+# Switch siro's PipeWire default audio source to the laptop's built-in PCI microphone (not USB webcam)
+if command -v pactl >/dev/null 2>&1; then
+  laptop_mic="$(pactl list short sources 2>/dev/null | awk '$2 ~ /^alsa_input\.pci-/ && $2 !~ /\.monitor$/ {print $2; exit}')"
+  if [[ -n "$laptop_mic" ]]; then
+    pactl set-default-source "$laptop_mic" >/dev/null 2>&1 || true
+    pactl set-source-mute "$laptop_mic" 0 >/dev/null 2>&1 || true
+    pactl set-source-volume "$laptop_mic" 100% >/dev/null 2>&1 || true
+    echo "  default mic -> $laptop_mic"
   fi
 fi
 
@@ -124,9 +164,17 @@ mv -f /home/siro/siro/bin/siro-deploy.new /home/siro/siro/bin/siro-deploy
 chmod -R a-w "$CUR"
 SIRO_EOF
 
-echo "==> [2/5] 安裝 SIRO OS Wayland session（保留 siro-kiosk.desktop 作為自動回滾備援）"
+echo "==> [2/5] 安裝 SIRO OS Wayland session 與共用 GSV NLTK 資料（保留 siro-kiosk.desktop 作為備援）"
 install -m 0644 /home/siro/siro/current/config/siro-os/siro-os.desktop \
   /usr/share/wayland-sessions/siro-os.desktop
+if [[ -d /home/jasonliao/nltk_data ]]; then
+  mkdir -p /usr/share/nltk_data
+  cp -a /home/jasonliao/nltk_data/. /usr/share/nltk_data/
+  chmod -R a+rX /usr/share/nltk_data
+fi
+if [[ -d /opt/GPT-SoVITS/GPT_SoVITS/text/G2PWModel ]]; then
+  chmod -R a+rX /opt/GPT-SoVITS/GPT_SoVITS/text/G2PWModel || true
+fi
 
 echo "==> [3/5] 將 siro 帳號預設桌面切換為 siro-os（不動 jasonliao！）"
 ACCT="/var/lib/AccountsService/users/siro"
@@ -158,6 +206,18 @@ curl -sf http://127.0.0.1:8000/health/ready && echo ""
 curl -sf http://127.0.0.1:8000/v1/brain/status && echo ""
 curl -sf http://127.0.0.1:8000/v1/brain/companion && echo ""
 curl -sf http://127.0.0.1:8000/v1/brain/questions && echo ""
+# Reload fcitx5 inside active Sway Wayland session if running so Chewing activates immediately
+SWAY_SOCK="$(ls /run/user/$(id -u)/sway-ipc.*.sock 2>/dev/null | head -n 1 || true)"
+if [[ -n "$SWAY_SOCK" ]]; then
+  SWAYSOCK="$SWAY_SOCK" swaymsg 'exec fcitx5 -d --replace' >/dev/null 2>&1 || true
+fi
+# Warm up & verify local GPT-SoVITS TTS
+TOK="$(curl -sf -X POST http://127.0.0.1:8000/v1/session -H 'Origin: http://127.0.0.1:8000' | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')"
+TTS_RES="$(curl -sS --max-time 60 -w 'HTTP=%{http_code} BYTES=%{size_download}' -o /dev/null \
+  -X POST http://127.0.0.1:8000/v1/audio/speech \
+  -H 'Origin: http://127.0.0.1:8000' -H "Authorization: Bearer $TOK" \
+  -H 'Content-Type: application/json' -d '{"text":"你好，語音就緒。"}')"
+echo "TTS check: $TTS_RES"
 VERIFY_EOF
 
 echo "==> [5/5] 完成！jasonliao 帳號完全未動。"

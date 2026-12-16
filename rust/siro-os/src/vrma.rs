@@ -438,8 +438,8 @@ impl MotionController {
     ) -> HashMap<String, f32> {
         let mut out: HashMap<String, f32> = HashMap::new();
 
-        // 1. Natural blink (every 2.8 - 5.5s, 0.16s smooth cycle; closed during sleep)
-        let mut blink_w: f32 = if pose_signal == "sleep" {
+        // 1. Natural blink (every 2.8 - 5.5s, 0.16s smooth cycle; closed only when truly sleeping & silent)
+        let mut blink_w: f32 = if pose_signal == "sleep" && !is_speaking && mouth_level <= 0.03 {
             1.0
         } else {
             if now >= self.next_blink_at {

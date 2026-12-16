@@ -37,6 +37,47 @@ fn private_audio_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// Prefer laptop built-in PCI mic (`alsa_input.pci-*`) over USB webcam mics unless overridden
+/// by `SIRO_MIC_SOURCE`. Excludes `.monitor` loopback sinks.
+pub fn resolve_preferred_mic_target() -> Option<String> {
+    if let Ok(explicit) = std::env::var("SIRO_MIC_SOURCE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let out = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut pci_mic: Option<String> = None;
+    let mut fallback_mic: Option<String> = None;
+    for line in stdout.lines() {
+        let mut cols = line.split_whitespace();
+        let _id = cols.next();
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        if name.contains(".monitor") {
+            continue;
+        }
+        if name.starts_with("alsa_input.pci-") {
+            pci_mic = Some(name.to_string());
+            break;
+        }
+        if fallback_mic.is_none() && name.starts_with("alsa_input.") && !name.contains("usb-") {
+            fallback_mic = Some(name.to_string());
+        }
+    }
+    pci_mic.or(fallback_mic)
+}
+
 /// Native PipeWire audio controller:
 /// - TTS playback via `pw-play` (private XDG_RUNTIME_DIR temp file, deleted after play) + RMS lip-sync
 /// - Manual Push-to-Talk via `pw-record`
@@ -134,7 +175,11 @@ impl NativeAudio {
         }
         let path = private_audio_dir().join(format!("mic-{}.wav", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let child = Command::new("pw-record")
+        let mut cmd = Command::new("pw-record");
+        if let Some(target) = resolve_preferred_mic_target() {
+            cmd.arg("--target").arg(target);
+        }
+        let child = cmd
             .args(["--format=s16", "--rate=16000", "--channels=1"])
             .arg(&path)
             .stdin(Stdio::null())
@@ -183,7 +228,11 @@ impl NativeAudio {
 
         std::thread::spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
-                let mut child = match Command::new("pw-record")
+                let mut cmd = Command::new("pw-record");
+                if let Some(target) = resolve_preferred_mic_target() {
+                    cmd.arg("--target").arg(target);
+                }
+                let mut child = match cmd
                     .args([
                         "--raw",
                         "--format=s16",

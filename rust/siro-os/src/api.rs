@@ -319,6 +319,8 @@ async fn synthesize_and_play(
     token: String,
     text: String,
     audio: NativeAudio,
+    state: Arc<Mutex<ShellState>>,
+    ctx: egui::Context,
 ) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -326,16 +328,31 @@ async fn synthesize_and_play(
     }
     let resp = client
         .post(format!("{base_url}/v1/audio/speech"))
+        .timeout(Duration::from_secs(90))
         .header("Origin", &base_url)
         .bearer_auth(token)
         .json(&SpeechPayload { text: trimmed })
         .send()
         .await;
-    if let Ok(r) = resp
-        && r.status().is_success()
-        && let Ok(bytes) = r.bytes().await
-    {
-        audio.play_bytes(&bytes);
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            if let Ok(bytes) = r.bytes().await {
+                audio.play_bytes(&bytes);
+            }
+        }
+        Ok(r) => {
+            let code = r.status().as_u16();
+            let mut s = state.lock().unwrap();
+            s.route_notice = format!("語音合成失敗（HTTP {code}）");
+            s.bump();
+            ctx.request_repaint();
+        }
+        Err(err) => {
+            let mut s = state.lock().unwrap();
+            s.route_notice = format!("語音合成逾時／失敗：{err}");
+            s.bump();
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -539,9 +556,19 @@ async fn run_backend(
                                                 let b = base_clone.clone();
                                                 let t = token.clone();
                                                 let a = audio_clone.clone();
+                                                let st = Arc::clone(&state_clone);
+                                                let cx = ctx_clone.clone();
                                                 tokio::spawn(async move {
-                                                    synthesize_and_play(c, b, t, spoken_line, a)
-                                                        .await;
+                                                    synthesize_and_play(
+                                                        c,
+                                                        b,
+                                                        t,
+                                                        spoken_line,
+                                                        a,
+                                                        st,
+                                                        cx,
+                                                    )
+                                                    .await;
                                                 });
                                             }
                                             ctx_clone.request_repaint();

@@ -42,15 +42,48 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 
-# Unmute default speaker
+# Unmute default speaker and prefer laptop built-in PCI microphone over USB webcam mic
 if command -v wpctl >/dev/null 2>&1; then
   wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 >/dev/null 2>&1 || true
   wpctl set-volume @DEFAULT_AUDIO_SINK@ "${SIRO_KIOSK_VOLUME:-0.85}" >/dev/null 2>&1 || true
+fi
+if command -v pactl >/dev/null 2>&1; then
+  laptop_mic="$(pactl list short sources 2>/dev/null | awk '$2 ~ /^alsa_input\.pci-/ && $2 !~ /\.monitor$/ {print $2; exit}')"
+  if [[ -n "$laptop_mic" ]]; then
+    pactl set-default-source "$laptop_mic" >/dev/null 2>&1 || true
+    pactl set-source-mute "$laptop_mic" 0 >/dev/null 2>&1 || true
+    pactl set-source-volume "$laptop_mic" 100% >/dev/null 2>&1 || true
+  fi
+fi
+
+# Ensure fcitx5 has Traditional Chinese Chewing (新酷音注音) configured
+fcitx_profile="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5/profile"
+if [[ ! -f "$fcitx_profile" ]] || ! grep -q '^Name=chewing$' "$fcitx_profile"; then
+  mkdir -p "$(dirname "$fcitx_profile")"
+  cat >"$fcitx_profile" <<'FCITX_EOF'
+[Groups/0]
+Name=預設
+Default Layout=us
+DefaultIM=chewing
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=chewing
+Layout=
+
+[GroupOrder]
+0=預設
+FCITX_EOF
 fi
 
 export XMODIFIERS="@im=fcitx"
 export GTK_IM_MODULE="fcitx"
 export QT_IM_MODULE="fcitx"
+export SDL_IM_MODULE="fcitx"
+export INPUT_METHOD="fcitx"
 export SIRO_GATEWAY_URL="http://127.0.0.1:${port}"
 export SIRO_VRM_PATH="${SIRO_VRM_PATH:-$repo_root/config/body-assets/siro-vrm/model.vrm}"
 export SIRO_VRM_MOTIONS_DIR="${SIRO_VRM_MOTIONS_DIR:-$repo_root/models/vrm-renderer/motions}"

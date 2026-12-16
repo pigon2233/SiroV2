@@ -80,23 +80,46 @@ class GsvLocalTTS:
         self._startup_timeout = startup_timeout
         self._render_timeout = render_timeout
         self._process: asyncio.subprocess.Process | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail: str = ""
         self._lock = asyncio.Lock()
         self.ready_info: dict[str, object] = {}
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        while True:
+            chunk = await stream.read(4096)
+            if not chunk:
+                break
+            self._stderr_tail = (self._stderr_tail + chunk.decode("utf-8", errors="replace"))[
+                -1000:
+            ]
 
     async def _ensure_worker(self) -> asyncio.subprocess.Process:
         if self._process is not None and self._process.returncode is None:
             return self._process
+        worker_env = dict(os.environ)
+        if Path("/usr/share/nltk_data").is_dir() and not worker_env.get("NLTK_DATA"):
+            worker_env["NLTK_DATA"] = "/usr/share/nltk_data"
+        self._stderr_tail = ""
         self._process = await asyncio.create_subprocess_exec(
             *self._command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
             cwd=self._cwd,
+            env=worker_env,
             limit=MAX_REPLY_BYTES,
         )
+        if self._process.stderr is not None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(self._process.stderr))
         try:
             ready = await self._read_json(self._process, self._startup_timeout)
         except Exception:
+            if self._stderr_task is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._stderr_task, 1.0)
+            if self._stderr_tail.strip():
+                logger.warning("gsv worker startup stderr: %s", self._stderr_tail[-400:].strip())
             await self._kill()
             raise
         if ready.get("ready") is not True:
@@ -148,19 +171,29 @@ class GsvLocalTTS:
 
     async def _kill(self) -> None:
         process, self._process = self._process, None
+        task, self._stderr_task = self._stderr_task, None
         if process is not None and process.returncode is None:
             process.kill()
             with contextlib.suppress(Exception):
                 await process.wait()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(Exception):
+                await task
 
     async def close(self) -> None:
         process = self._process
+        task, self._stderr_task = self._stderr_task, None
         if process is not None and process.returncode is None and process.stdin is not None:
             process.stdin.close()
             try:
                 await asyncio.wait_for(process.wait(), 10)
             except TimeoutError:
                 await self._kill()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(Exception):
+                await task
         self._process = None
 
 
