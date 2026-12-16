@@ -71,6 +71,7 @@ if [[ -n "$OLD" && -d "$OLD" && "$OLD" != "$CUR" ]]; then
   fi
   if [[ -f "$OLD/config/.env.local" ]]; then
     cp -a "$OLD/config/.env.local" "$CUR/config/.env.local"
+    chmod u+w "$CUR/config/.env.local" || true
   fi
 fi
 
@@ -96,6 +97,9 @@ uv pip install --python .venv/bin/python "$STAGE_DIR"/siro_companion-*.whl
 # and release config/.env.local
 for ENV_FILE in /home/siro/siro/config/.env.local "$CUR/config/.env.local"; do
   mkdir -p "$(dirname "$ENV_FILE")"
+  if [[ -f "$ENV_FILE" ]]; then
+    chmod u+w "$ENV_FILE" || true
+  fi
   touch "$ENV_FILE"
   for k in \
     SIRO_COMPANION_CORE_STANCE \
