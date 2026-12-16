@@ -362,18 +362,25 @@ class _AvatarStateStore:
     def current(self) -> dict[str, object]:
         if self._override is not None:
             return dict(self._override)
-        state_file = Path.home() / "siro" / "brain" / "state" / "now.json"
-        if state_file.exists():
-            try:
-                data = json.loads(state_file.read_text(encoding="utf-8"))
-                return {
-                    "pose": str(data.get("action") or "idle"),
-                    "caption": str(data.get("action_why") or ""),
-                    "expression": "neutral",
-                    "updated_at": str(data.get("at") or ""),
-                }
-            except (OSError, ValueError):
-                pass
+        xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+        state_base = Path(xdg_state) if xdg_state else Path.home() / ".local" / "state"
+        writable_signal = state_base / "siro-os" / "siro-state.json"
+        now_file = Path.home() / "siro" / "brain" / "state" / "now.json"
+        for candidate in (writable_signal, now_file):
+            if candidate.is_file():
+                try:
+                    data = json.loads(candidate.read_text(encoding="utf-8"))
+                    pose = str(data.get("action") or data.get("pose") or "idle")
+                    caption = str(data.get("action_why") or data.get("reason") or "")
+                    updated = str(data.get("at") or "")
+                    return {
+                        "pose": pose,
+                        "caption": caption,
+                        "expression": "neutral",
+                        "updated_at": updated,
+                    }
+                except (OSError, ValueError):
+                    continue
         return {"pose": "idle", "caption": "", "expression": "neutral", "updated_at": ""}
 
 

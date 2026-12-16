@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Status bar feed for SIRO OS Sway bottom bar (avoids Sway quote-stripping issues).
+set -euo pipefail
+
+while true; do
+  printf 'SIRO OS  |  Super+1: SIRO主場  Super+Tab: 切換視窗  Super+Enter: 終端機  Super+B: 瀏覽器  |  %s\n' \
+    "$(date '+%H:%M')"
+  sleep 15
+done

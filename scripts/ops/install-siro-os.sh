@@ -48,7 +48,7 @@ CUR="$(readlink -f /home/siro/siro/current)"
 chmod -R u+w "$CUR" || true
 mkdir -p "$CUR/rust/siro-os/target/release"
 cp -a "$STAGE_DIR/siro-os-shell" "$CUR/rust/siro-os/target/release/siro-os-shell.new"
-chmod +x "$CUR/rust/siro-os/target/release/siro-os-shell.new" "$CUR/scripts/start-siro-os"
+chmod +x "$CUR/rust/siro-os/target/release/siro-os-shell.new" "$CUR/scripts/start-siro-os" "$CUR/scripts/siro-os-status-bar"
 mv -f "$CUR/rust/siro-os/target/release/siro-os-shell.new" "$CUR/rust/siro-os/target/release/siro-os-shell"
 
 # Preserve local models & .env.local from previous release
@@ -103,6 +103,48 @@ Layout=
 [GroupOrder]
 0=預設
 FCITX_EOF
+
+# Point brain/state/signal.py away from read-only releases/*/models/vrm-renderer/siro-state.json
+# to writable ~/.local/state/siro-os/siro-state.json (served by gateway at /vrm/siro-state.json)
+mkdir -p /home/siro/.local/state/siro-os
+SIGNAL_PY="/home/siro/siro/brain/state/signal.py"
+if [[ -f "$SIGNAL_PY" ]]; then
+  python3 - "$SIGNAL_PY" <<'SIG_PY'
+import re
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+new_path = "/home/siro/.local/state/siro-os/siro-state.json"
+updated = re.sub(
+    r"/home/siro/siro/(?:current|releases/[^/]+)/models/vrm-renderer/siro-state\.json",
+    new_path,
+    src,
+)
+# Handle Path(...) / "models" / "vrm-renderer" / "siro-state.json" or string join patterns
+new_lines = []
+for line in updated.splitlines(keepends=True):
+    if "vrm-renderer" in line and "siro-state.json" in line and "=" in line:
+        lhs, rhs = line.split("=", 1)
+        if "Path(" in rhs or "/" in rhs:
+            nl = "\n" if line.endswith("\n") else ""
+            if "Path(" in rhs or "Path." in rhs:
+                line = f'{lhs}= Path("{new_path}"){nl}'
+            else:
+                line = f'{lhs}= "{new_path}"{nl}'
+    new_lines.append(line)
+updated = "".join(new_lines)
+if updated != src:
+    bak = p.with_suffix(".py.bak-before-writable-state")
+    if not bak.exists():
+        bak.write_text(src, encoding="utf-8")
+    p.write_text(updated, encoding="utf-8")
+    print(f"  patched {p} -> {new_path}")
+if "vrm-renderer" in updated and "siro-state.json" in updated:
+    print(f"  WARNING: {p} still references vrm-renderer/siro-state.json; check manually!")
+SIG_PY
+fi
 
 # Switch siro's PipeWire default audio source to the laptop's built-in PCI microphone (not USB webcam)
 if command -v pactl >/dev/null 2>&1; then
@@ -206,9 +248,15 @@ curl -sf http://127.0.0.1:8000/health/ready && echo ""
 curl -sf http://127.0.0.1:8000/v1/brain/status && echo ""
 curl -sf http://127.0.0.1:8000/v1/brain/companion && echo ""
 curl -sf http://127.0.0.1:8000/v1/brain/questions && echo ""
-# Reload fcitx5 inside active Sway Wayland session if running so Chewing activates immediately
+# Reload fcitx5 and fix live Sway status bar config if Sway is currently running
 SWAY_SOCK="$(ls /run/user/$(id -u)/sway-ipc.*.sock 2>/dev/null | head -n 1 || true)"
 if [[ -n "$SWAY_SOCK" ]]; then
+  for sway_tmp in /run/user/$(id -u)/siro-os-sway.*; do
+    if [[ -f "$sway_tmp" ]] && grep -q 'status_command while true' "$sway_tmp"; then
+      sed -i 's|status_command while true.*|status_command /home/siro/siro/current/scripts/siro-os-status-bar|' "$sway_tmp"
+      SWAYSOCK="$SWAY_SOCK" swaymsg reload >/dev/null 2>&1 || true
+    fi
+  done
   SWAYSOCK="$SWAY_SOCK" swaymsg 'exec fcitx5 -d --replace' >/dev/null 2>&1 || true
 fi
 # Warm up & verify local GPT-SoVITS TTS

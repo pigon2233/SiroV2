@@ -1832,6 +1832,26 @@ def create_app(
                 vrm_model, media_type="model/gltf-binary", headers={"Cache-Control": "no-store"}
             )
 
+        @app.get("/vrm/siro-state.json")
+        async def vrm_state_signal() -> FileResponse:
+            # Prefer writable ~/.local/state/siro-os/siro-state.json (releases/* is read-only)
+            override = os.environ.get("SIRO_STATE_JSON_PATH", "").strip()
+            xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+            state_dir = Path(xdg_state) if xdg_state else Path.home() / ".local" / "state"
+            candidates = [
+                *(Path(override) for _ in (1,) if override),
+                state_dir / "siro-os" / "siro-state.json",
+                vrm_dist / "siro-state.json",
+            ]
+            for cand in candidates:
+                if cand.is_file():
+                    return FileResponse(
+                        cand,
+                        media_type="application/json",
+                        headers={"Cache-Control": "no-store"},
+                    )
+            raise HTTPException(status_code=404, detail="siro-state.json not found")
+
         app.mount("/vrm", StaticFiles(directory=vrm_dist, html=True), name="vrm")
     if live2d_dist is not None:
         app.mount("/live2d", StaticFiles(directory=live2d_dist, html=True), name="live2d")
