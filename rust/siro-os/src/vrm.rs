@@ -33,10 +33,36 @@ struct CameraUniform {
 struct MaterialUniform {
     base_color: [f32; 4],
     shade_color: [f32; 4],
-    alpha_cutoff: f32,
-    is_mask: f32,
-    is_blend: f32,
-    is_face: f32,
+    outline_color: [f32; 4],
+    params0: [f32; 4], // [alpha_cutoff, is_mask, is_blend, outline_width]
+    params1: [f32; 4], // [shading_shift, shading_toony, gi_equalization, is_skin]
+}
+
+#[derive(Clone, Debug)]
+struct MToonMeta {
+    shade_color: [f32; 3],
+    shade_tex_index: Option<usize>,
+    shading_shift: f32,
+    shading_toony: f32,
+    gi_equalization: f32,
+    outline_width: f32,
+    outline_color: [f32; 3],
+    outline_lighting_mix: f32,
+}
+
+impl Default for MToonMeta {
+    fn default() -> Self {
+        Self {
+            shade_color: [0.90, 0.82, 0.86],
+            shade_tex_index: None,
+            shading_shift: -0.05,
+            shading_toony: 0.90,
+            gi_equalization: 0.90,
+            outline_width: 0.0,
+            outline_color: [0.06, 0.01, 0.015],
+            outline_lighting_mix: 0.0,
+        }
+    }
 }
 
 struct NodeRest {
@@ -63,6 +89,7 @@ struct GpuPrimitive {
     is_mask: bool,
     is_blend: bool,
     double_sided: bool,
+    has_outline: bool,
     morph: Option<MorphData>,
 }
 
@@ -73,6 +100,7 @@ pub struct VrmRenderer {
     mask_nocull_pipeline: wgpu::RenderPipeline,
     blend_cull_pipeline: wgpu::RenderPipeline,
     blend_nocull_pipeline: wgpu::RenderPipeline,
+    outline_pipeline: wgpu::RenderPipeline,
     scene_bind_group: wgpu::BindGroup,
     camera_buf: wgpu::Buffer,
     joints_buf: wgpu::Buffer,
@@ -107,7 +135,7 @@ impl VrmRenderer {
         let (doc, buffers, images) = gltf::import(path)
             .map_err(|e| format!("failed to import VRM {}: {e}", path.display()))?;
 
-        let (human_bones, expr_bindings, mtoon_shades) = parse_vrm_metadata(path);
+        let (human_bones, expr_bindings, mtoon_metas) = parse_vrm_metadata(path);
         let motions = match motions_dir {
             Some(dir) if dir.is_dir() => MotionController::load_dir(dir),
             _ => MotionController::load_dir(Path::new("")),
@@ -223,7 +251,7 @@ impl VrmRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -245,6 +273,16 @@ impl VrmRenderer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -311,12 +349,13 @@ impl VrmRenderer {
             false,
             false,
         );
+        let outline_pipeline = build_outline_pipeline(device, &pipeline_layout, &shader, target_format);
 
         let init_cam = CameraUniform {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 1.38, 1.55, 1.0],
-            light_dir: [0.28, 0.82, 0.50, 0.0],
-            rim_color: [0.85, 0.90, 0.98, 0.04],
+            light_dir: [0.34, 0.55, 0.76, 0.0],
+            rim_color: [0.85, 0.90, 0.98, 0.03],
         };
         let camera_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vrm_camera_buf"),
@@ -367,8 +406,11 @@ impl VrmRenderer {
             gpu_image_views.push(upload_rgba_texture(device, queue, tw, th, &rgba));
         }
 
+        // Map glTF texture index -> image index for shadeMultiplyTexture lookup
+        let tex_to_img: Vec<usize> = doc.textures().map(|t| t.source().index()).collect();
+
         // Materials
-        let mut mat_entries: Vec<(wgpu::BindGroup, bool, bool, bool)> = Vec::new();
+        let mut mat_entries: Vec<(wgpu::BindGroup, bool, bool, bool, bool)> = Vec::new();
         for (mat_i, material) in doc.materials().enumerate() {
             let pbr = material.pbr_metallic_roughness();
             let base_color = pbr.base_color_factor();
@@ -378,24 +420,46 @@ impl VrmRenderer {
             let alpha_cutoff = material.alpha_cutoff().unwrap_or(0.5);
             let double_sided = material.double_sided();
             let mat_name = material.name().unwrap_or("").to_ascii_lowercase();
-            let is_face = mat_name.contains("face") || mat_name.contains("skin");
-            let shade_rgb = mtoon_shades
-                .get(mat_i)
-                .copied()
-                .unwrap_or([0.90, 0.82, 0.86]);
+            let is_skin = mat_name.contains("skin") || mat_name.contains("face_00");
+            let meta = mtoon_metas.get(mat_i).cloned().unwrap_or_default();
 
-            let tex_view = pbr
+            let base_view = pbr
                 .base_color_texture()
                 .and_then(|info| gpu_image_views.get(info.texture().source().index()))
                 .unwrap_or(&fallback_view);
+            let shade_view = meta
+                .shade_tex_index
+                .and_then(|tid| tex_to_img.get(tid).copied())
+                .and_then(|img_i| gpu_image_views.get(img_i))
+                .unwrap_or(base_view);
 
+            let has_outline = !is_blend && meta.outline_width > 0.00001;
             let mat_uniform = MaterialUniform {
                 base_color,
-                shade_color: [shade_rgb[0], shade_rgb[1], shade_rgb[2], 1.0],
-                alpha_cutoff,
-                is_mask: if is_mask { 1.0 } else { 0.0 },
-                is_blend: if is_blend { 1.0 } else { 0.0 },
-                is_face: if is_face { 1.0 } else { 0.0 },
+                shade_color: [
+                    meta.shade_color[0],
+                    meta.shade_color[1],
+                    meta.shade_color[2],
+                    1.0,
+                ],
+                outline_color: [
+                    meta.outline_color[0],
+                    meta.outline_color[1],
+                    meta.outline_color[2],
+                    meta.outline_lighting_mix,
+                ],
+                params0: [
+                    alpha_cutoff,
+                    if is_mask { 1.0 } else { 0.0 },
+                    if is_blend { 1.0 } else { 0.0 },
+                    meta.outline_width,
+                ],
+                params1: [
+                    meta.shading_shift,
+                    meta.shading_toony,
+                    meta.gi_equalization,
+                    if is_skin { 1.0 } else { 0.0 },
+                ],
             };
             let mat_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vrm_mat_buf"),
@@ -415,15 +479,19 @@ impl VrmRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(tex_view),
+                        resource: wgpu::BindingResource::TextureView(base_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(shade_view),
+                    },
                 ],
             });
-            mat_entries.push((bg, is_mask, is_blend, double_sided));
+            mat_entries.push((bg, is_mask, is_blend, double_sided, has_outline));
         }
 
         // Build meshes + sparse morph target deltas for Face expressions
@@ -531,7 +599,9 @@ impl VrmRenderer {
                 queue.write_buffer(&index_buf, 0, bytemuck::cast_slice(&indices));
 
                 let mat_idx = prim.material().index().unwrap_or(0);
-                if let Some((bg, is_mask, is_blend, double_sided)) = mat_entries.get(mat_idx) {
+                if let Some((bg, is_mask, is_blend, double_sided, has_outline)) =
+                    mat_entries.get(mat_idx)
+                {
                     primitives.push(GpuPrimitive {
                         vertex_buf,
                         index_buf,
@@ -540,6 +610,7 @@ impl VrmRenderer {
                         is_mask: *is_mask,
                         is_blend: *is_blend,
                         double_sided: *double_sided,
+                        has_outline: *has_outline,
                         morph,
                     });
                 }
@@ -556,6 +627,7 @@ impl VrmRenderer {
             mask_nocull_pipeline,
             blend_cull_pipeline,
             blend_nocull_pipeline,
+            outline_pipeline,
             scene_bind_group,
             camera_buf,
             joints_buf,
@@ -698,13 +770,13 @@ impl VrmRenderer {
         let view = Mat4::look_at_rh(cam_pos, target, Vec3::Y);
         let proj = Mat4::perspective_rh(fov_rad, aspect, 0.05, 30.0);
 
-        // Ultra-subtle neutral rim only; no neon glow halo around hair/background
-        let rim_color = [0.85, 0.90, 0.98, 0.04];
+        // Ultra-subtle neutral rim only; light direction matches renderers/vrm (1.0, 1.6, 2.2)
+        let rim_color = [0.85, 0.90, 0.98, 0.03];
 
         let cam_uniform = CameraUniform {
             view_proj: (proj * view).to_cols_array_2d(),
             camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
-            light_dir: [0.28, 0.82, 0.50, 0.0],
+            light_dir: [0.34, 0.55, 0.76, 0.0],
             rim_color,
         };
         render_state
@@ -747,6 +819,19 @@ impl VrmRenderer {
             });
 
             rpass.set_bind_group(0, &self.scene_bind_group, &[]);
+            // 1) Inverted-hull MToon outline pass (clean anime jawline/neck/body contour)
+            rpass.set_pipeline(&self.outline_pipeline);
+            for prim in &self.primitives {
+                if !prim.has_outline {
+                    continue;
+                }
+                rpass.set_bind_group(1, &prim.material_bind_group, &[]);
+                rpass.set_vertex_buffer(0, prim.vertex_buf.slice(..));
+                rpass.set_index_buffer(prim.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..prim.index_count, 0, 0..1);
+            }
+
+            // 2) Main MToon shaded passes (opaque/mask first, blend second)
             for prim in &self.primitives {
                 let pipeline = match (prim.is_blend, prim.is_mask, prim.double_sided) {
                     (true, _, false) => &self.blend_cull_pipeline,
@@ -967,39 +1052,74 @@ impl VrmRenderer {
 
 type ExprBindingMap = HashMap<String, Vec<(usize, usize, f32)>>;
 
-fn parse_vrm_metadata(path: &Path) -> (HashMap<String, usize>, ExprBindingMap, Vec<[f32; 3]>) {
+fn parse_vrm_metadata(path: &Path) -> (HashMap<String, usize>, ExprBindingMap, Vec<MToonMeta>) {
     let mut bones = HashMap::new();
     let mut exprs: ExprBindingMap = HashMap::new();
-    let mut shades: Vec<[f32; 3]> = Vec::new();
+    let mut metas: Vec<MToonMeta> = Vec::new();
     let Ok(bytes) = std::fs::read(path) else {
-        return (bones, exprs, shades);
+        return (bones, exprs, metas);
     };
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
-        return (bones, exprs, shades);
+        return (bones, exprs, metas);
     }
     let chunk_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
     if bytes.len() < 20 + chunk_len {
-        return (bones, exprs, shades);
+        return (bones, exprs, metas);
     }
     let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes[20..20 + chunk_len]) else {
-        return (bones, exprs, shades);
+        return (bones, exprs, metas);
     };
 
     if let Some(mats) = root.get("materials").and_then(|v| v.as_array()) {
         for m in mats {
-            let sf = m
-                .pointer("/extensions/VRMC_materials_mtoon/shadeColorFactor")
-                .and_then(|v| v.as_array())
-                .filter(|a| a.len() >= 3)
-                .map(|a| {
-                    [
-                        a[0].as_f64().unwrap_or(0.90) as f32,
-                        a[1].as_f64().unwrap_or(0.82) as f32,
-                        a[2].as_f64().unwrap_or(0.86) as f32,
-                    ]
-                })
-                .unwrap_or([0.90, 0.82, 0.86]);
-            shades.push(sf);
+            let mut meta = MToonMeta::default();
+            if let Some(ext) = m.pointer("/extensions/VRMC_materials_mtoon") {
+                if let Some(a) = ext.get("shadeColorFactor").and_then(|v| v.as_array()) {
+                    if a.len() >= 3 {
+                        meta.shade_color = [
+                            a[0].as_f64().unwrap_or(1.0) as f32,
+                            a[1].as_f64().unwrap_or(1.0) as f32,
+                            a[2].as_f64().unwrap_or(1.0) as f32,
+                        ];
+                    }
+                }
+                meta.shade_tex_index = ext
+                    .pointer("/shadeMultiplyTexture/index")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                if let Some(s) = ext.get("shadingShiftFactor").and_then(|v| v.as_f64()) {
+                    meta.shading_shift = s as f32;
+                }
+                if let Some(t) = ext.get("shadingToonyFactor").and_then(|v| v.as_f64()) {
+                    meta.shading_toony = t as f32;
+                }
+                if let Some(g) = ext.get("giEqualizationFactor").and_then(|v| v.as_f64()) {
+                    meta.gi_equalization = g as f32;
+                }
+                let outline_mode = ext
+                    .get("outlineWidthMode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none");
+                if outline_mode == "worldCoordinates" {
+                    meta.outline_width = ext
+                        .get("outlineWidthFactor")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0) as f32;
+                }
+                if let Some(a) = ext.get("outlineColorFactor").and_then(|v| v.as_array()) {
+                    if a.len() >= 3 {
+                        meta.outline_color = [
+                            a[0].as_f64().unwrap_or(0.06) as f32,
+                            a[1].as_f64().unwrap_or(0.01) as f32,
+                            a[2].as_f64().unwrap_or(0.015) as f32,
+                        ];
+                    }
+                }
+                if let Some(mix) = ext.get("outlineLightingMixFactor").and_then(|v| v.as_f64()) {
+                    meta.outline_lighting_mix = mix as f32;
+                }
+            }
+            metas.push(meta);
         }
     }
 
@@ -1049,7 +1169,7 @@ fn parse_vrm_metadata(path: &Path) -> (HashMap<String, usize>, ExprBindingMap, V
         }
     }
 
-    (bones, exprs, shades)
+    (bones, exprs, metas)
 }
 
 fn compute_rest_rot(
@@ -1276,6 +1396,83 @@ fn build_pipeline(
             count: MSAA_SAMPLES,
             mask: !0,
             alpha_to_coverage_enabled: alpha_to_coverage,
+        },
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn build_outline_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("vrm_outline_pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_outline"),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<VrmVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x3,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 12,
+                        shader_location: 1,
+                        format: wgpu::VertexFormat::Float32x3,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 24,
+                        shader_location: 2,
+                        format: wgpu::VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 32,
+                        shader_location: 3,
+                        format: wgpu::VertexFormat::Uint32x4,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 48,
+                        shader_location: 4,
+                        format: wgpu::VertexFormat::Float32x4,
+                    },
+                ],
+            }],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_outline"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Front),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
         },
         multiview: None,
         cache: None,
