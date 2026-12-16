@@ -18,6 +18,8 @@ if [[ ! -d "$STAGE_DIR/repo.git" || ! -x "$STAGE_DIR/siro-os-shell" || ! -x "$ST
 fi
 
 echo "==> [1/5] 同步 main 與標籤 $TAG 進 /srv/siro.git，再從 /srv/siro.git 部署到 siro"
+install -d -o siro -g siro -m 0755 /home/siro/siro/models
+chown -R siro:siro /home/siro/siro/models
 sudo -iu siro bash -euo pipefail -s -- "$TAG" "$STAGE_DIR" <<'SIRO_EOF'
 TAG="$1"
 STAGE_DIR="$2"
