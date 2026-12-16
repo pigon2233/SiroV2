@@ -160,9 +160,18 @@ class BrainService:
         now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %A")
         answering = self._answering()
         pending, self.pending_question = self.pending_question, None
+        os_hint = (
+            "\n（SIRO OS 本機控制 API，免 token："
+            "視窗/開程式 POST /v1/brain/os/command "
+            '{"action":"launch|focus_home|focus_window|split_side_by_side|close_window|sway_cmd","target":"..."}；'
+            "查視窗 GET /v1/brain/os/windows；"
+            '投射卡片到螢幕 POST /v1/brain/os/projections {"title":"...","body":"...","kind":"info|alert"}；'
+            '硬體音量/電源 GET|POST /v1/brain/os/system {"action":"set_volume|toggle_mute|power_profile","value":"..."}；'
+            '3D角色姿態 POST /v1/brain/os/avatar {"pose":"idle|attention|think|notebook|stretch|sleep","caption":"..."}）'
+        )
         if answering and pending is not None:
-            return f"[{now}] 主人回答了你剛才的問題（{pending[0]}）：{task}"
-        return f"[{now}] 主人透過 SIRO 交辦：{task}"
+            return f"[{now}] 主人回答了你剛才的問題（{pending[0]}）：{task}{os_hint}"
+        return f"[{now}] 主人透過 SIRO 交辦：{task}{os_hint}"
 
     def _free(self, preferred: BrainRunner | None = None) -> BrainRunner | None:
         for runner in [preferred] if preferred is not None else self.runners:

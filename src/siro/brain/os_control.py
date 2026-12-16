@@ -218,6 +218,139 @@ def execute_os_command(action: str, target: str = "") -> dict[str, object]:
     return {"ok": False, "detail": f"unknown action: {action}"}
 
 
+def read_os_system_status() -> dict[str, object]:
+    """Reads live host vitals for SIRO OS: CPU temp, power profile, volume/mute."""
+    temp_c: float | None = None
+    for zone in sorted(glob.glob("/sys/class/thermal/thermal_zone*/temp")):
+        try:
+            raw = Path(zone).read_text(encoding="utf-8").strip()
+            val = int(raw) / 1000.0
+            if 10.0 < val < 120.0:
+                temp_c = round(val, 1) if temp_c is None else max(temp_c, round(val, 1))
+        except (OSError, ValueError):
+            continue
+
+    power_profile = "unknown"
+    try:
+        proc = subprocess.run(
+            ["powerprofilesctl", "get"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            power_profile = proc.stdout.strip()
+    except OSError:
+        pass
+
+    volume_pct: int | None = None
+    muted = False
+    try:
+        proc = subprocess.run(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode == 0:
+            out = proc.stdout.strip()
+            muted = "[MUTED]" in out
+            m = re.search(r"Volume:\s*([0-9.]+)", out)
+            if m:
+                volume_pct = round(float(m.group(1)) * 100)
+    except OSError:
+        pass
+
+    return {
+        "temp_c": temp_c,
+        "power_profile": power_profile,
+        "volume_pct": volume_pct,
+        "muted": muted,
+    }
+
+
+def apply_os_system_action(action: str, value: str = "") -> dict[str, object]:
+    """Lets SIRO control host volume, mute, and power/cooling profile."""
+    try:
+        if action == "set_volume":
+            pct = max(0, min(150, int(float(value))))
+            proc = subprocess.run(
+                ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return {"ok": proc.returncode == 0, "volume_pct": pct, "detail": proc.stderr.strip()}
+        if action == "toggle_mute":
+            proc = subprocess.run(
+                ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return {"ok": proc.returncode == 0, "detail": proc.stderr.strip()}
+        if action == "power_profile":
+            if value not in {"power-saver", "balanced", "performance"}:
+                return {"ok": False, "detail": "profile must be power-saver|balanced|performance"}
+            proc = subprocess.run(
+                ["powerprofilesctl", "set", value],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return {
+                "ok": proc.returncode == 0,
+                "power_profile": value,
+                "detail": proc.stderr.strip(),
+            }
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "detail": str(exc)}
+    return {"ok": False, "detail": f"unknown system action: {action}"}
+
+
+class _AvatarStateStore:
+    """Tracks SIRO's current VRM pose/caption; falls back to brain/state/now.json if fresh."""
+
+    def __init__(self) -> None:
+        self._override: dict[str, object] | None = None
+
+    def set(
+        self, *, pose: str, caption: str = "", expression: str = "neutral"
+    ) -> dict[str, object]:
+        self._override = {
+            "pose": pose,
+            "caption": caption,
+            "expression": expression,
+            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        return dict(self._override)
+
+    def current(self) -> dict[str, object]:
+        if self._override is not None:
+            return dict(self._override)
+        state_file = Path.home() / "siro" / "brain" / "state" / "now.json"
+        if state_file.exists():
+            try:
+                data = json.loads(state_file.read_text(encoding="utf-8"))
+                return {
+                    "pose": str(data.get("action") or "idle"),
+                    "caption": str(data.get("action_why") or ""),
+                    "expression": "neutral",
+                    "updated_at": str(data.get("at") or ""),
+                }
+            except (OSError, ValueError):
+                pass
+        return {"pose": "idle", "caption": "", "expression": "neutral", "updated_at": ""}
+
+
+AVATAR_STATE = _AvatarStateStore()
+
+
 # ---- Projection cards (SIRO -> Rust shell HUD) --------------------------------------
 
 
@@ -272,6 +405,17 @@ class ProjectionBody(BaseModel):
     body: str = Field(default="", max_length=4000)
     kind: str = Field(default="info", max_length=32)
     image_path: str | None = Field(default=None, max_length=512)
+
+
+class SystemActionBody(BaseModel):
+    action: str = Field(min_length=2, max_length=64)
+    value: str = Field(default="", max_length=64)
+
+
+class AvatarBody(BaseModel):
+    pose: str = Field(default="idle", max_length=32)
+    caption: str = Field(default="", max_length=200)
+    expression: str = Field(default="neutral", max_length=32)
 
 
 def register_os_routes(router: APIRouter) -> None:
@@ -353,3 +497,23 @@ def register_os_routes(router: APIRouter) -> None:
     async def dismiss_projection(request: Request, card_id: str) -> dict[str, object]:
         local(request)
         return {"ok": PROJECTIONS.dismiss(card_id)}
+
+    @router.get("/os/system")
+    async def os_system_get(request: Request) -> dict[str, object]:
+        local(request)
+        return await asyncio.to_thread(read_os_system_status)
+
+    @router.post("/os/system")
+    async def os_system_post(request: Request, body: SystemActionBody) -> dict[str, object]:
+        local(request)
+        return await asyncio.to_thread(apply_os_system_action, body.action, body.value)
+
+    @router.get("/os/avatar")
+    async def os_avatar_get(request: Request) -> dict[str, object]:
+        local(request)
+        return await asyncio.to_thread(AVATAR_STATE.current)
+
+    @router.post("/os/avatar")
+    async def os_avatar_post(request: Request, body: AvatarBody) -> dict[str, object]:
+        local(request)
+        return AVATAR_STATE.set(pose=body.pose, caption=body.caption, expression=body.expression)

@@ -40,6 +40,7 @@ export XMODIFIERS="@im=fcitx"
 export GTK_IM_MODULE="fcitx"
 export QT_IM_MODULE="fcitx"
 export SIRO_GATEWAY_URL="http://127.0.0.1:${port}"
+export SIRO_VRM_PATH="${SIRO_VRM_PATH:-$repo_root/config/body-assets/siro-vrm/model.vrm}"
 
 conf="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/siro-os-sway.XXXXXX")"
 {
