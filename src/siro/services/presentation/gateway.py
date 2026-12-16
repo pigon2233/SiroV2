@@ -2982,7 +2982,16 @@ def _run_gateway(
                     routine_facts["home"] = judge_home(view, last_chat=chat, now=now)[0]
                     await controller.react_to_sensor(routine_facts)
 
+    from siro.presence import PresenceMonitor
+
+    presence_monitor = PresenceMonitor.from_env()
+    if brain is not None:
+        brain.presence = presence_monitor
+
     async def owner_around() -> bool:
+        cam_present = await asyncio.to_thread(presence_monitor.is_owner_present)
+        if cam_present is not None:
+            return cam_present
         now = datetime.now(UTC)
         home, why = judge_home(
             await routine_watcher.view(now), last_chat=await last_chat_at(shared_store), now=now

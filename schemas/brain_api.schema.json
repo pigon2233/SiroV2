@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://siro.local/schemas/brain_api.schema.json",
+  "title": "SIRO Frontend/Backend Shared Brain & OS API Contract",
+  "description": "Canonical message contract shared by Python gateway (src/siro/brain/) and Rust SIRO OS shell (rust/siro-os/src/api.rs).",
+  "$defs": {
+    "UsagePeriod": {
+      "type": "object",
+      "required": [
+        "calls",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cost_usd"
+      ],
+      "properties": {
+        "calls": { "type": "integer", "minimum": 0 },
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "cache_read_tokens": { "type": "integer", "minimum": 0 },
+        "cache_creation_tokens": { "type": "integer", "minimum": 0 },
+        "total_tokens": { "type": "integer", "minimum": 0 },
+        "cost_usd": { "type": "number", "minimum": 0 }
+      }
+    },
+    "UsageSummary": {
+      "type": "object",
+      "required": ["today", "week"],
+      "properties": {
+        "today": { "$ref": "#/$defs/UsagePeriod" },
+        "week": { "$ref": "#/$defs/UsagePeriod" }
+      }
+    },
+    "BrainStatus": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "busy",
+        "cooldown_until",
+        "chat_route",
+        "workers",
+        "tasks",
+        "queued_db",
+        "usage"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "available": { "type": "boolean" },
+        "busy": { "type": "boolean" },
+        "cooldown_until": { "type": ["string", "number", "null"] },
+        "chat_route": { "type": ["string", "null"] },
+        "workers": { "type": "array" },
+        "tasks": { "type": "array" },
+        "queued_db": { "type": "integer", "minimum": 0 },
+        "usage": { "oneOf": [{ "$ref": "#/$defs/UsageSummary" }, { "type": "null" }] },
+        "pending_question": { "type": ["string", "null"] }
+      }
+    },
+    "PresenceSnapshot": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "camera_available",
+        "present",
+        "face_count",
+        "confidence",
+        "backend",
+        "devices",
+        "last_seen_at",
+        "absent_seconds",
+        "detail"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "camera_available": { "type": "boolean" },
+        "present": { "type": ["boolean", "null"] },
+        "face_count": { "type": "integer", "minimum": 0 },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "backend": { "type": "string" },
+        "devices": { "type": "array", "items": { "type": "string" } },
+        "last_seen_at": { "type": ["number", "null"] },
+        "absent_seconds": { "type": ["number", "null"] },
+        "detail": { "type": "string" }
+      }
+    },
+    "SkillEntry": {
+      "type": "object",
+      "required": ["name", "description", "path", "scripts", "use_count", "last_used_at"],
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "path": { "type": "string" },
+        "scripts": { "type": "array", "items": { "type": "string" } },
+        "use_count": { "type": "integer", "minimum": 0 },
+        "last_used_at": { "type": ["number", "null"] }
+      }
+    },
+    "WsAssistantRouteNotice": {
+      "type": "object",
+      "required": ["type", "text"],
+      "properties": {
+        "type": { "const": "assistant_route_notice" },
+        "session_id": { "type": "string" },
+        "text": { "type": "string" }
+      }
+    },
+    "WorkstationSystem": {
+      "type": "object",
+      "required": ["cpu", "memory"],
+      "properties": {
+        "cpu": { "type": "number" },
+        "memory": { "type": "number" }
+      }
+    }
+  }
+}

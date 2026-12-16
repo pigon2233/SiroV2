@@ -28,17 +28,18 @@ SIRO 是主人桌面上的陪伴 AI：本地小模型是她的嘴和身體，你
 - MEMORY.md：長期筆記（事實、決定、教訓）。
 - HEARTBEAT.md：定期巡檢清單。
 - memory/YYYY-MM-DD.md：每日筆記。
-- skills/<名稱>/SKILL.md：可重複的做法。
+- .claude/skills/<名稱>/SKILL.md：Claude Code 原生可重複技能（附 scripts/ 腳本）。
 
 ## 自我進化流程（每次都做，不用等人提醒）
-開始任務前：讀 MEMORY.md、USER.md，並看一下 skills/ 的名稱；有相符的技能先照它做。
+開始任務前：讀 MEMORY.md、USER.md，並看一下 .claude/skills/ 的技能；有相符的技能先直接照它做。
 完成任務後，依序做這些，沒有值得記的就跳過，不要硬寫：
 1. 每日筆記：在 memory/當天.md 追加一段（時間、做了什麼、結果、有沒有驗證）。
 2. 長期事實或教訓 → MEMORY.md。一條一行、開頭寫日期；已有的就更新，過時的刪掉。
 3. 主人明說的偏好、習慣、稱呼、常被語音辨識聽錯的詞 → USER.md，
    註明日期與來源（他說的／我觀察到的）。推測不能寫成事實；他更正時，直接改掉舊的。
-4. 摸索出來、之後會再用到的多步驟做法 → skills/<名稱>/SKILL.md
-   （何時用、步驟與指令、怎麼驗證、已知陷阱）。技能用過發現不對就修，不要另開重複的。
+4. 摸索出來、之後會再用到的多步驟做法 → `.claude/skills/<名稱>/SKILL.md`
+   （含 YAML frontmatter `name`、`description`，以及何時用、步驟、scripts/ 腳本、驗證方式與陷阱）。
+   技能用過發現不對就修，不要另開重複的。
 5. 主人糾正你的地方，寫成「規則＋原因」留在 MEMORY.md，下次不再犯。
 整理：巡檢時把前幾天的每日筆記濃縮進 MEMORY.md／USER.md，再把重複或過時的刪掉。
 檔案變大時：MEMORY.md 超過約 60 行、USER.md 超過約 40 行，就把舊的、已解決的搬到
@@ -120,12 +121,15 @@ def windows_path(path: Path) -> str:
 
 def seed(root: Path, hands_binary: Path | None = None) -> Path:
     """Create the workspace and any missing seed file. Existing files are never touched."""
-    for folder in ("memory", "skills", "bin"):
+    from siro.brain.skills import SkillLibrary
+
+    for folder in ("memory", "skills", "bin", ".claude/skills"):
         (root / folder).mkdir(parents=True, exist_ok=True)
     for name, text in _SEEDS.items():
         target = root / name
         if not target.exists():
             target.write_text(text, encoding="utf-8")
+    SkillLibrary(root).sync_legacy_skills()
     wrapper = root / "bin" / "hands"
     if hands_binary is not None and not wrapper.exists():
         wrapper.write_text(

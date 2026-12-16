@@ -20,6 +20,7 @@ from siro.adapters.models.claude_resident import resident_enabled
 from siro.brain import telemetry, workspace
 from siro.brain.chat import ClaudeChatModel, route_is_claude
 from siro.brain.runner import BrainResult, BrainRunner, seed_workspace
+from siro.brain.skills import SkillLibrary
 from siro.brain.tasks_db import (
     VALID_LEVELS,
     TaskRecord,
@@ -28,6 +29,7 @@ from siro.brain.tasks_db import (
     set_global_task_store,
 )
 from siro.ports.models import LanguageModel, ToolDefinition
+from siro.presence.detector import PresenceMonitor
 from siro.self_upgrade.promote import notify_owner_telegram
 from siro.services.tools.claude import claude_binary
 
@@ -105,10 +107,13 @@ class BrainService:
         *,
         task_store: TaskStore | None = None,
         notify_fn: Callable[[str], bool] | None = None,
+        presence: PresenceMonitor | None = None,
     ) -> None:
         self.runner = runner  # slot 0: the heartbeat and the chat route use this one
         self.runners = [runner, *extra]
         self.task_store = task_store
+        self.skills = SkillLibrary(runner.root)
+        self.presence = presence
         if task_store is not None:
             set_global_task_store(task_store)
         self._notify_fn = notify_fn
@@ -500,7 +505,8 @@ class BrainService:
             '投射卡片 POST /v1/brain/os/projections {"title":"...","body":"..."}；'
             '音量/電源 GET|POST /v1/brain/os/system {"action":"...","value":"..."}；'
             '3D姿態 POST /v1/brain/os/avatar {"pose":"...","caption":"..."}；'
-            '排程 POST /v1/brain/schedule {"name":"...","cron":"0 8 * * *","goal":"..."}）'
+            '排程 POST /v1/brain/schedule {"name":"...","cron":"0 8 * * *","goal":"..."}）\n'
+            f"（{self.skills.prompt_hint()}）"
         )
         if answering and pending is not None:
             return f"[{now}] 主人回答了你剛才的問題（{pending[0]}）：{task}{os_hint}"
@@ -710,6 +716,13 @@ class GoalBody(BaseModel):
     level: str = "sonnet"
 
 
+class SkillBody(BaseModel):
+    name: str = Field(min_length=1, max_length=48)
+    description: str = Field(min_length=2, max_length=240)
+    body: str = Field(min_length=2, max_length=20000)
+    scripts: dict[str, str] | None = None
+
+
 def _companion_view() -> dict[str, object]:
     """Flags, guard limits and the tail of the proactive-opening telemetry; cheap file reads."""
     import json
@@ -890,6 +903,61 @@ def build_router(service: BrainService | None) -> APIRouter:
         if service is None or service.task_store is None:
             return {"report": ""}
         return {"report": service.task_store.build_daily_progress_report()}
+
+    @router.get("/skills")
+    def list_skills(request: Request) -> dict[str, object]:
+        """List Claude Code native skills under `<brain>/.claude/skills/`."""
+        local(request)
+        if service is None:
+            return {"skills": []}
+        return {"skills": [s.to_dict() for s in service.skills.list_skills()]}
+
+    @router.post("/skills")
+    def save_skill(request: Request, body: SkillBody) -> dict[str, object]:
+        """Create or update a native `.claude/skills/<name>/SKILL.md` entry."""
+        local(request)
+        if service is None:
+            raise HTTPException(status_code=503, detail="brain unavailable")
+        try:
+            entry = service.skills.save_skill(
+                body.name, body.description, body.body, scripts=body.scripts
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "skill": entry.to_dict()}
+
+    @router.delete("/skills/{name}")
+    def delete_skill(request: Request, name: str) -> dict[str, object]:
+        local(request)
+        if service is None:
+            raise HTTPException(status_code=503, detail="brain unavailable")
+        try:
+            removed = service.skills.delete_skill(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not removed:
+            raise HTTPException(status_code=404, detail="skill not found")
+        return {"ok": True, "deleted": name}
+
+    @router.get("/presence")
+    def presence_status(request: Request) -> dict[str, object]:
+        """Read-only camera presence status (never captures raw frames to disk)."""
+        local(request)
+        if service is None or service.presence is None:
+            return PresenceMonitor.from_env().snapshot().to_dict()
+        return service.presence.snapshot().to_dict()
+
+    @router.post("/presence/check")
+    async def presence_check(request: Request) -> dict[str, object]:
+        """Trigger one on-demand camera presence probe."""
+        local(request)
+        monitor = (
+            service.presence
+            if service is not None and service.presence is not None
+            else PresenceMonitor.from_env()
+        )
+        snap = await asyncio.to_thread(monitor.sample_once)
+        return snap.to_dict()
 
     from siro.brain.os_control import register_os_routes
 
