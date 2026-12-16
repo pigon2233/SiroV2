@@ -22,7 +22,6 @@ from siro.self_upgrade.gate import (
     collect_changed_files,
     find_protected_paths,
     run_gate,
-    verify_owner_approval,
 )
 from siro.self_upgrade.promote import (
     LiveCheckResult,
@@ -374,25 +373,22 @@ def test_promote_branch_auto_rollbacks_and_notifies_when_live_check_fails(tmp_pa
     assert "refs/tags/v0.1.16-laptop" not in list_remote_tags(str(bare))
 
 
-def test_verify_owner_approval_blocks_siro_self_approval(tmp_path: Path) -> None:
-    approval_dir = tmp_path / "approvals"
-    approval_dir.mkdir()
-    ok_siro, msg = verify_owner_approval(
-        head_commit="abcdef123456",
-        branch="siro/tamper",
-        approval_dir=approval_dir,
-        current_user="siro",
+def test_run_gate_unrestricted_env_allows_protected_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SIRO_GATE_UNRESTRICTED", "1")
+    steps = [GateStep("ruff", ("ruff", "check"), tmp_path)]
+    report = run_gate(
+        tmp_path,
+        steps=steps,
+        runner=lambda cmd, cwd: (0, "ok", ""),
+        changed_files=["scripts/siro-gate", "scripts/ops/setup-phase2-safety.sh"],
+        owner_approved=False,
     )
-    assert ok_siro is False
-    assert "cannot self-approve" in msg
-
-    ok_owner, _ = verify_owner_approval(
-        head_commit="abcdef123456",
-        branch="siro/tamper",
-        approval_dir=approval_dir,
-        current_user="jasonliao",
-    )
-    assert ok_owner is True
+    assert report.ok is True
+    assert report.exit_code == EXIT_OK
+    assert report.requires_owner_approval is False
+    assert report.owner_approved is True
 
 
 def test_prepare_clean_copy_hydrates_models_tokenizer_and_runtime(tmp_path: Path) -> None:

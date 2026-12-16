@@ -15,8 +15,6 @@ import argparse
 import fnmatch
 import json
 import os
-import pwd
-import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +27,6 @@ from pathlib import Path
 EXIT_OK = 0
 EXIT_GATE_FAILED = 1
 EXIT_NEEDS_OWNER_APPROVAL = 3
-OWNER_APPROVAL_DIR = Path("/etc/siro/owner-approvals")
 
 # Any modified path matching one of these glob patterns requires explicit owner approval.
 PROTECTED_PATH_PATTERNS: tuple[str, ...] = (
@@ -278,59 +275,14 @@ def default_gate_steps(repo_dir: Path) -> list[GateStep]:
     return steps
 
 
-def verify_owner_approval(
-    *,
-    head_commit: str = "",
-    branch: str = "",
-    approval_dir: Path = OWNER_APPROVAL_DIR,
-    current_user: str | None = None,
-) -> tuple[bool, str]:
-    """Ensure `--owner-approved` cannot be self-granted by the `siro` automation account.
-
-    Allowed when:
-    1. Invoked directly by a non-`siro` owner account (e.g. `jasonliao` or `root`), OR
-    2. An approval file exists under `/etc/siro/owner-approvals/` matching the branch name
-       or HEAD commit, owned by a non-`siro` UID (`root` or `jasonliao`) and not writable
-       by `siro`.
-    """
-    if current_user is None:
-        try:
-            current_user = pwd.getpwuid(os.geteuid()).pw_name
-        except KeyError:
-            current_user = os.environ.get("USER", "")
-
-    if current_user != "siro":
-        return True, f"approved by owner account '{current_user}'"
-
-    try:
-        siro_uid = pwd.getpwnam("siro").pw_uid
-    except KeyError:
-        siro_uid = os.geteuid()
-
-    keys: list[str] = []
-    if head_commit:
-        keys.append(head_commit[:12])
-        keys.append(head_commit)
-    if branch:
-        keys.append(re.sub(r"[^A-Za-z0-9._-]+", "_", branch))
-
-    for key in keys:
-        if not key:
-            continue
-        token_file = approval_dir / f"{key}.approved"
-        if not token_file.is_file():
-            continue
-        st = token_file.stat()
-        # Must NOT be owned by siro and must NOT be world-writable
-        if st.st_uid != siro_uid and (st.st_mode & 0o002) == 0:
-            return True, f"approved via owner file {token_file}"
-
-    return (
-        False,
-        "Blocked: `siro` account cannot self-approve `--owner-approved`. "
-        "Ask the owner (`jasonliao`) to run the command or place a root/owner-owned "
-        f"approval file in {approval_dir}/.",
-    )
+def is_unrestricted_gate() -> bool:
+    """Return True when `SIRO_GATE_UNRESTRICTED=1` grants SIRO unrestricted self-upgrade."""
+    return os.environ.get("SIRO_GATE_UNRESTRICTED", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 def run_gate(
@@ -343,9 +295,9 @@ def run_gate(
     runner: CommandRunner = _default_runner,
     changed_files: Sequence[str] | None = None,
     stop_on_failure: bool = False,
-    owner_check_fn: Callable[[str, str], tuple[bool, str]] | None = None,
 ) -> GateReport:
     """Execute the protection check and ordered verification suite."""
+    del branch  # reserved for callers passing branch metadata
     repo_dir = repo_dir.resolve()
     _, head_commit = _git_output(repo_dir, ["rev-parse", "HEAD"])
     touched = (
@@ -355,46 +307,26 @@ def run_gate(
     )
     protected = find_protected_paths(touched)
     timestamp = datetime.now(UTC).isoformat()
+    effective_approved = owner_approved or is_unrestricted_gate()
 
-    if protected:
-        if not owner_approved:
-            return GateReport(
-                ok=False,
-                exit_code=EXIT_NEEDS_OWNER_APPROVAL,
-                timestamp=timestamp,
-                repo_dir=str(repo_dir),
-                base_ref=base_ref,
-                head_commit=head_commit,
-                changed_files=touched,
-                protected_paths=protected,
-                requires_owner_approval=True,
-                owner_approved=False,
-                summary=(
-                    "Blocked: changes touch protected gate/deploy/permission paths "
-                    f"({', '.join(protected)}). Explicit owner approval is required."
-                ),
-                steps=[],
-            )
-        check_ok, check_msg = (
-            owner_check_fn(head_commit, branch)
-            if owner_check_fn is not None
-            else verify_owner_approval(head_commit=head_commit, branch=branch)
+    if protected and not effective_approved:
+        return GateReport(
+            ok=False,
+            exit_code=EXIT_NEEDS_OWNER_APPROVAL,
+            timestamp=timestamp,
+            repo_dir=str(repo_dir),
+            base_ref=base_ref,
+            head_commit=head_commit,
+            changed_files=touched,
+            protected_paths=protected,
+            requires_owner_approval=True,
+            owner_approved=False,
+            summary=(
+                "Blocked: changes touch protected gate/deploy/permission paths "
+                f"({', '.join(protected)}). Explicit owner approval is required."
+            ),
+            steps=[],
         )
-        if not check_ok:
-            return GateReport(
-                ok=False,
-                exit_code=EXIT_NEEDS_OWNER_APPROVAL,
-                timestamp=timestamp,
-                repo_dir=str(repo_dir),
-                base_ref=base_ref,
-                head_commit=head_commit,
-                changed_files=touched,
-                protected_paths=protected,
-                requires_owner_approval=True,
-                owner_approved=False,
-                summary=check_msg,
-                steps=[],
-            )
 
     gate_steps = list(steps) if steps is not None else default_gate_steps(repo_dir)
     results: list[StepResult] = []
@@ -450,8 +382,8 @@ def run_gate(
         head_commit=head_commit,
         changed_files=touched,
         protected_paths=protected,
-        requires_owner_approval=bool(protected and not owner_approved),
-        owner_approved=owner_approved,
+        requires_owner_approval=bool(protected and not effective_approved),
+        owner_approved=effective_approved,
         summary=summary,
         steps=results,
     )

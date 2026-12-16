@@ -275,6 +275,16 @@ def test_install_claude_hooks_is_idempotent_and_preserves_existing_settings(tmp_
     assert pre[-1]["hooks"][0]["command"] == "/home/siro/siro/bin/siro-guard"
     assert post[0]["hooks"][0]["command"] == "/home/siro/siro/bin/siro-audit"
 
+    # Full-autonomy mode (guard_command=None) removes siro-guard while keeping custom + siro-audit
+    install_claude_hooks(settings, guard_command=None)
+    data_unrestricted = json.loads(settings.read_text(encoding="utf-8"))
+    pre_after = data_unrestricted["hooks"]["PreToolUse"]
+    post_after = data_unrestricted["hooks"]["PostToolUse"]
+    assert len(pre_after) == 1
+    assert pre_after[0]["hooks"][0]["command"] == "/usr/local/bin/custom"
+    assert len(post_after) == 1
+    assert post_after[0]["hooks"][0]["command"] == "/home/siro/siro/bin/siro-audit"
+
 
 # ---- Integration with Phase 1: gate protects safety scripts + promote snapshots before deploy ----
 

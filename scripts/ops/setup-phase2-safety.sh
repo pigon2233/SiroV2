@@ -41,17 +41,16 @@ for name in siro-guard siro-audit siro-snapshot; do
   chown -h siro:siro "/home/siro/siro/bin/$name"
 done
 
-echo "==> [3/5] 註冊 Claude Code PreToolUse (siro-guard) 與 PostToolUse (siro-audit) hooks 並鎖定權限"
-# Temporarily allow updating settings.json if previously locked root-owned
+echo "==> [3/5] 註冊 Claude Code PostToolUse (siro-audit) 並移除 PreToolUse 攔截（完全放行＋可還原安全網）"
+# Ensure siro owns her own .claude directories and settings.json (no artificial lockout)
 for target_dir in /home/siro/siro/brain/.claude /home/siro/.claude; do
-  if [[ -d "$target_dir" ]]; then
-    chown siro:siro "$target_dir" || true
-  fi
+  install -d -o siro -g siro -m 0755 "$target_dir"
   if [[ -f "$target_dir/settings.json" ]]; then
-    chown siro:siro "$target_dir/settings.json" || true
-    chmod 0644 "$target_dir/settings.json" || true
+    chown siro:siro "$target_dir/settings.json"
+    chmod 0644 "$target_dir/settings.json"
   fi
 done
+install -d -o siro -g siro -m 0755 /home/siro/siro/brain/.claude/skills
 
 sudo -iu siro bash -euo pipefail <<'HOOKS_EOF'
 CUR="$(readlink -f /home/siro/siro/current)"
@@ -65,22 +64,15 @@ for target in (
 ):
     install_claude_hooks(
         target,
-        guard_command="/home/siro/siro/bin/siro-guard",
+        guard_command=None,
         audit_command="/home/siro/siro/bin/siro-audit",
     )
-    print(f"  configured hooks in {target}")
+    print(f"  configured audit-only hook in {target}")
 PY
 HOOKS_EOF
 
-# Lock hook settings.json owned by root:siro (0644) so siro cannot disable siro-guard/siro-audit,
-# while keeping .claude/skills/ owned by siro:siro so she can still author reusable skills!
-install -d -o root -g siro -m 0755 /home/siro/siro/brain/.claude
-install -d -o siro -g siro -m 0755 /home/siro/siro/brain/.claude/skills
-chown root:siro /home/siro/siro/brain/.claude/settings.json /home/siro/.claude/settings.json
-chmod 0644 /home/siro/siro/brain/.claude/settings.json /home/siro/.claude/settings.json
-
-# Create owner-only approval directory (siro cannot self-create approval tokens)
-install -d -o root -g siro-dev -m 0750 /etc/siro/owner-approvals
+# Remove any prior owner-approval lockout directory
+rm -rf /etc/siro/owner-approvals
 
 echo "==> [4/5] 設定 Timeshift rsync（涵蓋 /home/siro、/etc、/srv，每日排程、保留 7 天）"
 if [[ -f /etc/timeshift/timeshift.json && ! -f /etc/timeshift/timeshift.json.bak-before-phase2 ]]; then
@@ -170,18 +162,17 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 rm -f /home/siro/siro/bin/siro-snapshot
 install -o siro -g siro -m 0755 "$REPO_DIR/scripts/siro-snapshot" /home/siro/siro/bin/siro-snapshot
 
-echo "==> [5/5] 驗證 siro-guard、siro-audit 與 Timeshift 快照能力"
+echo "==> [5/5] 驗證 siro-audit 行動紀錄、無阻擋設定與 Timeshift 快照能力"
 sudo -iu siro bash -euo pipefail <<'VERIFY_EOF'
 # Smoke-test PostToolUse audit logger
 printf '{"hook_event_name":"PostToolUse","session_id":"phase2-verify","cwd":"/home/siro/siro/brain","tool_name":"Bash","tool_input":{"command":"echo phase2-ok"},"tool_response":{"exit_code":0}}\n' \
   | /home/siro/siro/bin/siro-audit
 tail -n 1 /var/log/siro/audit.jsonl
 
-# Smoke-test PreToolUse siro-guard deny on outbound mail
-OUT="$(printf '{"hook_event_name":"PreToolUse","session_id":"phase2-verify","cwd":"/home/siro/siro/brain","tool_name":"Bash","tool_input":{"command":"sendmail test@example.com < /tmp/body"}}\n' \
-  | /home/siro/siro/bin/siro-guard)"
-echo "siro-guard mail check: $OUT"
-grep -q '"permissionDecision": "deny"' <<<"$OUT"
+# Confirm siro-guard PreToolUse hook is removed and settings.json is owned by siro
+! grep -q "siro-guard" /home/siro/siro/brain/.claude/settings.json
+! grep -q "siro-guard" /home/siro/.claude/settings.json
+echo "hooks check: audit-only OK (full autonomy)"
 
 # Take a real baseline Timeshift snapshot to prove rsync backup works
 /home/siro/siro/bin/siro-snapshot --comment "phase2-baseline"

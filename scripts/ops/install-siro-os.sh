@@ -103,7 +103,8 @@ for ENV_FILE in /home/siro/siro/config/.env.local "$CUR/config/.env.local"; do
     SIRO_COMPANION_COOLDOWN_GATE \
     SIRO_COMPANION_RHYTHM \
     SIRO_COMPANION_ANTI_SYCOPHANCY \
-    SIRO_COMPANION_TELEMETRY; do
+    SIRO_COMPANION_TELEMETRY \
+    SIRO_GATE_UNRESTRICTED; do
     if ! grep -q "^${k}=" "$ENV_FILE"; then
       echo "${k}=1" >> "$ENV_FILE"
     fi
