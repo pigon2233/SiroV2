@@ -2982,11 +2982,35 @@ def _run_gateway(
                     routine_facts["home"] = judge_home(view, last_chat=chat, now=now)[0]
                     await controller.react_to_sensor(routine_facts)
 
-    from siro.presence import PresenceMonitor
+    from siro.presence import GestureController, GestureTrigger, PresenceMonitor
 
     presence_monitor = PresenceMonitor.from_env()
+    gesture_controller = GestureController()
     if brain is not None:
         brain.presence = presence_monitor
+        brain.gestures = gesture_controller
+
+    def _on_gesture_trigger(trigger: GestureTrigger) -> None:
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(
+                        hub.broadcast(
+                            {
+                                "type": "gesture_action",
+                                "gesture": trigger.gesture,
+                                "action": trigger.action,
+                                "label": trigger.label,
+                            },
+                            urgent=True,
+                        )
+                    )
+                )
+        except RuntimeError:
+            pass
+
+    gesture_controller.set_on_trigger(_on_gesture_trigger)
 
     async def owner_around() -> bool:
         cam_present = await asyncio.to_thread(presence_monitor.is_owner_present)
@@ -3093,6 +3117,7 @@ def _run_gateway(
             observer.start()
 
     async def stop_controller() -> None:
+        gesture_controller.stop()
         if esp32_mqtt is not None:
             await esp32_mqtt.close()
         for task in recap_tasks:

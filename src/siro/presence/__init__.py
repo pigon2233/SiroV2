@@ -9,9 +9,21 @@ from siro.presence.detector import (
     PresenceSnapshot,
     detect_video_devices,
 )
+from siro.presence.gestures import (
+    GESTURE_ACTIONS,
+    GestureController,
+    GestureStateMachine,
+    GestureStatus,
+    GestureTrigger,
+)
 
 __all__ = [
+    "GESTURE_ACTIONS",
     "CameraProbeResult",
+    "GestureController",
+    "GestureStateMachine",
+    "GestureStatus",
+    "GestureTrigger",
     "PresenceConfig",
     "PresenceMonitor",
     "PresenceSnapshot",

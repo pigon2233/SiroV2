@@ -177,6 +177,7 @@ pub struct ShellState {
     pub microphone_allowed: bool,
     pub is_recording: bool,
     pub stt_status: String,
+    pub gesture_enabled: bool,
     pub questions: Vec<QuestionItem>,
     pub windows: Vec<SwayWindow>,
     pub projections: Vec<ProjectionCard>,
@@ -211,6 +212,7 @@ impl Default for ShellState {
             microphone_allowed: true,
             is_recording: false,
             stt_status: String::new(),
+            gesture_enabled: false,
             questions: Vec::new(),
             windows: Vec::new(),
             projections: Vec::new(),
@@ -238,6 +240,7 @@ pub enum UiCommand {
     ToggleVoice,
     ToggleAutoStt,
     ToggleMic,
+    ToggleGesture,
 }
 
 #[derive(Serialize)]
@@ -829,6 +832,34 @@ async fn run_backend(
                 s.bump();
                 ctx.request_repaint();
             }
+            UiCommand::ToggleGesture => {
+                let target = !state.lock().unwrap().gesture_enabled;
+                if let Ok(resp) = client
+                    .post(format!("{base_url}/v1/brain/gestures/toggle"))
+                    .json(&serde_json::json!({ "enabled": target }))
+                    .send()
+                    .await
+                    && let Ok(val) = resp.json::<serde_json::Value>().await
+                {
+                    let enabled_now = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let err = val
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let mut s = state.lock().unwrap();
+                    s.gesture_enabled = enabled_now;
+                    if !err.is_empty() {
+                        s.route_notice = format!("手勢：{err}");
+                    } else if enabled_now {
+                        s.route_notice = "🖐 手勢已開啟（✋暫停語音 / 👍回主畫面）".to_string();
+                    } else {
+                        s.route_notice = "🖐 手勢已關閉（鏡頭已釋放）".to_string();
+                    }
+                    s.bump();
+                    ctx.request_repaint();
+                }
+            }
             UiCommand::ToggleAutoStt => {
                 let mut s = state.lock().unwrap();
                 s.auto_stt_enabled = !s.auto_stt_enabled;
@@ -1048,6 +1079,20 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> W
                 return WsAction::Repaint;
             }
             WsAction::None
+        }
+        "gesture_action" => {
+            let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let label = val.get("label").and_then(|v| v.as_str()).unwrap_or("");
+            if !label.is_empty() {
+                s.route_notice = label.to_string();
+            }
+            if action == "toggle_mute" {
+                s.voice_enabled = !s.voice_enabled;
+                s.bump();
+                return WsAction::StopTts;
+            }
+            s.bump();
+            WsAction::Repaint
         }
         _ => WsAction::None,
     }

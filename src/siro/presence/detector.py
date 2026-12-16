@@ -150,32 +150,42 @@ def probe_camera_face(
     if not ok or frame is None:
         return CameraProbeResult(camera_ok=False, backend="opencv", detail="無法從攝影機讀取畫面")
 
-    # Prefer MediaPipe FaceDetection when installed
-    try:
-        import mediapipe as mp  # type: ignore[import-not-found]
+    # Prefer MediaPipe Tasks FaceDetector (MediaPipe 1.4+) when model is present
+    face_model_candidates = (
+        Path("/home/siro/siro/models/mediapipe/blaze_face_short_range.tflite"),
+        Path.home() / "siro" / "models" / "mediapipe" / "blaze_face_short_range.tflite",
+        Path("models/mediapipe/blaze_face_short_range.tflite"),
+    )
+    face_model = next((p for p in face_model_candidates if p.is_file()), None)
+    if face_model is not None:
+        try:
+            import mediapipe as mp  # type: ignore[import-not-found]
+            from mediapipe.tasks import python as mp_python  # type: ignore[import-not-found]
+            from mediapipe.tasks.python import vision  # type: ignore[import-not-found]
 
-        solutions = getattr(mp, "solutions", None)
-        if solutions is not None and hasattr(solutions, "face_detection"):
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            with solutions.face_detection.FaceDetection(
-                model_selection=0, min_detection_confidence=min_confidence
-            ) as detector:
-                result = detector.process(rgb)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            opts = vision.FaceDetectorOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(face_model)),
+                min_detection_confidence=min_confidence,
+            )
+            with vision.FaceDetector.create_from_options(opts) as detector:
+                result = detector.detect(mp_image)
                 detections = getattr(result, "detections", None) or []
                 best_conf = 0.0
                 for det in detections:
-                    scores = getattr(det, "score", None) or []
-                    if scores:
-                        best_conf = max(best_conf, float(scores[0]))
+                    cats = getattr(det, "categories", None) or []
+                    if cats:
+                        best_conf = max(best_conf, float(getattr(cats[0], "score", 0.0)))
                 return CameraProbeResult(
                     camera_ok=True,
                     face_count=len(detections),
                     confidence=round(best_conf, 3),
-                    backend="mediapipe",
+                    backend="mediapipe-tasks",
                     detail="ok",
                 )
-    except Exception:
-        pass
+        except Exception:
+            pass
 
     # Fallback: OpenCV Haar frontal face cascade
     try:

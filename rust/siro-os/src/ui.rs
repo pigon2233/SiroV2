@@ -308,6 +308,20 @@ impl eframe::App for SiroOsApp {
                                 {
                                     self.show_hud = !self.show_hud;
                                 }
+                                let gest_txt = if snap.gesture_enabled {
+                                    RichText::new("🖐 手勢 ON").color(ACCENT_EMERALD).size(11.5)
+                                } else {
+                                    RichText::new("🖐 手勢 OFF").color(TEXT_MUTED).size(11.5)
+                                };
+                                if ui
+                                    .small_button(gest_txt)
+                                    .on_hover_text(
+                                        "0-AI 本機手勢控制（關閉即釋放鏡頭）\n✋ 張開手掌 0.6s：暫停／恢復語音\n👍 比讚 0.6s：切回 SIRO 主畫面",
+                                    )
+                                    .clicked()
+                                {
+                                    self.send_cmd(UiCommand::ToggleGesture);
+                                }
                                 // Power profile quick cycle
                                 let prof = if snap.host.power_profile.is_empty() {
                                     "balanced"

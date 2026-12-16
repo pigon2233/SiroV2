@@ -30,6 +30,7 @@ from siro.brain.tasks_db import (
 )
 from siro.ports.models import LanguageModel, ToolDefinition
 from siro.presence.detector import PresenceMonitor
+from siro.presence.gestures import GESTURE_ACTIONS, GestureController
 from siro.self_upgrade.promote import notify_owner_telegram
 from siro.services.tools.claude import claude_binary
 
@@ -108,12 +109,14 @@ class BrainService:
         task_store: TaskStore | None = None,
         notify_fn: Callable[[str], bool] | None = None,
         presence: PresenceMonitor | None = None,
+        gestures: GestureController | None = None,
     ) -> None:
         self.runner = runner  # slot 0: the heartbeat and the chat route use this one
         self.runners = [runner, *extra]
         self.task_store = task_store
         self.skills = SkillLibrary(runner.root)
         self.presence = presence
+        self.gestures = gestures
         if task_store is not None:
             set_global_task_store(task_store)
         self._notify_fn = notify_fn
@@ -723,6 +726,10 @@ class SkillBody(BaseModel):
     scripts: dict[str, str] | None = None
 
 
+class GestureToggleBody(BaseModel):
+    enabled: bool
+
+
 def _companion_view() -> dict[str, object]:
     """Flags, guard limits and the tail of the proactive-opening telemetry; cheap file reads."""
     import json
@@ -958,6 +965,32 @@ def build_router(service: BrainService | None) -> APIRouter:
         )
         snap = await asyncio.to_thread(monitor.sample_once)
         return snap.to_dict()
+
+    @router.get("/gestures")
+    def gestures_status(request: Request) -> dict[str, object]:
+        """Read-only status of the 0-AI local webcam hand-gesture controller."""
+        local(request)
+        ctrl = (
+            service.gestures
+            if service is not None and service.gestures is not None
+            else GestureController()
+        )
+        return {
+            **ctrl.status().to_dict(),
+            "actions": {k: {"action": v[0], "label": v[1]} for k, v in GESTURE_ACTIONS.items()},
+        }
+
+    @router.post("/gestures/toggle")
+    async def gestures_toggle(request: Request, body: GestureToggleBody) -> dict[str, object]:
+        """Turn the 0-AI local webcam hand-gesture controller ON or OFF (releases camera on OFF)."""
+        local(request)
+        if service is None:
+            raise HTTPException(status_code=503, detail="brain unavailable")
+        if service.gestures is None:
+            service.gestures = GestureController()
+        ctrl = service.gestures
+        status = await asyncio.to_thread(ctrl.start if body.enabled else ctrl.stop)
+        return status.to_dict()
 
     from siro.brain.os_control import register_os_routes
 
