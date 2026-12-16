@@ -90,11 +90,23 @@ fn backup_before_deploy(layout: &Layout) -> Result<(), String> {
         .join(format!("{stamp}-{prev_name}.zip"));
 
     if let Some(current) = layout.current_target() {
-        let backup_script = current.join("scripts").join("backup");
         let config_json = layout.config_dir().join("config.json");
+        let venv_siro = current.join(".venv").join("bin").join("siro");
+        let backup_script = current.join("scripts").join("backup");
+        let data_s = layout.data_dir().to_string_lossy().into_owned();
+        let dest_s = dest.to_string_lossy().into_owned();
+        if venv_siro.is_file() && config_json.is_file() {
+            let cfg_s = config_json.to_string_lossy().into_owned();
+            let bin_s = venv_siro.to_string_lossy().into_owned();
+            run_cmd(
+                &bin_s,
+                &["backup", "--data", &data_s, "--config", &cfg_s, &dest_s],
+                Some(&current),
+            )?;
+            println!("Backed up DB via .venv/bin/siro -> {}", dest.display());
+            return Ok(());
+        }
         if backup_script.is_file() && config_json.is_file() {
-            let data_s = layout.data_dir().to_string_lossy().into_owned();
-            let dest_s = dest.to_string_lossy().into_owned();
             let cfg_s = config_json.to_string_lossy().into_owned();
             let script_s = backup_script.to_string_lossy().into_owned();
             run_cmd(&script_s, &[&data_s, &dest_s, &cfg_s], Some(&current))?;

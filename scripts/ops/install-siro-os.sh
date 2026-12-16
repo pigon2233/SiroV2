@@ -86,6 +86,12 @@ for ENV_FILE in /home/siro/siro/config/.env.local "$CUR/config/.env.local"; do
     fi
   done
 done
+# Refresh /home/siro/siro/bin/siro-deploy from stage so self-promote uses the latest binary
+mkdir -p /home/siro/siro/bin
+cp -a "$STAGE_DIR/siro-deploy" /home/siro/siro/bin/siro-deploy.new
+chmod 0755 /home/siro/siro/bin/siro-deploy.new
+mv -f /home/siro/siro/bin/siro-deploy.new /home/siro/siro/bin/siro-deploy
+
 # Lock deployed release read-only so live code cannot be edited in place
 chmod -R a-w "$CUR"
 SIRO_EOF
