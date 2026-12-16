@@ -3054,6 +3054,8 @@ def _run_gateway(
         await controller.startup()
         if esp32_mqtt is not None:
             esp32_mqtt.start()
+        if brain is not None:
+            await brain.stop_background()
         if reminder_service is not None:
             reminder_service.start()
         if os.environ.get("SIRO_DAILY_RECAP_ENABLED") == "1":
@@ -3064,6 +3066,8 @@ def _run_gateway(
             recap_tasks.append(asyncio.create_task(agenda.run()))
         if brain_heartbeat is not None:
             recap_tasks.append(asyncio.create_task(brain_heartbeat.run_forever()))
+        if brain is not None:
+            brain.start_background()
         if organizer is not None:
             await organizer.start()
         if reflection is not None:
@@ -3086,6 +3090,8 @@ def _run_gateway(
             task.cancel()
         for observer in context_observers:
             await observer.close()
+        if brain is not None:
+            await brain.stop_background()
         if reminder_service is not None:
             await reminder_service.close()
         if self_scheduler is not None:

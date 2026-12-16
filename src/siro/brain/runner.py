@@ -179,33 +179,76 @@ class BrainRunner:
 
     # ---- running ----
 
-    async def run(self, task: str, *, timeout: float | None = None) -> BrainResult:
+    async def run(
+        self,
+        task: str,
+        *,
+        timeout: float | None = None,
+        resume_session_id: str | None = None,
+        model: str | None = None,
+        on_session_id: Callable[[str], None] | None = None,
+    ) -> BrainResult:
         """Run one task (one at a time). Never raises; failures come back as a result kind."""
         async with self._lock:
             TELEMETRY.state(self.source, "working", _TASK_PREFIX.sub("", task, count=1))
             try:
-                return await self._run(task, timeout or self._timeout)
+                return await self._run(
+                    task,
+                    timeout or self._timeout,
+                    resume_session_id=resume_session_id,
+                    model=model,
+                    on_session_id=on_session_id,
+                )
             finally:
                 TELEMETRY.state(self.source, "idle")
 
-    async def _run(self, task: str, timeout: float) -> BrainResult:
+    async def _run(
+        self,
+        task: str,
+        timeout: float,
+        *,
+        resume_session_id: str | None = None,
+        model: str | None = None,
+        on_session_id: Callable[[str], None] | None = None,
+    ) -> BrainResult:
         started = self._clock()
         binary = self.binary
         if binary is None or not binary.is_file():
             return self._finish(task, started, BrainResult("unavailable", detail="claude missing"))
         if self._clock() < self.cooldown_until:
             return self._finish(task, started, BrainResult("limit", detail="cooldown"))
-        session_id, turns = self._session()
-        if session_id and turns >= self._session_max:
-            await self._summarize(binary, session_id, timeout)
-            self._drop_session()
-            session_id, turns = "", 0
-        result = await self._call(binary, task, session_id, timeout)
+
+        explicit_resume = bool(resume_session_id)
+        if explicit_resume and resume_session_id is not None:
+            session_id, turns = resume_session_id, 0
+        else:
+            session_id, turns = self._session()
+            if session_id and turns >= self._session_max:
+                await self._summarize(binary, session_id, timeout)
+                self._drop_session()
+                session_id, turns = "", 0
+
+        result = await self._call(
+            binary,
+            task,
+            session_id,
+            timeout,
+            model=model,
+            on_session_id=on_session_id,
+        )
         if result.kind == "error" and session_id and "No conversation found" in result.detail:
-            self._drop_session()  # the saved session is gone: start fresh once
+            if not explicit_resume:
+                self._drop_session()  # the saved session is gone: start fresh once
             session_id, turns = "", 0
-            result = await self._call(binary, task, "", timeout)
-        if result.session_id and result.ok:
+            result = await self._call(
+                binary,
+                task,
+                "",
+                timeout,
+                model=model,
+                on_session_id=on_session_id,
+            )
+        if not explicit_resume and result.session_id and result.ok:
             self._save_session(result.session_id, turns + 1)
         if result.kind == "limit":
             self.enter_cooldown(result.detail)
@@ -231,12 +274,12 @@ class BrainRunner:
         self._strikes += 1
         self.cooldown_until = self._clock() + wait + 30
 
-    def _argv(self, binary: Path, session_id: str) -> list[str]:
+    def _argv(self, binary: Path, session_id: str, *, model: str | None = None) -> list[str]:
         argv = [
             str(binary),
             "-p",
             "--model",
-            self._model,
+            model or self._model,
             "--output-format",
             "stream-json",
             "--verbose",
@@ -258,9 +301,16 @@ class BrainRunner:
         return argv
 
     async def _call(
-        self, binary: Path, prompt: str, session_id: str, timeout: float
+        self,
+        binary: Path,
+        prompt: str,
+        session_id: str,
+        timeout: float,
+        *,
+        model: str | None = None,
+        on_session_id: Callable[[str], None] | None = None,
     ) -> BrainResult:
-        argv = self._argv(binary, session_id)
+        argv = self._argv(binary, session_id, model=model)
         try:
             process = await asyncio.create_subprocess_exec(
                 *argv,
@@ -275,7 +325,8 @@ class BrainRunner:
             return BrainResult("unavailable", detail=f"cannot start: {error}")
         try:
             out, err = await asyncio.wait_for(
-                self._stream(process, prompt, self.source), timeout=timeout
+                self._stream(process, prompt, self.source, on_session_id=on_session_id),
+                timeout=timeout,
             )
         except TimeoutError:
             process.kill()
@@ -289,12 +340,17 @@ class BrainRunner:
 
     @staticmethod
     async def _stream(
-        process: asyncio.subprocess.Process, prompt: str, source: str
+        process: asyncio.subprocess.Process,
+        prompt: str,
+        source: str,
+        *,
+        on_session_id: Callable[[str], None] | None = None,
     ) -> tuple[bytes, bytes]:
         """Feed the prompt, read stdout line by line for the dashboard, keep everything."""
         assert process.stdin is not None and process.stdout is not None
         assert process.stderr is not None
         errors = asyncio.ensure_future(process.stderr.read())
+        reported_session = ""
         try:
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                 process.stdin.write(prompt.encode("utf-8"))
@@ -307,6 +363,12 @@ class BrainRunner:
                     event = json.loads(line)
                     if isinstance(event, dict):
                         TELEMETRY.observe(source, event)
+                        if on_session_id is not None:
+                            sid = event.get("session_id")
+                            if isinstance(sid, str) and sid and sid != reported_session:
+                                reported_session = sid
+                                with contextlib.suppress(Exception):
+                                    on_session_id(sid)
             await process.wait()
             return b"".join(lines), await errors
         finally:

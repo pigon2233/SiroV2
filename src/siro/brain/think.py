@@ -39,12 +39,12 @@ class ThinkRunner(BrainRunner):
     def _drop_session(self) -> None:
         return None
 
-    def _argv(self, binary: Path, session_id: str) -> list[str]:
+    def _argv(self, binary: Path, session_id: str, *, model: str | None = None) -> list[str]:
         return [
             str(binary),
             "-p",
             "--model",
-            self._model,
+            model or self._model,
             "--output-format",
             "json",
             "--allowedTools",

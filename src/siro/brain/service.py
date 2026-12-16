@@ -20,6 +20,7 @@ from siro.adapters.models.claude_resident import resident_enabled
 from siro.brain import telemetry, workspace
 from siro.brain.chat import ClaudeChatModel, route_is_claude
 from siro.brain.runner import BrainResult, BrainRunner, seed_workspace
+from siro.brain.tasks_db import TaskRecord, TaskStore, parse_subtasks
 from siro.ports.models import LanguageModel, ToolDefinition
 from siro.services.tools.claude import claude_binary
 
@@ -84,9 +85,16 @@ def _tell_resident(task: str, result: BrainResult) -> None:
 
 
 class BrainService:
-    def __init__(self, runner: BrainRunner, extra: Sequence[BrainRunner] = ()) -> None:
+    def __init__(
+        self,
+        runner: BrainRunner,
+        extra: Sequence[BrainRunner] = (),
+        *,
+        task_store: TaskStore | None = None,
+    ) -> None:
         self.runner = runner  # slot 0: the heartbeat and the chat route use this one
         self.runners = [runner, *extra]
+        self.task_store = task_store
         self.deliver: Deliver | None = None  # set by the gateway once the controller exists
         self.pending_question: tuple[str, float] | None = None
         self._asker: BrainRunner | None = None  # the worker whose session asked the question
@@ -94,6 +102,8 @@ class BrainService:
         self._jobs: dict[asyncio.Task[None], dict[str, object]] = {}  # what each one is doing
         self._reserved: set[BrainRunner] = set()
         self._freed = asyncio.Event()
+        self._scheduler_task: asyncio.Task[None] | None = None
+        self._last_report_date: str = ""
         self.chat: ClaudeChatModel | None = None
 
     @classmethod
@@ -113,7 +123,8 @@ class BrainService:
         except ValueError:
             workers = WORKERS
         runners = [BrainRunner(root, data_dir, values, slot=slot) for slot in range(workers)]
-        _SERVICE = cls(runners[0], runners[1:])
+        store = TaskStore(data_dir / "tasks.db")
+        _SERVICE = cls(runners[0], runners[1:], task_store=store)
         return _SERVICE
 
     # ---- tool ----
@@ -144,14 +155,241 @@ class BrainService:
             "note": "已在背景交給大腦處理；結果會由系統主動通知主人，現在不要編造結果。",
         }
 
-    def start(self, task: str) -> asyncio.Task[None]:
-        info: dict[str, object] = {"task": task[:200], "state": "queued", "since": time.time()}
-        job = asyncio.create_task(self._work(task, info), name="siro-brain-task")
+    def start(
+        self,
+        task: str,
+        *,
+        task_id: str | None = None,
+        parent_id: str | None = None,
+        kind: str = "task",
+        level: str = "sonnet",
+        resume_session_id: str = "",
+    ) -> asyncio.Task[None]:
+        db_task_id = task_id
+        effective_resume = resume_session_id
+        if self.task_store is not None and db_task_id is None:
+            # If the owner is answering a waiting_owner task, resume that persisted task!
+            if self._answering():
+                waiting = self.task_store.latest_waiting_owner()
+                if waiting is not None:
+                    db_task_id = waiting.id
+                    effective_resume = effective_resume or waiting.session_id
+                    self.task_store.requeue_task(waiting.id)
+            if db_task_id is None:
+                rec = self.task_store.create_task(task, parent_id=parent_id, kind=kind, level=level)
+                db_task_id = rec.id
+        info: dict[str, object] = {
+            "id": db_task_id or "",
+            "task": task[:200],
+            "state": "queued",
+            "level": level,
+            "since": time.time(),
+        }
+        job = asyncio.create_task(
+            self._work(
+                task,
+                info,
+                task_id=db_task_id,
+                resume_session_id=effective_resume,
+                level=level,
+            ),
+            name="siro-brain-task",
+        )
         self._tasks.add(job)
         self._jobs[job] = info
         job.add_done_callback(self._tasks.discard)
         job.add_done_callback(lambda done: self._jobs.pop(done, None))
         return job
+
+    def start_background(self) -> list[TaskRecord]:
+        """Recover interrupted tasks from tasks.db and start the 1-minute cron scheduler loop."""
+        recovered = self.recover_unfinished_tasks()
+        if self.task_store is not None and (
+            self._scheduler_task is None or self._scheduler_task.done()
+        ):
+            self._scheduler_task = asyncio.create_task(
+                self._scheduler_loop(), name="siro-brain-scheduler"
+            )
+        return recovered
+
+    async def stop_background(self) -> None:
+        if self._scheduler_task is not None:
+            self._scheduler_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._scheduler_task
+            self._scheduler_task = None
+
+    def recover_unfinished_tasks(self) -> list[TaskRecord]:
+        """On startup, re-enqueue interrupted `running` & `queued` tasks using saved session_id."""
+        if self.task_store is None:
+            return []
+        recovered = self.task_store.recover_interrupted_tasks()
+        for rec in recovered:
+            prompt_text = (
+                f"（系統重啟自動接續先前中斷的任務）原目標：{rec.goal}"
+                if rec.session_id or rec.attempts > 0
+                else rec.goal
+            )
+            self.start(
+                prompt_text,
+                task_id=rec.id,
+                parent_id=rec.parent_id,
+                kind=rec.kind,
+                level=rec.level,
+                resume_session_id=rec.session_id,
+            )
+        return recovered
+
+    def tick_schedules(self, now: datetime | None = None) -> list[TaskRecord]:
+        """Check cron schedules for `now`, creating & starting tasks for any due entries."""
+        if self.task_store is None:
+            return []
+        current_dt = now or datetime.now().astimezone()
+        minute_key = current_dt.strftime("%Y-%m-%d %H:%M")
+        dispatched: list[TaskRecord] = []
+        for sched in self.task_store.due_schedules(current_dt):
+            rec = self.task_store.create_task(
+                f"[排程:{sched.name}] {sched.goal}",
+                kind="scheduled",
+                level=sched.level,
+            )
+            self.task_store.mark_schedule_dispatched(sched.id, minute_key, rec.id)
+            self.start(
+                rec.goal,
+                task_id=rec.id,
+                kind="scheduled",
+                level=sched.level,
+            )
+            dispatched.append(rec)
+        return dispatched
+
+    async def _scheduler_loop(self) -> None:
+        report_time = os.environ.get("SIRO_GOAL_REPORT_TIME", "21:00").strip()
+        while True:
+            try:
+                now = datetime.now().astimezone()
+                self.tick_schedules(now)
+                today = now.strftime("%Y-%m-%d")
+                if (
+                    self.task_store is not None
+                    and self.deliver is not None
+                    and self._last_report_date != today
+                    and now.strftime("%H:%M") == report_time
+                ):
+                    report = self.task_store.build_daily_progress_report()
+                    if report:
+                        self._last_report_date = today
+                        await self.deliver(report[:MAX_BUBBLE], _spoken(report), report[:300])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.warning("brain scheduler tick failed", exc_info=True)
+            await asyncio.sleep(60.0)
+
+    def submit_goal(self, goal: str, *, level: str = "sonnet") -> TaskRecord:
+        """Create a big-goal parent task and start background decomposition + subtask execution."""
+        if self.task_store is None:
+            raise RuntimeError("task store unavailable")
+        parent = self.task_store.create_task(goal, kind="goal", status="running", level=level)
+        info: dict[str, object] = {
+            "id": parent.id,
+            "task": f"[大目標] {goal[:180]}",
+            "state": "running",
+            "since": time.time(),
+        }
+        job = asyncio.create_task(self._run_goal(parent, info), name="siro-brain-goal")
+        self._tasks.add(job)
+        self._jobs[job] = info
+        job.add_done_callback(self._tasks.discard)
+        job.add_done_callback(lambda done: self._jobs.pop(done, None))
+        return parent
+
+    async def _run_goal(self, parent: TaskRecord, info: dict[str, object]) -> None:
+        assert self.task_store is not None
+        try:
+            decomp_prompt = (
+                "請將以下大目標拆解為 2 到 6 個具體、可獨立驗證且照順序執行的子任務。\n"
+                "請只輸出 JSON 陣列，每項格式為 "
+                '{"goal": "子任務內容", "level": "haiku|sonnet|opus"}：\n'
+                f"大目標：{parent.goal}"
+            )
+            runner = await self._acquire()
+            try:
+                decomp_res = await self.run(decomp_prompt, runner, level=parent.level)
+            finally:
+                self._release(runner)
+
+            if not decomp_res.ok:
+                self.task_store.mark_failed(parent.id, decomp_res.detail or decomp_res.kind)
+                if self.deliver is not None:
+                    err = decomp_res.detail or decomp_res.kind
+                    msg = f"大目標拆解失敗（{parent.goal[:80]}）：{err}"
+                    await self.deliver(msg, _spoken(msg), msg)
+                return
+
+            parsed_items = parse_subtasks(decomp_res.text)
+            if not parsed_items:
+                parsed_items = [(parent.goal, parent.level)]
+
+            subtasks = [
+                self.task_store.create_task(
+                    sub_goal,
+                    parent_id=parent.id,
+                    kind="subtask",
+                    level=sub_level,
+                )
+                for sub_goal, sub_level in parsed_items
+            ]
+
+            prior_notes: list[str] = []
+            for idx, sub in enumerate(subtasks, start=1):
+                info["task"] = f"[大目標 {idx}/{len(subtasks)}] {sub.goal[:150]}"
+                context_prefix = ""
+                if prior_notes:
+                    context_prefix = "先前子任務成果：\n" + "\n".join(prior_notes[-3:]) + "\n\n"
+                sub_prompt = (
+                    f"（大目標：{parent.goal}；第 {idx}/{len(subtasks)} 步）\n"
+                    f"{context_prefix}本步驟目標：{sub.goal}"
+                )
+                runner = await self._acquire()
+                self.task_store.mark_running(sub.id)
+                try:
+                    sub_res = await self.run(
+                        sub_prompt,
+                        runner,
+                        task_id=sub.id,
+                        level=sub.level,
+                    )
+                finally:
+                    self._release(runner)
+
+                if sub_res.kind == "done":
+                    self.task_store.mark_done(sub.id, sub_res.text, session_id=sub_res.session_id)
+                    prior_notes.append(f"- 步驟 {idx} 完成：{sub_res.text[:200]}")
+                elif sub_res.kind == "needs_owner":
+                    self.task_store.mark_waiting_owner(
+                        sub.id, sub_res.question, session_id=sub_res.session_id
+                    )
+                    if self.deliver is not None:
+                        line = self.describe(sub_res)
+                        await self.deliver(line[0], line[1], line[2])
+                    return
+                else:
+                    self.task_store.mark_failed(
+                        sub.id, sub_res.detail or sub_res.kind, session_id=sub_res.session_id
+                    )
+                    break
+
+            rolled = self.task_store.roll_up_parent(parent.id)
+            if rolled is not None and self.deliver is not None:
+                if rolled.status == "done":
+                    msg = f"大目標已完成：{parent.goal[:120]}\n{rolled.result[:500]}"
+                else:
+                    msg = f"大目標執行中斷：{parent.goal[:120]}\n原因：{rolled.error[:300]}"
+                await self.deliver(msg[:MAX_BUBBLE], _spoken(msg), msg[:300])
+        except Exception:
+            log.warning("brain goal execution failed", exc_info=True)
+            self.task_store.mark_failed(parent.id, "unexpected goal execution error")
 
     def _answering(self) -> bool:
         pending = self.pending_question
@@ -169,7 +407,8 @@ class BrainService:
             "查視窗 GET /v1/brain/os/windows；"
             '投射卡片 POST /v1/brain/os/projections {"title":"...","body":"..."}；'
             '音量/電源 GET|POST /v1/brain/os/system {"action":"...","value":"..."}；'
-            '3D姿態 POST /v1/brain/os/avatar {"pose":"...","caption":"..."}）'
+            '3D姿態 POST /v1/brain/os/avatar {"pose":"...","caption":"..."}；'
+            '排程 POST /v1/brain/schedule {"name":"...","cron":"0 8 * * *","goal":"..."}）'
         )
         if answering and pending is not None:
             return f"[{now}] 主人回答了你剛才的問題（{pending[0]}）：{task}{os_hint}"
@@ -199,29 +438,88 @@ class BrainService:
         self._reserved.discard(runner)
         self._freed.set()
 
-    async def run(self, task: str, runner: BrainRunner | None = None) -> BrainResult:
+    async def run(
+        self,
+        task: str,
+        runner: BrainRunner | None = None,
+        *,
+        task_id: str | None = None,
+        resume_session_id: str = "",
+        level: str | None = None,
+    ) -> BrainResult:
         runner = runner or self.runner
-        result = await runner.run(self._prompt(task))
+        prompt = self._prompt(task)
+
+        def _capture_session(sid: str) -> None:
+            if self.task_store is not None and task_id is not None:
+                self.task_store.update_session(task_id, sid)
+
+        if resume_session_id or level or (self.task_store is not None and task_id is not None):
+            result = await runner.run(
+                prompt,
+                resume_session_id=resume_session_id or None,
+                model=level,
+                on_session_id=_capture_session if task_id is not None else None,
+            )
+        else:
+            result = await runner.run(prompt)
         if result.kind == "needs_owner":
             self.pending_question = (result.question, time.time())
             self._asker = runner
         return result
 
-    async def _work(self, task: str, info: dict[str, object] | None = None) -> None:
+    async def _work(
+        self,
+        task: str,
+        info: dict[str, object] | None = None,
+        *,
+        task_id: str | None = None,
+        resume_session_id: str = "",
+        level: str | None = None,
+    ) -> None:
         try:
             runner = await self._acquire()
             if info is not None:
                 info.update(state="running", since=time.time(), worker=runner.source)
+            if self.task_store is not None and task_id is not None:
+                self.task_store.mark_running(task_id)
             try:
-                result = await self.run(task, runner)
+                result = await self.run(
+                    task,
+                    runner,
+                    task_id=task_id,
+                    resume_session_id=resume_session_id,
+                    level=level,
+                )
             finally:
                 self._release(runner)
+
+            if self.task_store is not None and task_id is not None:
+                if result.kind == "done":
+                    rec = self.task_store.mark_done(
+                        task_id, result.text, session_id=result.session_id
+                    )
+                    if rec is not None and rec.parent_id:
+                        self.task_store.roll_up_parent(rec.parent_id)
+                elif result.kind == "needs_owner":
+                    self.task_store.mark_waiting_owner(
+                        task_id, result.question, session_id=result.session_id
+                    )
+                elif result.kind == "limit":
+                    self.task_store.requeue_task(task_id, note=result.detail or "rate limit")
+                else:
+                    self.task_store.mark_failed(
+                        task_id, result.detail or result.kind, session_id=result.session_id
+                    )
+
             _tell_resident(task, result)
             line = self.describe(result)
             if self.deliver is not None:
                 await self.deliver(line[0], line[1], line[2])
         except Exception:  # a failed delivery must not take the gateway down
             log.warning("brain task failed", exc_info=True)
+            if self.task_store is not None and task_id is not None:
+                self.task_store.mark_failed(task_id, "unexpected background task error")
 
     @staticmethod
     def describe(result: BrainResult) -> tuple[str, str, str]:
@@ -292,6 +590,19 @@ class BrainService:
 class TaskBody(BaseModel):
     task: str = Field(min_length=2, max_length=MAX_TASK)
     wait: bool = False
+    level: str | None = None
+
+
+class ScheduleBody(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    cron: str = Field(min_length=9, max_length=100)
+    goal: str = Field(min_length=2, max_length=MAX_TASK)
+    level: str = "sonnet"
+
+
+class GoalBody(BaseModel):
+    goal: str = Field(min_length=2, max_length=MAX_TASK)
+    level: str = "sonnet"
 
 
 def _companion_view() -> dict[str, object]:
@@ -390,6 +701,69 @@ def build_router(service: BrainService | None) -> APIRouter:
                 "detail": result.detail,
             }
         return await service.task_tool({"task": body.task})
+
+    @router.get("/tasks")
+    def list_tasks(
+        request: Request,
+        status: str | None = None,
+        parent_id: str | None = None,
+        kind: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, object]:
+        local(request)
+        if service is None or service.task_store is None:
+            return {"tasks": []}
+        rows = service.task_store.list_tasks(
+            status=status, parent_id=parent_id, kind=kind, limit=limit
+        )
+        return {"tasks": [r.to_dict() for r in rows]}
+
+    @router.post("/schedule")
+    def create_schedule(request: Request, body: ScheduleBody) -> dict[str, object]:
+        """Register a cron-style recurring job in `data/tasks.db` (loopback only)."""
+        local(request)
+        if service is None or service.task_store is None:
+            raise HTTPException(status_code=503, detail="brain task store unavailable")
+        try:
+            sched = service.task_store.create_schedule(
+                body.name, body.cron, body.goal, level=body.level
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "schedule": sched.to_dict()}
+
+    @router.get("/schedule")
+    def list_schedules(request: Request) -> dict[str, object]:
+        local(request)
+        if service is None or service.task_store is None:
+            return {"schedules": []}
+        return {"schedules": [s.to_dict() for s in service.task_store.list_schedules()]}
+
+    @router.delete("/schedule/{schedule_id}")
+    def delete_schedule(request: Request, schedule_id: str) -> dict[str, object]:
+        local(request)
+        if service is None or service.task_store is None:
+            raise HTTPException(status_code=503, detail="brain task store unavailable")
+        deleted = service.task_store.delete_schedule(schedule_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="schedule not found")
+        return {"ok": True, "deleted": schedule_id}
+
+    @router.post("/goals")
+    async def submit_goal(request: Request, body: GoalBody) -> dict[str, object]:
+        """Submit a big goal for automatic decomposition into persistent subtasks."""
+        local(request)
+        if service is None or service.task_store is None or not service.runner.available():
+            raise HTTPException(status_code=503, detail="brain unavailable")
+        parent = service.submit_goal(body.goal, level=body.level)
+        return {"ok": True, "goal": parent.to_dict()}
+
+    @router.get("/goals/report")
+    def goals_report(request: Request) -> dict[str, object]:
+        local(request)
+        if service is None or service.task_store is None:
+            return {"report": ""}
+        return {"report": service.task_store.build_daily_progress_report()}
 
     from siro.brain.os_control import register_os_routes
 
