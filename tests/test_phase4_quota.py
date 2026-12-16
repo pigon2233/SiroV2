@@ -234,3 +234,58 @@ print(json.dumps(payload))
     done_tasks = store.list_tasks(status="done")
     assert len(done_tasks) == 2
     assert all("自動執行完成" in t.result for t in done_tasks)
+
+
+def test_resident_claude_records_per_turn_cost_delta_not_cumulative_sum(tmp_path: Path) -> None:
+    """Audit fix #5: resident session's cumulative total_cost_usd must not be double-counted."""
+    from siro.adapters.models.claude_resident import ResidentClaudeModel
+    from siro.brain.tasks_db import set_global_task_store
+
+    store = TaskStore(tmp_path / "tasks.db")
+    set_global_task_store(store)
+    try:
+        model = ResidentClaudeModel(
+            model="sonnet",
+            binary=tmp_path / "claude",
+            workspace=tmp_path,
+            state_path=tmp_path / "state.json",
+            environment={},
+            fallback=_FakeLocalModel(),
+        )
+        # Claude Code resident stream-json emits cumulative total_cost_usd across 3 turns
+        model._record(
+            {
+                "is_error": False,
+                "subtype": "success",
+                "total_cost_usd": 12.5,
+                "usage": {"input_tokens": 100},
+            },
+            0.0,
+            0,
+        )
+        model._record(
+            {
+                "is_error": False,
+                "subtype": "success",
+                "total_cost_usd": 12.9,
+                "usage": {"input_tokens": 50},
+            },
+            0.0,
+            0,
+        )
+        model._record(
+            {
+                "is_error": False,
+                "subtype": "success",
+                "total_cost_usd": 13.1,
+                "usage": {"input_tokens": 50},
+            },
+            0.0,
+            0,
+        )
+        summary = store.usage_summary()
+        assert summary["today"]["calls"] == 3  # type: ignore[index]
+        # True cost is 12.5 + 0.4 + 0.2 = 13.1 (NOT 12.5 + 12.9 + 13.1 = 38.5!)
+        assert abs(float(summary["today"]["cost_usd"]) - 13.1) < 0.001  # type: ignore[index]
+    finally:
+        set_global_task_store(None)

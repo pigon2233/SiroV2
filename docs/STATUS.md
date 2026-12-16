@@ -1,5 +1,24 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-17 — SIRO OS 階段 0–5 完成與安全稽核加固（v0.1.25-laptop；LOCAL_ONLY / NOT PUSHED）
+
+- **階段 0（地基與純 Rust SIRO OS）**：
+  - `rust/siro-os/` 純 Rust 3D VRM 1.0 全螢幕殼取代 `siro` 帳號 Chrome Kiosk（不動 `jasonliao` GNOME），含 4x MSAA、MToon 臉頸陰影修正、36 支 `.vrma` 動作＋口型同步、目光追蹤、自適應低音量 USB 麥克風自動收音 VAD STT、`questions.md` 彈窗與 Sway 視窗控制。
+  - 8G `/swap.img`、強制所有部署標籤必須存在於 `/srv/siro.git`、`chat_route` 正確回報 `claude-resident`、SIRO 2.1 Phase 1（`rust/siro-companion/`）全旗標啟用。
+- **階段 1（自我升級與自動退回）**：
+  - `/srv/siro.git` 由 `siro-dev` 群組共管；`/home/siro/siro/dev` 獨立工作區；`siro-deploy` 部署完自動鎖定 `releases/*` 唯讀並以 `.venv/bin/siro` 零寫入備份。
+  - `scripts/siro-gate`＋`scripts/siro-promote`：乾淨副本自動帶入模型資產／快取 wheel／tokenizer／`siro-runtime`；改為先推候選 tag → 部署＋60 秒三項驗收通過後才推上 `main`（失敗退回並撤銷壞 tag，絕不汙染 `main`）；禁止 `siro` 帳號以 `--owner-approved` 自我批准。
+- **階段 2（快照、稽核與防線）**：
+  - Timeshift rsync 每日排程含 `/home/siro`、`/etc`、`/srv`（保留 7 天，排除 `/home/jasonliao`）＋上線前自動快照（`siro-timeshift-helper`）。
+  - `PostToolUse` 持久化行動紀錄至 `/var/log/siro/audit.jsonl`；`PreToolUse` `siro-guard` 三級防線（補齊 `rm -r`、`bash -c`/`sh -c`/`eval` 遞迴拆解、`find -delete`/`-exec rm`、`xargs rm`、`python -c` 刪檔、禁改 `.claude/settings.json` 與 `--owner-approved`），並將 `settings.json` 鎖為 `root:siro 0644`。
+- **階段 3（任務持久化、排程與大目標拆解）**：
+  - SQLite `data/tasks.db`、重啟自動 `claude --resume` 接續、`POST/GET/DELETE /v1/brain/schedule` 5 欄 cron 每分鐘排程、`POST /v1/brain/goals` 自動拆解與每日進度回報。
+- **階段 4（分級模型、用量統計與額度韌性）**：
+  - `level`（`haiku`/`sonnet`/`opus`）＋`urgent`；修正 `ResidentClaudeModel` 僅累加單輪費用差值（不再把 session 累計金額重複相加）；額度用完自動降級本地聊天、背景任務寫進 `tasks.db` 排隊（重要任務通知主人）、恢復後自動續跑；HUD 顯示今日／本週用量。
+- **階段 5（技能庫、鏡頭與 0-AI 手勢、共用 Schema）**：
+  - `.claude/skills/<名稱>/SKILL.md` 原生技能庫與舊技能鏡像；`schemas/brain_api.schema.json` 前後台契約測試；MediaPipe 1.4 鏡頭在場偵測與 0-AI 本機手勢控制（HUD 開關，預設關閉：✋ 暫停語音／👍 回主畫面）。
+- **已知限制**：Timeshift 快照與系統目前在同顆 NVMe（未來可改指向外接硬碟）；本機已提交並打標籤，未 push 至外部 GitHub。
+
 ## 2026-12-10 — 主腦誤以為「沒權限派工」（v0.1.9-laptop，待主人執行部署腳本；LOCAL_ONLY / NOT PUSHED）
 
 - 現象：主腦自己跑 git/ls 被 D88 dispatch-only 擋下，就跟庫洛米說「沒權限」「派出去也一樣沒資格」；背景執行次數一直是 0。

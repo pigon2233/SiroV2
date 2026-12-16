@@ -209,6 +209,7 @@ class ResidentClaudeModel:
         self._persona = ""
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
+        self._session_cost_usd: float = 0.0
         self.last_turn: dict[str, object] | None = None
 
     # ---- session state ----
@@ -278,6 +279,7 @@ class ResidentClaudeModel:
         )
         if not saved:
             self._save_session(session_id)
+        self._session_cost_usd = 0.0
         return process, not saved
 
     async def _stop(self) -> None:
@@ -485,11 +487,20 @@ class ResidentClaudeModel:
 
     def _record(self, event: Mapping[str, object], started: float, tools_used: int) -> None:
         cost = event.get("total_cost_usd")
-        cost_val = float(cost) if isinstance(cost, int | float) else None
+        cumulative_cost = float(cost) if isinstance(cost, int | float) else None
+        turn_cost: float | None = None
+        if cumulative_cost is not None:
+            # In a long-lived resident stream-json session, Claude Code's `total_cost_usd`
+            # is cumulative across turns; record only the per-turn delta so sums never inflate.
+            if cumulative_cost >= self._session_cost_usd:
+                turn_cost = round(cumulative_cost - self._session_cost_usd, 6)
+            else:
+                turn_cost = round(cumulative_cost, 6)
+            self._session_cost_usd = cumulative_cost
         raw_usage = event.get("usage")
         usage_dict = dict(raw_usage) if isinstance(raw_usage, Mapping) else {}
-        if usage_dict or cost_val is not None:
-            record_global_usage("main", self._model, usage_dict, cost_val)
+        if usage_dict or turn_cost is not None:
+            record_global_usage("main", self._model, usage_dict, turn_cost)
         self.last_turn = {
             "at": self._clock().isoformat(timespec="seconds"),
             "ok": event.get("is_error") is not True,
@@ -497,7 +508,7 @@ class ResidentClaudeModel:
             "duration_s": round(time.monotonic() - started, 2),
             "num_turns": event.get("num_turns"),
             "tools_used": tools_used,
-            "cost_usd": cost_val,
+            "cost_usd": turn_cost,
         }
         log.info("resident claude turn %s", self.last_turn)
 

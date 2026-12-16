@@ -32,8 +32,17 @@ SAFE_TMP_PREFIXES: tuple[str, ...] = ("/tmp", "/tmp/", "/var/tmp", "/var/tmp/")
 READ_ONLY_TOOLS: frozenset[str] = frozenset({"Read", "Glob", "Grep", "LS", "WebSearch"})
 FILE_MUTATION_TOOLS: frozenset[str] = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 
-_CHAIN_SPLIT = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
 _SUDOERS_PATH = re.compile(r"(?:^|[\s\"'=:>])(/etc/sudoers(?:\.d(?:/[^\s\"']*)?)?)\b")
+_GUARD_CONFIG_PATH = re.compile(
+    r"(?:/\.claude/settings\.json|/etc/siro/|/siro/bin/siro-(?:guard|audit)|"
+    r"\bsiro-(?:guard|audit|gate|promote)\b.*(?:>|tee|rm|mv|cp|sed\s+-i|chmod))",
+    re.I,
+)
+_OWNER_APPROVED_FLAG = re.compile(r"--owner-approved\b")
+_PYTHON_DESTRUCTIVE = re.compile(
+    r"\b(?:shutil\.rmtree|os\.remove|os\.unlink|pathlib\.Path.*\.unlink)\b"
+)
+_SHELL_INTERPRETERS: frozenset[str] = frozenset({"bash", "sh", "dash", "zsh", "ksh", "ash"})
 _ETC_REDIRECT = re.compile(r"(?:>>?|\btee(?:\s+-a)?\s+)\s*[\"']?(/etc/|/usr/|/lib/systemd/)")
 _SYSTEM_PATH_PREFIXES: tuple[str, ...] = (
     "/etc/",
@@ -119,11 +128,102 @@ def _strip_wrappers(tokens: list[str]) -> list[str]:
     return tokens[idx:]
 
 
-def _classify_bash_segment(segment: str) -> GuardDecision | None:
+def _split_shell_segments(command: str) -> list[str]:
+    """Split a shell command on `;`, `&&`, `||`, `|`, and newlines ONLY outside quotes."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if ch in {";", "\n"}:
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 1
+                continue
+            if ch == "|" or (ch == "&" and i + 1 < n and command[i + 1] == "&"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 2 if (i + 1 < n and command[i + 1] == ch) else 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _classify_bash_command(command: str, *, depth: int = 0) -> GuardDecision | None:
+    """Classify a full shell command string (possibly chained), returning highest severity."""
+    if depth > 4:
+        return GuardDecision(
+            tier="ask_owner",
+            category="nested_shell",
+            reason="過深層的巢狀 shell 執行指令",
+            summary=redact_text(command, limit=180),
+        )
+    highest: GuardDecision | None = None
+    for seg in _split_shell_segments(command):
+        decision = _classify_bash_segment(seg, depth=depth)
+        if decision is None:
+            continue
+        if decision.tier == "ask_owner":
+            return decision
+        if highest is None:
+            highest = decision
+    return highest
+
+
+def _classify_bash_segment(segment: str, *, depth: int = 0) -> GuardDecision | None:
     text = segment.strip()
     if not text:
         return None
     summary = redact_text(text, limit=180)
+
+    # 0. Block self-approval (`--owner-approved`) and tampering with guard/hooks config
+    if _OWNER_APPROVED_FLAG.search(text):
+        return GuardDecision(
+            tier="ask_owner",
+            category="self_approval",
+            reason="禁止自動使用 --owner-approved 自我批准受保護變更",
+            summary=summary,
+        )
+    if _GUARD_CONFIG_PATH.search(text):
+        return GuardDecision(
+            tier="ask_owner",
+            category="guard_tamper",
+            reason="嘗試修改安全防線或 Claude hooks 設定檔",
+            summary=summary,
+        )
 
     # 1. Explicit sudoers references anywhere in the command
     if _SUDOERS_PATH.search(text):
@@ -154,6 +254,83 @@ def _classify_bash_segment(segment: str) -> GuardDecision | None:
 
     cmd = Path(tokens[0]).name
     args = tokens[1:]
+
+    # 2b. Recursively inspect sub-shell wrappers (`bash -c "..."`, `sh -lc "..."`, `eval ...`)
+    if cmd in _SHELL_INTERPRETERS:
+        for idx, arg in enumerate(args):
+            if arg.startswith("-") and "c" in arg[1:] and idx + 1 < len(args):
+                inner = _classify_bash_command(args[idx + 1], depth=depth + 1)
+                if inner is not None:
+                    return inner
+    if cmd == "eval" and args:
+        inner = _classify_bash_command(" ".join(args), depth=depth + 1)
+        if inner is not None:
+            return inner
+    if cmd == "xargs":
+        # Strip xargs flags to inspect the sub-command it will execute
+        sub_idx = 0
+        while sub_idx < len(args) and args[sub_idx].startswith("-"):
+            flag = args[sub_idx]
+            sub_idx += 1
+            if flag in {"-I", "-L", "-n", "-P", "-d", "-E", "-s"} and sub_idx < len(args):
+                sub_idx += 1
+        if sub_idx < len(args):
+            sub_cmd = Path(args[sub_idx]).name
+            if sub_cmd == "rm":
+                return GuardDecision(
+                    tier="ask_owner",
+                    category="rm_recursive",
+                    reason="透過 xargs 批次執行 rm 刪除檔案",
+                    summary=summary,
+                )
+            inner = _classify_bash_command(" ".join(args[sub_idx:]), depth=depth + 1)
+            if inner is not None:
+                return inner
+
+    # 2c. Block `find <non-tmp> ... -delete` or `-exec rm`
+    if cmd == "find":
+        has_delete = "-delete" in args
+        has_exec_rm = False
+        for idx, arg in enumerate(args):
+            if (
+                arg in {"-exec", "-execdir"}
+                and idx + 1 < len(args)
+                and Path(args[idx + 1]).name == "rm"
+            ):
+                has_exec_rm = True
+        if has_delete or has_exec_rm:
+            search_roots = [
+                a for a in args if not a.startswith("-") and a not in {"(", ")", "!", ";", "+"}
+            ]
+            # First positional args before any predicate are find roots
+            roots: list[str] = []
+            for a in args:
+                if a.startswith("-") or a in {"(", ")", "!"}:
+                    break
+                roots.append(a)
+            effective_roots = roots or search_roots[:1]
+            if not effective_roots or any(not _is_safe_tmp_target(r) for r in effective_roots):
+                return GuardDecision(
+                    tier="ask_owner",
+                    category="find_delete",
+                    reason="透過 find -delete / -exec rm 刪除暫存目錄以外的檔案",
+                    summary=summary,
+                )
+
+    # 2d. Block python one-liner destructive rmtree/unlink outside /tmp
+    if cmd in {"python", "python3"} and "-c" in args:
+        c_idx = args.index("-c")
+        if c_idx + 1 < len(args):
+            py_code = args[c_idx + 1]
+            if _PYTHON_DESTRUCTIVE.search(py_code) and not (
+                "/tmp/" in py_code and "/home/" not in py_code and "/etc/" not in py_code
+            ):
+                return GuardDecision(
+                    tier="ask_owner",
+                    category="python_delete",
+                    reason="透過 Python 單行指令刪除暫存目錄以外的檔案或資料夾",
+                    summary=summary,
+                )
 
     # 3. visudo
     if cmd == "visudo":
@@ -202,10 +379,9 @@ def _classify_bash_segment(segment: str) -> GuardDecision | None:
                 summary=summary,
             )
 
-    # 6. rm -rf outside /tmp or /var/tmp
+    # 6. Any recursive `rm -r` / `rm -rf` outside /tmp or /var/tmp
     if cmd == "rm":
         recursive = False
-        force = False
         targets: list[str] = []
         end_opts = False
         for arg in args:
@@ -213,26 +389,22 @@ def _classify_bash_segment(segment: str) -> GuardDecision | None:
                 end_opts = True
                 continue
             if not end_opts and arg.startswith("--"):
-                if arg in {"--recursive"}:
+                if arg == "--recursive":
                     recursive = True
-                elif arg == "--force":
-                    force = True
             elif not end_opts and arg.startswith("-") and len(arg) > 1:
                 flags = arg[1:]
                 if "r" in flags or "R" in flags:
                     recursive = True
-                if "f" in flags:
-                    force = True
             else:
                 targets.append(arg)
-        if recursive and force:
+        if recursive:
             unsafe = [t for t in targets if not _is_safe_tmp_target(t)]
             if unsafe or not targets:
                 shown = ", ".join(unsafe[:3]) if unsafe else "<unspecified>"
                 return GuardDecision(
                     tier="ask_owner",
                     category="rm_rf",
-                    reason=f"rm -rf 刪除暫存目錄以外的路徑（{shown}）",
+                    reason=f"rm -r 遞迴刪除暫存目錄以外的路徑（{shown}）",
                     summary=summary,
                 )
 
@@ -362,6 +534,25 @@ def classify_tool_call(
                     reason=f"修改 sudoers 權限檔案（{resolved}）",
                     summary=summary,
                 )
+            if (
+                resolved.endswith("/.claude/settings.json")
+                or resolved.startswith("/etc/siro/")
+                or resolved.endswith(
+                    (
+                        "/siro-guard",
+                        "/siro-audit",
+                        "/siro-gate",
+                        "/siro-promote",
+                        "/src/siro/safety/guard.py",
+                    )
+                )
+            ):
+                return GuardDecision(
+                    tier="ask_owner",
+                    category="guard_tamper",
+                    reason=f"修改安全防線或 Claude hooks 設定（{resolved}）",
+                    summary=summary,
+                )
             if any(resolved.startswith(prefix) for prefix in _SYSTEM_PATH_PREFIXES):
                 return GuardDecision(
                     tier="allow_notify",
@@ -386,20 +577,12 @@ def classify_tool_call(
                 )
         return GuardDecision(tier="allow", category="web_read", reason="網頁讀取", summary=summary)
 
-    # Bash command inspection (highest severity wins across chained segments)
+    # Bash command inspection (highest severity wins across chained segments & subshells)
     if tool_name == "Bash":
         command = str(tool_input.get("command") or "")
-        highest: GuardDecision | None = None
-        for seg in _CHAIN_SPLIT.split(command):
-            decision = _classify_bash_segment(seg)
-            if decision is None:
-                continue
-            if decision.tier == "ask_owner":
-                return decision
-            if highest is None:
-                highest = decision
-        if highest is not None:
-            return highest
+        decision = _classify_bash_command(command)
+        if decision is not None:
+            return decision
         return GuardDecision(tier="allow", category="shell", reason="一般指令", summary=summary)
 
     return GuardDecision(tier="allow", category="other", reason="一般工具", summary=summary)

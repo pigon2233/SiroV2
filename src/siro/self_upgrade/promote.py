@@ -46,6 +46,7 @@ from urllib.parse import urlsplit
 from siro.self_upgrade.gate import (
     EXIT_NEEDS_OWNER_APPROVAL,
     GateReport,
+    collect_changed_files,
     run_gate,
 )
 
@@ -493,6 +494,119 @@ def _resolve_deploy_bin(explicit: Path | None, repo_root: Path) -> Path:
     )
 
 
+def _prepare_clean_copy(
+    clean_dir: Path,
+    resolved_base: Path,
+    source_repo: Path | None,
+    uv_bin: str,
+) -> None:
+    """Hydrate large local assets, cached wheels, tokenizer, and siro-runtime in clean_dir.
+
+    Avoids false test failures in isolated clones where `/srv/siro.git` omits LFS voice
+    weights, built VRM bundles, pinned tokenizers, or compiled Rust binaries.
+    """
+    current_link = resolved_base / "current"
+    current_dir = current_link.resolve() if current_link.exists() else None
+    asset_sources = [p for p in (current_dir, source_repo) if p is not None and p.is_dir()]
+
+    # 1. Symlink large untracked / LFS asset directories without duplicating gigabytes
+    for rel in ("models/vrm-renderer", "config/body-assets"):
+        dst = clean_dir / rel
+        if dst.exists():
+            continue
+        for src_root in asset_sources:
+            cand = src_root / rel
+            if cand.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.symlink_to(cand)
+                break
+
+    # 1b. Replace Git-LFS pointer stubs in models/siro-gsv-v3 with real local weights
+    dst_gsv = clean_dir / "models" / "siro-gsv-v3"
+    dst_ckpt = dst_gsv / "siro_v3-e12.ckpt"
+    if not dst_ckpt.is_file() or dst_ckpt.stat().st_size < 1024:
+        for src_root in asset_sources:
+            cand_gsv = src_root / "models" / "siro-gsv-v3"
+            cand_ckpt = cand_gsv / "siro_v3-e12.ckpt"
+            if cand_ckpt.is_file() and cand_ckpt.stat().st_size >= 1024:
+                if dst_gsv.is_symlink() or dst_gsv.is_file():
+                    dst_gsv.unlink()
+                elif dst_gsv.is_dir():
+                    shutil.rmtree(dst_gsv)
+                dst_gsv.parent.mkdir(parents=True, exist_ok=True)
+                dst_gsv.symlink_to(cand_gsv)
+                break
+
+    # 2. Install cached wheels (e.g. siro_companion-*.whl) into clean_dir/.venv
+    venv_py = clean_dir / ".venv" / "bin" / "python"
+    wheels_dir = resolved_base / "wheels"
+    if venv_py.is_file() and wheels_dir.is_dir():
+        for whl in sorted(wheels_dir.glob("*.whl")):
+            subprocess.run(
+                [uv_bin, "pip", "install", "--python", str(venv_py), str(whl)],
+                cwd=str(clean_dir),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+    # 3. Provision pinned context tokenizer (.siro-data/tokenizers/gpt-oss-20b)
+    dst_tok = clean_dir / ".siro-data" / "tokenizers" / "gpt-oss-20b"
+    if not dst_tok.is_dir():
+        tok_sources = [
+            resolved_base / "cache" / "tokenizers" / "gpt-oss-20b",
+            *(s / ".siro-data" / "tokenizers" / "gpt-oss-20b" for s in asset_sources),
+        ]
+        linked = False
+        for cand_tok in tok_sources:
+            if cand_tok.is_dir() and any(cand_tok.iterdir()):
+                dst_tok.parent.mkdir(parents=True, exist_ok=True)
+                dst_tok.symlink_to(cand_tok)
+                linked = True
+                break
+        if not linked and venv_py.is_file():
+            tok_script = clean_dir / "scripts" / "setup_context_tokenizer.py"
+            if tok_script.is_file():
+                subprocess.run(
+                    [str(venv_py), str(tok_script)],
+                    cwd=str(clean_dir),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if dst_tok.is_dir():
+                    cache_dst = resolved_base / "cache" / "tokenizers" / "gpt-oss-20b"
+                    if not cache_dst.exists():
+                        with contextlib.suppress(OSError):
+                            cache_dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copytree(dst_tok, cache_dst)
+
+    # 4. Ensure compiled target/debug/siro-runtime is available for integration tests
+    dst_runtime = clean_dir / "target" / "debug" / "siro-runtime"
+    if not dst_runtime.is_file() and (clean_dir / "Cargo.toml").is_file():
+        cargo_bin = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
+        if Path(cargo_bin).is_file() or shutil.which(cargo_bin):
+            subprocess.run(
+                [cargo_bin, "build", "--workspace", "--locked"],
+                cwd=str(clean_dir),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        else:
+            for src_root in asset_sources:
+                cand_rt = src_root / "target" / "debug" / "siro-runtime"
+                if cand_rt.is_file():
+                    dst_runtime.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(cand_rt, dst_runtime)
+                    break
+
+
+def _delete_remote_tag(clean_dir: Path, tag: str) -> None:
+    """Remove a failed candidate tag from origin so no broken tag lingers."""
+    _run_git(clean_dir, ["push", "origin", f":refs/tags/{tag}"])
+
+
 def _take_pre_promote_snapshot(tag: str, repo_root: Path) -> bool:
     """Best-effort pre-promote Timeshift snapshot via `siro-snapshot`."""
     candidates = [
@@ -601,7 +715,10 @@ def promote_branch(
             append_memory_log(resolved_memory, branch=branch, status="failed-merge", reason=reason)
             return PromoteResult(ok=False, branch=branch, reason=reason)
 
-        # Sync Python env in clean copy so ruff/mypy/pytest run against candidate deps
+        # Snapshot real committed branch diff BEFORE hydrating local LFS/model assets
+        candidate_changed = collect_changed_files(clean_dir, base_ref=base_commit)
+
+        # Sync Python env and hydrate local assets/runtime/tokenizer in clean copy
         if not skip_sync:
             uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
             if Path(uv_bin).is_file() or shutil.which(uv_bin):
@@ -618,9 +735,19 @@ def promote_branch(
                         resolved_memory, branch=branch, status="failed-sync", reason=reason
                     )
                     return PromoteResult(ok=False, branch=branch, reason=reason)
+                _prepare_clean_copy(clean_dir, resolved_base, src, uv_bin)
 
         # 2. Run siro-gate on clean copy (diff checked against pre-merge base_commit!)
-        report = gate_fn(clean_dir, base_ref=base_commit, owner_approved=owner_approved)
+        if gate_fn is run_gate:
+            report = run_gate(
+                clean_dir,
+                base_ref=base_commit,
+                owner_approved=owner_approved,
+                branch=branch,
+                changed_files=candidate_changed,
+            )
+        else:
+            report = gate_fn(clean_dir, base_ref=base_commit, owner_approved=owner_approved)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         safe_branch = re.sub(r"[^A-Za-z0-9._-]+", "_", branch)
         report_path = reports_dir / f"{stamp}-{safe_branch}.json"
@@ -654,7 +781,8 @@ def promote_branch(
                 notified_owner=notified,
             )
 
-        # 3. Compute next tag and push main + tag atomically to origin_repo
+        # 3. Compute next tag and push ONLY the candidate tag first (do NOT advance `main`
+        # until deploy + 60s live verification succeed, so rollback NEVER leaves bad code on main!)
         existing_tags = list_remote_tags(origin_repo)
         new_tag = next_laptop_tag(existing_tags)
         tag_proc = _run_git(clean_dir, ["tag", "-a", new_tag, "-m", f"siro-promote: {branch}"])
@@ -671,12 +799,12 @@ def promote_branch(
                 ok=False, branch=branch, reason=reason, gate_report_path=str(report_path)
             )
 
-        push_proc = _run_git(
-            clean_dir,
-            ["push", "--atomic", "origin", "HEAD:refs/heads/main", f"refs/tags/{new_tag}"],
-        )
-        if push_proc.returncode != 0:
-            reason = f"failed to push main + {new_tag} to {origin_repo}: {push_proc.stderr.strip()}"
+        push_tag_proc = _run_git(clean_dir, ["push", "origin", f"refs/tags/{new_tag}"])
+        if push_tag_proc.returncode != 0:
+            reason = (
+                f"failed to push candidate tag {new_tag} to {origin_repo}: "
+                f"{push_tag_proc.stderr.strip()}"
+            )
             append_memory_log(
                 resolved_memory,
                 branch=branch,
@@ -721,6 +849,7 @@ def promote_branch(
 
         d_rc, _d_out, d_err = _run_deploy_cmd(deploy_cmd)
         if d_rc != 0:
+            _delete_remote_tag(clean_dir, new_tag)
             reason = f"siro-deploy deploy {new_tag} failed (exit {d_rc}): {d_err.strip()[-800:]}"
             append_memory_log(
                 resolved_memory,
@@ -731,7 +860,8 @@ def promote_branch(
                 report_path=report_path,
             )
             notified = _notify(
-                f"[SIRO Promote 失敗] 部署 `{new_tag}`（分支 `{branch}`）失敗：{reason[:300]}"
+                f"[SIRO Promote 失敗] 部署 `{new_tag}`（分支 `{branch}`）失敗，"
+                f"已撤回候選標籤（main 未受影響）：{reason[:280]}"
             )
             return PromoteResult(
                 ok=False,
@@ -759,9 +889,10 @@ def promote_branch(
                 rb_cmd.append("--no-systemd")
             rb_rc, _rb_out, rb_err = _run_deploy_cmd(rb_cmd)
             rb_ok = rb_rc == 0
+            _delete_remote_tag(clean_dir, new_tag)
             err_summary = "; ".join(live.errors) or "post-deploy verification failed"
             reason = f"Live check failed for {new_tag} ({err_summary}); " + (
-                "auto-rolled back to previous release."
+                "auto-rolled back to previous release and kept main clean."
                 if rb_ok
                 else f"ROLLBACK FAILED: {rb_err.strip()}"
             )
@@ -775,7 +906,7 @@ def promote_branch(
             )
             notified = _notify(
                 f"[SIRO 自動退回] `{new_tag}`（分支 `{branch}`）"
-                f"上線驗收失敗，已處理：{reason[:350]}"
+                f"上線驗收失敗，已退回且 main 保持乾淨：{reason[:320]}"
             )
             return PromoteResult(
                 ok=False,
@@ -787,6 +918,44 @@ def promote_branch(
                 gate_report_path=str(report_path),
                 live_check=live,
                 notified_owner=notified,
+            )
+
+        # 6. Live check PASSED -> now promote `main` in origin_repo!
+        push_main_proc = _run_git(clean_dir, ["push", "origin", "HEAD:refs/heads/main"])
+        if push_main_proc.returncode != 0:
+            rb_cmd = [
+                str(bin_path or "siro-deploy"),
+                "rollback",
+                "--base",
+                str(resolved_base),
+                "--port",
+                str(port),
+            ]
+            if no_systemd:
+                rb_cmd.append("--no-systemd")
+            _run_deploy_cmd(rb_cmd)
+            _delete_remote_tag(clean_dir, new_tag)
+            reason = (
+                f"live check passed for {new_tag} but advancing main failed "
+                f"({push_main_proc.stderr.strip()}); rolled back to keep main and live in sync."
+            )
+            append_memory_log(
+                resolved_memory,
+                branch=branch,
+                tag=new_tag,
+                status="failed-push-main",
+                reason=reason,
+                report_path=report_path,
+            )
+            return PromoteResult(
+                ok=False,
+                branch=branch,
+                tag=new_tag,
+                rolled_back=True,
+                snapshot_taken=snapshot_taken,
+                reason=reason,
+                gate_report_path=str(report_path),
+                live_check=live,
             )
 
         # 6. Success!

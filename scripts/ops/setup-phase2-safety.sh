@@ -41,7 +41,18 @@ for name in siro-guard siro-audit siro-snapshot; do
   chown -h siro:siro "/home/siro/siro/bin/$name"
 done
 
-echo "==> [3/5] 註冊 Claude Code PreToolUse (siro-guard) 與 PostToolUse (siro-audit) hooks"
+echo "==> [3/5] 註冊 Claude Code PreToolUse (siro-guard) 與 PostToolUse (siro-audit) hooks 並鎖定權限"
+# Temporarily allow updating settings.json if previously locked root-owned
+for target_dir in /home/siro/siro/brain/.claude /home/siro/.claude; do
+  if [[ -d "$target_dir" ]]; then
+    chown siro:siro "$target_dir" || true
+  fi
+  if [[ -f "$target_dir/settings.json" ]]; then
+    chown siro:siro "$target_dir/settings.json" || true
+    chmod 0644 "$target_dir/settings.json" || true
+  fi
+done
+
 sudo -iu siro bash -euo pipefail <<'HOOKS_EOF'
 CUR="$(readlink -f /home/siro/siro/current)"
 PYTHONPATH="$CUR/src" python3 - <<'PY'
@@ -60,6 +71,16 @@ for target in (
     print(f"  configured hooks in {target}")
 PY
 HOOKS_EOF
+
+# Lock hook settings.json owned by root:siro (0644) so siro cannot disable siro-guard/siro-audit,
+# while keeping .claude/skills/ owned by siro:siro so she can still author reusable skills!
+install -d -o root -g siro -m 0755 /home/siro/siro/brain/.claude
+install -d -o siro -g siro -m 0755 /home/siro/siro/brain/.claude/skills
+chown root:siro /home/siro/siro/brain/.claude/settings.json /home/siro/.claude/settings.json
+chmod 0644 /home/siro/siro/brain/.claude/settings.json /home/siro/.claude/settings.json
+
+# Create owner-only approval directory (siro cannot self-create approval tokens)
+install -d -o root -g siro-dev -m 0750 /etc/siro/owner-approvals
 
 echo "==> [4/5] 設定 Timeshift rsync（涵蓋 /home/siro、/etc、/srv，每日排程、保留 7 天）"
 if [[ -f /etc/timeshift/timeshift.json && ! -f /etc/timeshift/timeshift.json.bak-before-phase2 ]]; then

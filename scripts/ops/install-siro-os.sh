@@ -53,15 +53,38 @@ mv -f "$CUR/rust/siro-os/target/release/siro-os-shell.new" "$CUR/rust/siro-os/ta
 
 # Preserve local models & .env.local from previous release
 if [[ -n "$OLD" && -d "$OLD" && "$OLD" != "$CUR" ]]; then
-  for rel in models/vrm-renderer models/siro-gsv-v3 config/body-assets; do
+  for rel in models/vrm-renderer config/body-assets; do
     if [[ -e "$OLD/$rel" && ! -e "$CUR/$rel" ]]; then
       mkdir -p "$(dirname "$CUR/$rel")"
       cp -a "$OLD/$rel" "$CUR/$rel"
     fi
   done
+  # Replace Git-LFS pointer stub in models/siro-gsv-v3 with real local weights if present
+  if [[ -f "$OLD/models/siro-gsv-v3/siro_v3-e12.ckpt" ]]; then
+    old_sz="$(stat -c%s "$OLD/models/siro-gsv-v3/siro_v3-e12.ckpt" 2>/dev/null || echo 0)"
+    cur_sz="$(stat -c%s "$CUR/models/siro-gsv-v3/siro_v3-e12.ckpt" 2>/dev/null || echo 0)"
+    if (( old_sz >= 1024 && cur_sz < 1024 )); then
+      rm -rf "$CUR/models/siro-gsv-v3"
+      mkdir -p "$CUR/models"
+      cp -a "$OLD/models/siro-gsv-v3" "$CUR/models/siro-gsv-v3"
+    fi
+  fi
   if [[ -f "$OLD/config/.env.local" ]]; then
     cp -a "$OLD/config/.env.local" "$CUR/config/.env.local"
   fi
+fi
+
+# Cache wheels, pinned context tokenizer, and siro-runtime for self-promote clean-copy tests
+mkdir -p /home/siro/siro/wheels
+cp -a "$STAGE_DIR"/siro_companion-*.whl /home/siro/siro/wheels/
+if [[ -d "$STAGE_DIR/tokenizers/gpt-oss-20b" ]]; then
+  mkdir -p /home/siro/siro/cache/tokenizers
+  rm -rf /home/siro/siro/cache/tokenizers/gpt-oss-20b
+  cp -a "$STAGE_DIR/tokenizers/gpt-oss-20b" /home/siro/siro/cache/tokenizers/gpt-oss-20b
+fi
+if [[ -x "$STAGE_DIR/siro-runtime" && ! -x "$CUR/target/debug/siro-runtime" ]]; then
+  mkdir -p "$CUR/target/debug"
+  cp -a "$STAGE_DIR/siro-runtime" "$CUR/target/debug/siro-runtime"
 fi
 
 # Install siro_companion Rust extension into release .venv

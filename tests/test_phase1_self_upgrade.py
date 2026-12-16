@@ -22,9 +22,11 @@ from siro.self_upgrade.gate import (
     collect_changed_files,
     find_protected_paths,
     run_gate,
+    verify_owner_approval,
 )
 from siro.self_upgrade.promote import (
     LiveCheckResult,
+    _prepare_clean_copy,
     list_remote_tags,
     next_laptop_tag,
     promote_branch,
@@ -344,6 +346,7 @@ def test_promote_branch_auto_rollbacks_and_notifies_when_live_check_fails(tmp_pa
             errors=["test chat failed: assistant_terminal error: boom"],
         )
 
+    main_before = _git(bare, "rev-parse", "refs/heads/main")
     res = promote_branch(
         "siro/bad-live",
         origin_repo=str(bare),
@@ -366,6 +369,60 @@ def test_promote_branch_auto_rollbacks_and_notifies_when_live_check_fails(tmp_pa
     assert len(notifications) == 1
     assert "自動退回" in notifications[0]
     assert "rolled-back" in memory_log.read_text(encoding="utf-8")
+    # Audit fix #2: main MUST NOT be polluted and failed candidate tag MUST be removed!
+    assert _git(bare, "rev-parse", "refs/heads/main") == main_before
+    assert "refs/tags/v0.1.16-laptop" not in list_remote_tags(str(bare))
+
+
+def test_verify_owner_approval_blocks_siro_self_approval(tmp_path: Path) -> None:
+    approval_dir = tmp_path / "approvals"
+    approval_dir.mkdir()
+    ok_siro, msg = verify_owner_approval(
+        head_commit="abcdef123456",
+        branch="siro/tamper",
+        approval_dir=approval_dir,
+        current_user="siro",
+    )
+    assert ok_siro is False
+    assert "cannot self-approve" in msg
+
+    ok_owner, _ = verify_owner_approval(
+        head_commit="abcdef123456",
+        branch="siro/tamper",
+        approval_dir=approval_dir,
+        current_user="jasonliao",
+    )
+    assert ok_owner is True
+
+
+def test_prepare_clean_copy_hydrates_models_tokenizer_and_runtime(tmp_path: Path) -> None:
+    base = tmp_path / "siro"
+    cur = base / "releases" / "v0.1.24-laptop"
+    (cur / "models" / "vrm-renderer").mkdir(parents=True)
+    (cur / "models" / "vrm-renderer" / "index.html").write_text("ok", encoding="utf-8")
+    (cur / "models" / "siro-gsv-v3").mkdir(parents=True)
+    (cur / "models" / "siro-gsv-v3" / "siro_v3-e12.ckpt").write_bytes(b"x" * 2048)
+    (cur / "config" / "body-assets" / "siro-vrm").mkdir(parents=True)
+    (cur / "config" / "body-assets" / "siro-vrm" / "model.vrm").write_bytes(b"vrm")
+    (cur / ".siro-data" / "tokenizers" / "gpt-oss-20b").mkdir(parents=True)
+    (cur / ".siro-data" / "tokenizers" / "gpt-oss-20b" / "tokenizer.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    (cur / "target" / "debug").mkdir(parents=True)
+    (cur / "target" / "debug" / "siro-runtime").write_bytes(b"elf")
+    (base / "current").symlink_to(cur)
+
+    clean = tmp_path / "clean"
+    (clean / "models" / "siro-gsv-v3").mkdir(parents=True)
+    (clean / "models" / "siro-gsv-v3" / "siro_v3-e12.ckpt").write_text(
+        "version https://git-lfs.github.com/spec/v1\n", encoding="utf-8"
+    )
+
+    _prepare_clean_copy(clean, base, None, "uv")
+    assert (clean / "models" / "vrm-renderer" / "index.html").is_file()
+    assert (clean / "models" / "siro-gsv-v3" / "siro_v3-e12.ckpt").stat().st_size == 2048
+    assert (clean / "config" / "body-assets" / "siro-vrm" / "model.vrm").is_file()
+    assert (clean / ".siro-data" / "tokenizers" / "gpt-oss-20b" / "tokenizer.json").is_file()
 
 
 def _ws_encode_text(text: str) -> bytes:
