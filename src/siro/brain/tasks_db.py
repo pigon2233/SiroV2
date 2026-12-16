@@ -14,12 +14,36 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 VALID_STATUSES: frozenset[str] = frozenset({"queued", "running", "waiting_owner", "done", "failed"})
 VALID_KINDS: frozenset[str] = frozenset({"task", "goal", "subtask", "scheduled"})
 VALID_LEVELS: frozenset[str] = frozenset({"haiku", "sonnet", "opus"})
+
+_GLOBAL_STORE: TaskStore | None = None
+
+
+def set_global_task_store(store: TaskStore | None) -> None:
+    """Register the active TaskStore so resident/worker turns persist Claude usage."""
+    global _GLOBAL_STORE
+    _GLOBAL_STORE = store
+
+
+def record_global_usage(
+    source: str,
+    model: str,
+    usage: dict[str, Any] | None,
+    cost_usd: float | None = None,
+) -> None:
+    """Best-effort hook for ResidentClaudeModel & BrainRunner to record per-turn usage."""
+    if _GLOBAL_STORE is None:
+        return
+    try:
+        _GLOBAL_STORE.record_usage(source=source, model=model, usage=usage or {}, cost_usd=cost_usd)
+    except Exception:
+        return
 
 
 @dataclass(frozen=True)
@@ -39,6 +63,7 @@ class TaskRecord:
     created_at: float
     updated_at: float
     finished_at: float | None
+    urgent: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -219,6 +244,7 @@ class TaskStore:
                     goal TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'queued',
                     level TEXT NOT NULL DEFAULT 'sonnet',
+                    urgent INTEGER NOT NULL DEFAULT 0,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     max_attempts INTEGER NOT NULL DEFAULT 3,
                     session_id TEXT NOT NULL DEFAULT '',
@@ -245,8 +271,25 @@ class TaskStore:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS usage_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp REAL NOT NULL,
+                    source TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(timestamp);
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "urgent" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def _row_to_task(row: sqlite3.Row) -> TaskRecord:
@@ -266,6 +309,7 @@ class TaskStore:
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
             finished_at=float(row["finished_at"]) if row["finished_at"] is not None else None,
+            urgent=bool(row["urgent"]) if "urgent" in tuple(row.keys()) else False,
         )
 
     @staticmethod
@@ -293,6 +337,7 @@ class TaskStore:
         kind: str = "task",
         status: str = "queued",
         level: str = "sonnet",
+        urgent: bool = False,
         max_attempts: int = 3,
         session_id: str = "",
     ) -> TaskRecord:
@@ -307,9 +352,9 @@ class TaskStore:
             conn.execute(
                 """
                 INSERT INTO tasks (
-                    id, parent_id, kind, goal, status, level, attempts, max_attempts,
+                    id, parent_id, kind, goal, status, level, urgent, attempts, max_attempts,
                     session_id, question, result, error, created_at, updated_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, '', '', '', ?, ?, NULL)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', '', '', ?, ?, NULL)
                 """,
                 (
                     task_id,
@@ -318,6 +363,7 @@ class TaskStore:
                     goal.strip(),
                     status,
                     norm_level,
+                    1 if urgent else 0,
                     max(1, int(max_attempts)),
                     session_id,
                     now,
@@ -609,3 +655,113 @@ class TaskStore:
             else:
                 lines.append(f"- [{g.status}] {g.goal[:80]}")
         return "\n".join(lines)
+
+    # ---- Phase 4: Claude usage tracking (today + 7-day rolling) ----
+
+    def list_queued_runnable(self, *, limit: int = 20) -> list[TaskRecord]:
+        """Return queued runnable tasks prioritized by urgent DESC, created_at ASC."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE status = 'queued'
+                  AND NOT (
+                      kind = 'goal'
+                      AND EXISTS (SELECT 1 FROM tasks child WHERE child.parent_id = tasks.id)
+                  )
+                ORDER BY urgent DESC, created_at ASC
+                LIMIT ?
+                """,
+                (max(1, min(100, limit)),),
+            ).fetchall()
+        return [self._row_to_task(r) for r in rows]
+
+    def record_usage(
+        self,
+        *,
+        source: str,
+        model: str,
+        usage: dict[str, Any] | None = None,
+        cost_usd: float | None = None,
+        timestamp: float | None = None,
+    ) -> None:
+        u = usage or {}
+        inp = int(u.get("input_tokens") or 0)
+        out = int(u.get("output_tokens") or 0)
+        cache_r = int(u.get("cache_read_input_tokens") or u.get("cache_read_tokens") or 0)
+        cache_c = int(u.get("cache_creation_input_tokens") or u.get("cache_creation_tokens") or 0)
+        cost = float(cost_usd or 0.0)
+        ts = float(timestamp if timestamp is not None else time.time())
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO usage_events (
+                    timestamp, source, model, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, cost_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (ts, source[:40], model[:60], inp, out, cache_r, cache_c, cost),
+            )
+
+    def _aggregate_usage(self, since_ts: float) -> dict[str, object]:
+        with self._lock, self._connect() as conn:
+            agg = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS calls,
+                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                    COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                    COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM usage_events
+                WHERE timestamp >= ?
+                """,
+                (since_ts,),
+            ).fetchone()
+            by_model_rows = conn.execute(
+                """
+                SELECT
+                    model,
+                    COUNT(*) AS calls,
+                    COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens,
+                    COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM usage_events
+                WHERE timestamp >= ?
+                GROUP BY model
+                ORDER BY calls DESC
+                """,
+                (since_ts,),
+            ).fetchall()
+        assert agg is not None
+        inp = int(agg["input_tokens"])
+        out = int(agg["output_tokens"])
+        cache_r = int(agg["cache_read_tokens"])
+        cache_c = int(agg["cache_creation_tokens"])
+        return {
+            "calls": int(agg["calls"]),
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_tokens": cache_r,
+            "cache_creation_tokens": cache_c,
+            "total_tokens": inp + out + cache_r + cache_c,
+            "cost_usd": round(float(agg["cost_usd"]), 4),
+            "by_model": {
+                str(r["model"]): {
+                    "calls": int(r["calls"]),
+                    "tokens": int(r["tokens"]),
+                    "cost_usd": round(float(r["cost_usd"]), 4),
+                }
+                for r in by_model_rows
+            },
+        }
+
+    def usage_summary(self, now: datetime | None = None) -> dict[str, object]:
+        """Return today (since local midnight) and rolling 7-day Claude usage aggregates."""
+        current = now or datetime.now().astimezone()
+        today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        week_start = (current - timedelta(days=7)).timestamp()
+        return {
+            "today": self._aggregate_usage(today_start),
+            "week": self._aggregate_usage(week_start),
+        }

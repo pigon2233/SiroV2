@@ -38,19 +38,45 @@ pub struct ActiveTask {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct UsagePeriod {
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct UsageSummary {
+    #[serde(default)]
+    pub today: UsagePeriod,
+    #[serde(default)]
+    pub week: UsagePeriod,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct BrainStatus {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub busy: bool,
     #[serde(default)]
-    pub cooldown_until: Option<f64>,
+    pub cooldown_until: Option<serde_json::Value>,
     #[serde(default)]
     pub chat_route: Option<String>,
     #[serde(default)]
     pub workers: Vec<WorkerStatus>,
     #[serde(default)]
     pub tasks: Vec<ActiveTask>,
+    #[serde(default)]
+    pub queued_db: usize,
+    #[serde(default)]
+    pub usage: Option<UsageSummary>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

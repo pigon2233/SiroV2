@@ -34,6 +34,7 @@ from siro.adapters.models.claude_cli import (
     ClaudeRateLimited,
     _retry_at,
 )
+from siro.brain.tasks_db import record_global_usage
 from siro.brain.telemetry import TELEMETRY
 from siro.core.addressing import address_as, address_rule
 from siro.ports.models import (
@@ -62,7 +63,12 @@ RESIDENT_PROMPT = """
 - 你的工作是陪主人說話，要隨時都能馬上回話，所以你自己不動手做任何事，不管多小。
   需要查、算、看檔案、改檔、執行指令、上網、操作電腦的事，全部交給背景大腦（同一台 Linux 電腦上的
   另一個你，主人已授權它完整使用這台電腦）：用 Bash 只執行這一個指令
-  `{dispatch} -H 'Content-Type: application/json' -d '{{"task":"完整交代"}}'`
+  `{dispatch} -H 'Content-Type: application/json' -d '{{"task":"交代內容","level":"sonnet"}}'`
+  依難度選擇 level（haiku / sonnet / opus）以節省額度：
+  • `haiku`：小事（查狀態、看檔案、簡單指令、簡短摘要或翻譯）
+  • `sonnet`：一般事（上網查資料、整理筆記、一般系統或視窗操作）
+  • `opus`：改程式、除錯、架構設計或很多步驟的複雜任務
+  若是非常重要的事可加 `"urgent":true`（額度用完時會通知主人）。
   task 寫清楚目標、相關檔案路徑、限制和要回報什麼（背景大腦看不到這段對話，最多 2000 字），
   然後一句話告訴主人交出去了就結束這一輪。背景可以同時做好幾件，不用等上一件做完。
 - 你的 Bash 除了上面那兩個 curl，其他指令（git、ls、cat……）都會被系統擋下並顯示沒有權限。
@@ -479,6 +485,11 @@ class ResidentClaudeModel:
 
     def _record(self, event: Mapping[str, object], started: float, tools_used: int) -> None:
         cost = event.get("total_cost_usd")
+        cost_val = float(cost) if isinstance(cost, int | float) else None
+        raw_usage = event.get("usage")
+        usage_dict = dict(raw_usage) if isinstance(raw_usage, Mapping) else {}
+        if usage_dict or cost_val is not None:
+            record_global_usage("main", self._model, usage_dict, cost_val)
         self.last_turn = {
             "at": self._clock().isoformat(timespec="seconds"),
             "ok": event.get("is_error") is not True,
@@ -486,7 +497,7 @@ class ResidentClaudeModel:
             "duration_s": round(time.monotonic() - started, 2),
             "num_turns": event.get("num_turns"),
             "tools_used": tools_used,
-            "cost_usd": cost if isinstance(cost, int | float) else None,
+            "cost_usd": cost_val,
         }
         log.info("resident claude turn %s", self.last_turn)
 

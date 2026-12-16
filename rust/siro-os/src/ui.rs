@@ -400,6 +400,35 @@ impl eframe::App for SiroOsApp {
                                         .size(11.0),
                                 );
                             }
+                            if snap.brain.cooldown_until.is_some() {
+                                ui.label(
+                                    RichText::new("⏳ 額度冷卻中（任務排隊，恢復後自動續跑）")
+                                        .color(ACCENT_ROSE)
+                                        .size(10.8),
+                                );
+                            }
+                            if snap.brain.queued_db > 0 {
+                                ui.label(
+                                    RichText::new(format!("📋 佇列待執行：{} 件", snap.brain.queued_db))
+                                        .color(ACCENT_CYAN)
+                                        .size(10.8),
+                                );
+                            }
+                            if let Some(usage) = &snap.brain.usage {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "今日 {} 次 (${:.2}) · 週 {} 次 (${:.2})",
+                                        usage.today.calls,
+                                        usage.today.cost_usd,
+                                        usage.week.calls,
+                                        usage.week.cost_usd
+                                    ))
+                                    .color(TEXT_MUTED)
+                                    .monospace()
+                                    .size(10.5),
+                                );
+                            }
 
                             ui.add_space(4.0);
                             if ui
@@ -720,13 +749,20 @@ impl eframe::App for SiroOsApp {
 }
 
 fn format_cooldown_badge(brain: &crate::api::BrainStatus) -> String {
-    if let Some(until) = brain.cooldown_until {
-        let now = chrono::Utc::now().timestamp() as f64;
-        let rem = (until - now).max(0.0) as u64;
-        if rem > 0 {
-            let mins = rem / 60;
-            let hrs = mins / 60;
-            return format!("冷卻 {hrs}h{}m", mins % 60);
+    if let Some(raw) = &brain.cooldown_until {
+        let until_ts = raw.as_f64().or_else(|| {
+            raw.as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp() as f64)
+        });
+        if let Some(until) = until_ts {
+            let now = chrono::Utc::now().timestamp() as f64;
+            let rem = (until - now).max(0.0) as u64;
+            if rem > 0 {
+                let mins = rem / 60;
+                let hrs = mins / 60;
+                return format!("冷卻 {hrs}h{}m", mins % 60);
+            }
         }
     }
     if brain.enabled {

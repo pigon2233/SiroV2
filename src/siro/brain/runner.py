@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from siro.brain import workspace
+from siro.brain.tasks_db import record_global_usage
 from siro.brain.telemetry import TELEMETRY
 from siro.services.tools.claude import claude_binary
 from siro.services.tools.execution import restricted_environment
@@ -254,7 +255,7 @@ class BrainRunner:
             self.enter_cooldown(result.detail)
         elif result.ok:
             self._strikes = 0
-        return self._finish(task, started, result)
+        return self._finish(task, started, result, model=model or self._model)
 
     async def _summarize(self, binary: Path, session_id: str, timeout: float) -> None:
         stamp = datetime.fromtimestamp(self._clock()).astimezone()
@@ -418,8 +419,18 @@ class BrainRunner:
             return _make("needs_owner", text=text, question=match.group(1).strip())
         return _make("done", text=text)
 
-    def _finish(self, task: str, started: float, result: BrainResult) -> BrainResult:
+    def _finish(
+        self, task: str, started: float, result: BrainResult, *, model: str | None = None
+    ) -> BrainResult:
+        used_model = model or self._model
         result.duration = round(self._clock() - started, 2)
+        if result.usage or result.cost_usd is not None:
+            record_global_usage(
+                self.source,
+                used_model,
+                dict(result.usage),
+                result.cost_usd,
+            )
         record = {
             "at": datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"),
             "task": task[:200],

@@ -20,8 +20,15 @@ from siro.adapters.models.claude_resident import resident_enabled
 from siro.brain import telemetry, workspace
 from siro.brain.chat import ClaudeChatModel, route_is_claude
 from siro.brain.runner import BrainResult, BrainRunner, seed_workspace
-from siro.brain.tasks_db import TaskRecord, TaskStore, parse_subtasks
+from siro.brain.tasks_db import (
+    VALID_LEVELS,
+    TaskRecord,
+    TaskStore,
+    parse_subtasks,
+    set_global_task_store,
+)
 from siro.ports.models import LanguageModel, ToolDefinition
+from siro.self_upgrade.promote import notify_owner_telegram
 from siro.services.tools.claude import claude_binary
 
 FLAG = "SIRO_BRAIN"
@@ -40,10 +47,16 @@ DEFINITION = ToolDefinition(
     "把需要多步驟思考或實際動手的事交給你的大腦（雲端 Claude）：上網研究、整理或寫檔案、"
     "操作電腦上的程式、處理任何你自己做不到的事。它在背景做，做完會主動告訴主人。"
     "task 用一句到三句話寫清楚要做什麼；主人回答大腦剛才問的問題時，task 填主人的回答。"
+    "level 依難度選擇：小事（查狀態、讀檔、簡單指令）填 haiku；一般事填 sonnet；"
+    "改程式或很多步驟的複雜事填 opus。重要任務可將 urgent 設為 true。"
     "呼叫後只要簡短告訴主人「交給大腦了」，不要編造結果。",
     {
         "type": "object",
-        "properties": {"task": {"type": "string", "minLength": 2, "maxLength": MAX_TASK}},
+        "properties": {
+            "task": {"type": "string", "minLength": 2, "maxLength": MAX_TASK},
+            "level": {"type": "string", "enum": ["haiku", "sonnet", "opus"]},
+            "urgent": {"type": "boolean"},
+        },
         "required": ["task"],
         "additionalProperties": False,
     },
@@ -91,15 +104,20 @@ class BrainService:
         extra: Sequence[BrainRunner] = (),
         *,
         task_store: TaskStore | None = None,
+        notify_fn: Callable[[str], bool] | None = None,
     ) -> None:
         self.runner = runner  # slot 0: the heartbeat and the chat route use this one
         self.runners = [runner, *extra]
         self.task_store = task_store
+        if task_store is not None:
+            set_global_task_store(task_store)
+        self._notify_fn = notify_fn
         self.deliver: Deliver | None = None  # set by the gateway once the controller exists
         self.pending_question: tuple[str, float] | None = None
         self._asker: BrainRunner | None = None  # the worker whose session asked the question
         self._tasks: set[asyncio.Task[None]] = set()
         self._jobs: dict[asyncio.Task[None], dict[str, object]] = {}  # what each one is doing
+        self._active_task_ids: set[str] = set()
         self._reserved: set[BrainRunner] = set()
         self._freed = asyncio.Event()
         self._scheduler_task: asyncio.Task[None] | None = None
@@ -135,11 +153,51 @@ class BrainService:
     def handlers(self) -> dict[str, Callable[[dict[str, object]], Awaitable[object]]]:
         return {TOOL: self.task_tool}
 
+    def _notify_owner(self, message: str) -> bool:
+        if self._notify_fn is not None:
+            return self._notify_fn(message)
+        return notify_owner_telegram(message, env_file=Path("/home/siro/siro/config/.env.local"))
+
+    def in_quota_cooldown(self) -> bool:
+        """True when all workers are unavailable because Claude quota cooldown is active."""
+        if any(runner.available() for runner in self.runners):
+            return False
+        now = time.time()
+        return any(runner.cooldown_until > now for runner in self.runners)
+
     async def task_tool(self, arguments: dict[str, object]) -> dict[str, object]:
         task = arguments.get("task")
         if not isinstance(task, str) or not 2 <= len(task.strip()) <= MAX_TASK:
             raise ValueError("brain.task requires a task of 2-2000 characters")
+        raw_level = arguments.get("level")
+        level = (
+            raw_level.strip().lower()
+            if isinstance(raw_level, str) and raw_level.strip().lower() in VALID_LEVELS
+            else "sonnet"
+        )
+        urgent = bool(arguments.get("urgent", False))
+        cleaned = task.strip()
+
         if not any(runner.available() for runner in self.runners):
+            if self.task_store is not None and self.in_quota_cooldown():
+                rec = self.task_store.create_task(
+                    cleaned, level=level, urgent=urgent, status="queued"
+                )
+                if urgent or level == "opus":
+                    self._notify_owner(
+                        "[SIRO 額度排隊通知] Claude 額度暫時用完，"
+                        "重要任務已排隊並將於恢復後自動執行：\n"
+                        f"（{level}）{cleaned[:240]}"
+                    )
+                return {
+                    "status": "queued_quota",
+                    "task_id": rec.id,
+                    "level": level,
+                    "reply_with": (
+                        "大腦額度暫時用完了，我先把這件事放進排隊清單，等額度恢復後會自動接著做。"
+                    ),
+                    "note": "任務已存入 data/tasks.db，待額度冷卻結束自動繼續。",
+                }
             raise RuntimeError("brain unavailable")
         if len(self._tasks) >= MAX_QUEUE:
             return {
@@ -147,9 +205,10 @@ class BrainService:
                 "reply_with": "大腦手上的事已經排滿了，等它做完一件我再幫你交辦。",
             }
         queued = len(self._tasks) >= len(self.runners) or self._free() is None
-        self.start(task.strip())
+        self.start(cleaned, level=level, urgent=urgent)
         return {
             "status": "queued" if queued else "started",
+            "level": level,
             "position": len(self._tasks),
             "reply_with": "好，我交給大腦去做了，做完再告訴你。",
             "note": "已在背景交給大腦處理；結果會由系統主動通知主人，現在不要編造結果。",
@@ -163,6 +222,7 @@ class BrainService:
         parent_id: str | None = None,
         kind: str = "task",
         level: str = "sonnet",
+        urgent: bool = False,
         resume_session_id: str = "",
     ) -> asyncio.Task[None]:
         db_task_id = task_id
@@ -176,13 +236,18 @@ class BrainService:
                     effective_resume = effective_resume or waiting.session_id
                     self.task_store.requeue_task(waiting.id)
             if db_task_id is None:
-                rec = self.task_store.create_task(task, parent_id=parent_id, kind=kind, level=level)
+                rec = self.task_store.create_task(
+                    task, parent_id=parent_id, kind=kind, level=level, urgent=urgent
+                )
                 db_task_id = rec.id
+        if db_task_id:
+            self._active_task_ids.add(db_task_id)
         info: dict[str, object] = {
             "id": db_task_id or "",
             "task": task[:200],
             "state": "queued",
             "level": level,
+            "urgent": urgent,
             "since": time.time(),
         }
         job = asyncio.create_task(
@@ -192,6 +257,7 @@ class BrainService:
                 task_id=db_task_id,
                 resume_session_id=effective_resume,
                 level=level,
+                urgent=urgent,
             ),
             name="siro-brain-task",
         )
@@ -199,7 +265,32 @@ class BrainService:
         self._jobs[job] = info
         job.add_done_callback(self._tasks.discard)
         job.add_done_callback(lambda done: self._jobs.pop(done, None))
+        if db_task_id:
+            tid = db_task_id
+            job.add_done_callback(lambda _done: self._active_task_ids.discard(tid))
         return job
+
+    def drain_queued_tasks(self) -> list[TaskRecord]:
+        """Auto-resume queued tasks from `data/tasks.db` once a worker becomes available again."""
+        if self.task_store is None or not any(runner.available() for runner in self.runners):
+            return []
+        started: list[TaskRecord] = []
+        for rec in self.task_store.list_queued_runnable(limit=MAX_QUEUE):
+            if len(self._tasks) >= MAX_QUEUE:
+                break
+            if rec.id in self._active_task_ids:
+                continue
+            self.start(
+                rec.goal,
+                task_id=rec.id,
+                parent_id=rec.parent_id,
+                kind=rec.kind,
+                level=rec.level,
+                urgent=rec.urgent,
+                resume_session_id=rec.session_id,
+            )
+            started.append(rec)
+        return started
 
     def start_background(self) -> list[TaskRecord]:
         """Recover interrupted tasks from tasks.db and start the 1-minute cron scheduler loop."""
@@ -268,6 +359,7 @@ class BrainService:
         while True:
             try:
                 now = datetime.now().astimezone()
+                self.drain_queued_tasks()
                 self.tick_schedules(now)
                 today = now.strftime("%Y-%m-%d")
                 if (
@@ -476,6 +568,7 @@ class BrainService:
         task_id: str | None = None,
         resume_session_id: str = "",
         level: str | None = None,
+        urgent: bool = False,
     ) -> None:
         try:
             runner = await self._acquire()
@@ -507,6 +600,11 @@ class BrainService:
                     )
                 elif result.kind == "limit":
                     self.task_store.requeue_task(task_id, note=result.detail or "rate limit")
+                    if urgent or level == "opus":
+                        self._notify_owner(
+                            "[SIRO 額度上限通知] 重要任務已重新排隊，"
+                            f"額度恢復後將自動繼續：\n{task[:240]}"
+                        )
                 else:
                     self.task_store.mark_failed(
                         task_id, result.detail or result.kind, session_id=result.session_id
@@ -582,6 +680,12 @@ class BrainService:
                 {**info, "elapsed_s": round(time.time() - float(info["since"]))}  # type: ignore[arg-type]
                 for info in self._jobs.values()
             ],
+            "queued_db": (
+                len(self.task_store.list_queued_runnable(limit=50))
+                if self.task_store is not None
+                else 0
+            ),
+            "usage": self.task_store.usage_summary() if self.task_store is not None else None,
             **chat_status,
             "pending_question": self.pending_question[0] if self.pending_question else None,
         }
@@ -591,6 +695,7 @@ class TaskBody(BaseModel):
     task: str = Field(min_length=2, max_length=MAX_TASK)
     wait: bool = False
     level: str | None = None
+    urgent: bool = False
 
 
 class ScheduleBody(BaseModel):
@@ -682,16 +787,31 @@ def build_router(service: BrainService | None) -> APIRouter:
             **telemetry.TELEMETRY.snapshot(after),
             **sample,
             "queue": len(service._tasks) if service is not None else 0,
+            "usage": (
+                service.task_store.usage_summary()
+                if service is not None and service.task_store is not None
+                else None
+            ),
         }
+
+    @router.get("/usage")
+    def usage_view(request: Request) -> dict[str, object]:
+        """Return today's and 7-day Claude usage aggregates from `data/tasks.db`."""
+        local(request)
+        if service is None or service.task_store is None:
+            return {"today": None, "week": None}
+        return service.task_store.usage_summary()
 
     @router.post("/task")
     async def task(request: Request, body: TaskBody) -> dict[str, object]:
         """Test hook: hand the brain a task. `wait` returns its result instead of delivering it."""
         local(request)
-        if service is None or not service.runner.available():
+        if service is None:
             raise HTTPException(status_code=503, detail="brain unavailable")
         if body.wait:
-            result = await service.run(body.task)
+            if not service.runner.available():
+                raise HTTPException(status_code=503, detail="brain unavailable")
+            result = await service.run(body.task, level=body.level)
             return {
                 "kind": result.kind,
                 "text": result.text,
@@ -700,7 +820,13 @@ def build_router(service: BrainService | None) -> APIRouter:
                 "cost_usd": result.cost_usd,
                 "detail": result.detail,
             }
-        return await service.task_tool({"task": body.task})
+        payload: dict[str, object] = {"task": body.task, "urgent": body.urgent}
+        if body.level:
+            payload["level"] = body.level
+        try:
+            return await service.task_tool(payload)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.get("/tasks")
     def list_tasks(
