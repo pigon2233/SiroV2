@@ -32,6 +32,7 @@ pub struct SiroOsApp {
     show_chat_history: bool,
     show_companion_core: bool,
     show_gesture_menu: bool,
+    last_pointer_pos: Option<Pos2>,
 }
 
 impl SiroOsApp {
@@ -56,6 +57,7 @@ impl SiroOsApp {
             show_chat_history: false,
             show_companion_core: false,
             show_gesture_menu: false,
+            last_pointer_pos: None,
         }
     }
 
@@ -96,18 +98,29 @@ impl eframe::App for SiroOsApp {
                 let px_w = (rect.width() * ppp).round() as u32;
                 let px_h = (rect.height() * ppp).round() as u32;
 
-                // Interactive orbit/zoom + tap to pat/poke + right-click gesture menu
+                // Fixed full-body stage: cursor look-at + tap to pat/poke + right-click gesture menu
+                // (no drag-orbit or scroll-zoom so full body stays cleanly framed)
                 let stage_resp = ui.interact(
                     rect,
-                    ui.id().with("vrm_stage_drag"),
-                    egui::Sense::click_and_drag(),
+                    ui.id().with("vrm_stage_interact"),
+                    egui::Sense::click(),
                 );
                 if let Some(vrm) = self.vrm.as_mut() {
+                    if let Some(ptr) = ctx.input(|i| i.pointer.latest_pos())
+                        && self.last_pointer_pos != Some(ptr)
+                    {
+                        self.last_pointer_pos = Some(ptr);
+                        let nx = ((ptr.x - rect.center().x) / (rect.width() * 0.5).max(1.0))
+                            .clamp(-1.0, 1.0);
+                        let ny = ((rect.center().y - ptr.y) / (rect.height() * 0.5).max(1.0))
+                            .clamp(-1.0, 1.0);
+                        vrm.set_cursor_look(nx, ny, elapsed);
+                    }
                     if stage_resp.clicked()
                         && let Some(pos) = stage_resp.interact_pointer_pos()
                     {
                         let rel_y = (pos.y - rect.top()) / rect.height().max(1.0);
-                        if rel_y < 0.42 {
+                        if rel_y < 0.34 {
                             vrm.perform_gesture("pat", elapsed);
                         } else {
                             vrm.perform_gesture("poke", elapsed);
@@ -123,15 +136,6 @@ impl eframe::App for SiroOsApp {
                             }
                         }
                     });
-                    if stage_resp.dragged() {
-                        let d = stage_resp.drag_delta();
-                        vrm.camera_yaw = (vrm.camera_yaw - d.x * 0.005).clamp(-1.2, 1.2);
-                        vrm.camera_y_offset = (vrm.camera_y_offset + d.y * 0.0015).clamp(0.65, 1.55);
-                    }
-                    let scroll = ui.input(|i| i.raw_scroll_delta.y);
-                    if scroll.abs() > 0.1 && stage_resp.hovered() {
-                        vrm.camera_zoom = (vrm.camera_zoom - scroll * 0.002).clamp(0.75, 3.0);
-                    }
 
                     if let Some(rs) = frame.wgpu_render_state() {
                         let mouth_level = self.audio.current_mouth_level();

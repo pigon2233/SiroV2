@@ -82,9 +82,12 @@ pub struct VrmRenderer {
     depth_view: Option<wgpu::TextureView>,
     egui_tex_id: Option<egui::TextureId>,
     tex_size: (u32, u32),
-    pub camera_yaw: f32,
-    pub camera_zoom: f32,
-    pub camera_y_offset: f32,
+    look_target_yaw: f32,
+    look_target_pitch: f32,
+    look_current_yaw: f32,
+    look_current_pitch: f32,
+    look_last_active: f32,
+    last_frame_time: f32,
 }
 
 impl VrmRenderer {
@@ -504,9 +507,12 @@ impl VrmRenderer {
             depth_view: None,
             egui_tex_id: None,
             tex_size: (0, 0),
-            camera_yaw: 0.0,
-            camera_zoom: 1.95,
-            camera_y_offset: 1.15,
+            look_target_yaw: 0.0,
+            look_target_pitch: 0.0,
+            look_current_yaw: 0.0,
+            look_current_pitch: 0.0,
+            look_last_active: -10.0,
+            last_frame_time: 0.0,
         })
     }
 
@@ -526,6 +532,18 @@ impl VrmRenderer {
         self.motions.set_emotion(emotion, intensity);
     }
 
+    /// Updates cursor look-at target from normalized pointer coordinates relative to the stage
+    /// (`nx` in `[-1, 1]` left->right, `ny` in `[-1, 1]` bottom->top, where `(0, 0)` is center).
+    pub fn set_cursor_look(&mut self, nx: f32, ny: f32, now: f32) {
+        // Approximate eye height in NDC on our full-body frame (eyes ~ y=1.46 vs center_y=0.88)
+        let eye_ny = 0.52_f32;
+        let dx = nx.clamp(-1.0, 1.0);
+        let dy = (ny - eye_ny).clamp(-1.0, 1.0);
+        self.look_target_yaw = dx * 0.42; // up to ~24 deg combined head+neck+eyes
+        self.look_target_pitch = dy * 0.30; // positive = look UP
+        self.look_last_active = now;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_to_texture(
         &mut self,
@@ -541,6 +559,20 @@ impl VrmRenderer {
         let w = width.clamp(320, 2560);
         let h = height.clamp(240, 1440);
         self.ensure_targets(render_state, w, h);
+
+        let dt = (time_sec - self.last_frame_time).clamp(0.0, 0.1);
+        self.last_frame_time = time_sec;
+
+        // Smoothly track cursor; return naturally to center after 4s of stillness (or while sleeping)
+        let (goal_yaw, goal_pitch) = if pose == "sleep" || (time_sec - self.look_last_active) > 4.0
+        {
+            (0.0_f32, 0.0_f32)
+        } else {
+            (self.look_target_yaw, self.look_target_pitch)
+        };
+        let smooth = (dt * 7.0).min(1.0);
+        self.look_current_yaw += (goal_yaw - self.look_current_yaw) * smooth;
+        self.look_current_pitch += (goal_pitch - self.look_current_pitch) * smooth;
 
         // 1. Sample VRMA motion pack + facial expressions (blink, lip-sync, gesture faces)
         let sampled = self
@@ -572,7 +604,7 @@ impl VrmRenderer {
             }
         }
 
-        // 3. Update GPU skeletal skinning matrices (VRMA retargeted or procedural fallback)
+        // 3. Update GPU skeletal skinning matrices (VRMA retargeted + cursor look-at)
         let joint_mats = self.compute_joint_matrices(
             time_sec,
             pose,
@@ -585,17 +617,17 @@ impl VrmRenderer {
             .queue
             .write_buffer(&self.joints_buf, 0, bytemuck::cast_slice(&joint_mats));
 
-        // 4. Update camera
+        // 4. Fixed full-body camera (24 deg FOV, feet to raised-hand crown always in frame)
         let aspect = w as f32 / h as f32;
-        let dist = self.camera_zoom.clamp(0.75, 3.2);
-        let cam_pos = Vec3::new(
-            self.camera_yaw.sin() * dist,
-            self.camera_y_offset + 0.04,
-            self.camera_yaw.cos() * dist,
-        );
-        let target = Vec3::new(0.0, self.camera_y_offset, 0.0);
+        let fov_rad = 24.0_f32.to_radians();
+        let half_tan = (fov_rad * 0.5).tan();
+        let visible_height = (2.18_f32).max(1.15 / aspect.max(0.35));
+        let center_y = 0.86_f32;
+        let dist = (visible_height * 0.5) / half_tan + 0.18;
+        let cam_pos = Vec3::new(0.0, center_y, dist);
+        let target = Vec3::new(0.0, center_y, 0.0);
         let view = Mat4::look_at_rh(cam_pos, target, Vec3::Y);
-        let proj = Mat4::perspective_rh(30.0_f32.to_radians(), aspect, 0.05, 25.0);
+        let proj = Mat4::perspective_rh(fov_rad, aspect, 0.05, 30.0);
 
         let rim_color = if is_speaking || mouth_level > 0.05 {
             [0.10, 0.85, 0.65, 0.40]
@@ -797,6 +829,26 @@ impl VrmRenderer {
                 "head",
                 Quat::from_rotation_y(head_yaw) * Quat::from_rotation_x(head_pitch),
             );
+        }
+
+        // Additive cursor look-at distributed across neck, head, and both eyes (zero Z-roll!)
+        if self.look_current_yaw.abs() > 0.001 || self.look_current_pitch.abs() > 0.001 {
+            let yaw = self.look_current_yaw;
+            let pitch = self.look_current_pitch;
+            let mut add_world_look = |bone_name: &str, y_w: f32, p_w: f32| {
+                if let Some(&idx) = self.human_bones.get(bone_name) {
+                    let wr = self.nodes[idx].world_rest_rot;
+                    // +Y turns +Z toward +X (right); -X tilts +Z toward +Y (up)
+                    let delta =
+                        Quat::from_rotation_y(yaw * y_w) * Quat::from_rotation_x(-pitch * p_w);
+                    let local_delta = wr.inverse() * delta * wr;
+                    local_rots[idx] = (local_rots[idx] * local_delta).normalize();
+                }
+            };
+            add_world_look("neck", 0.28, 0.25);
+            add_world_look("head", 0.55, 0.50);
+            add_world_look("leftEye", 0.42, 0.45);
+            add_world_look("rightEye", 0.42, 0.45);
         }
 
         // Compute world matrices top-down
