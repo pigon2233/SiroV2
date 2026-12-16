@@ -106,16 +106,48 @@ cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 print(f"  wrote {cfg_path} (uuid={cfg.get('backup_device_uuid')}, daily=7)")
 TS_PY
 
-# Allow `siro` to run timeshift snapshots passwordlessly for `siro-promote`
+# Install root-owned narrow helper (sudo-rs disallows wildcards in sudoers command args)
+cat >/usr/local/sbin/siro-timeshift-helper <<'HELPER_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+action="${1:-}"
+case "$action" in
+  create)
+    comment="${2:-siro-manual}"
+    if [[ ! "$comment" =~ ^[A-Za-z0-9._:/\ -]{1,80}$ ]]; then
+      echo "invalid snapshot comment" >&2
+      exit 2
+    fi
+    exec /usr/bin/timeshift --create --comments "$comment" --tags O --scripted
+    ;;
+  list)
+    exec /usr/bin/timeshift --list-snapshots
+    ;;
+  *)
+    echo "usage: siro-timeshift-helper {create <comment>|list}" >&2
+    exit 2
+    ;;
+esac
+HELPER_EOF
+chown root:root /usr/local/sbin/siro-timeshift-helper
+chmod 0755 /usr/local/sbin/siro-timeshift-helper
+
+# Allow `siro` to run ONLY the root-owned helper passwordlessly (no wildcards)
 TMP_SUDOERS="$(mktemp /tmp/siro-timeshift-sudoers.XXXXXX)"
 cat >"$TMP_SUDOERS" <<'SUDOERS_EOF'
-siro ALL=(root) NOPASSWD: /usr/bin/timeshift --create *, /usr/bin/timeshift --list-snapshots*
+siro ALL=(root) NOPASSWD: /usr/local/sbin/siro-timeshift-helper
 SUDOERS_EOF
 chmod 0440 "$TMP_SUDOERS"
 visudo -cf "$TMP_SUDOERS"
 mv -f "$TMP_SUDOERS" /etc/sudoers.d/50-siro-timeshift
 chown root:root /etc/sudoers.d/50-siro-timeshift
 chmod 0440 /etc/sudoers.d/50-siro-timeshift
+
+# Also install updated siro-snapshot directly into /home/siro/siro/bin (replace symlink cleanly)
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+rm -f /home/siro/siro/bin/siro-snapshot
+install -o siro -g siro -m 0755 "$REPO_DIR/scripts/siro-snapshot" /home/siro/siro/bin/siro-snapshot
 
 echo "==> [5/5] 驗證 siro-guard、siro-audit 與 Timeshift 快照能力"
 sudo -iu siro bash -euo pipefail <<'VERIFY_EOF'
@@ -132,7 +164,7 @@ grep -q '"permissionDecision": "deny"' <<<"$OUT"
 
 # Take a real baseline Timeshift snapshot to prove rsync backup works
 /home/siro/siro/bin/siro-snapshot --comment "phase2-baseline"
-sudo -n /usr/bin/timeshift --list-snapshots | tail -n 10
+sudo -n /usr/local/sbin/siro-timeshift-helper list | tail -n 10
 VERIFY_EOF
 
 echo "==> Phase 2 safety net setup complete!"
