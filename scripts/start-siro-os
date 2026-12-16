@@ -42,18 +42,10 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 
-# Unmute default speaker and prefer laptop built-in PCI microphone over USB webcam mic
+# Unmute default speaker (siro-os-shell picks the microphone and sets its gain itself)
 if command -v wpctl >/dev/null 2>&1; then
   wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 >/dev/null 2>&1 || true
   wpctl set-volume @DEFAULT_AUDIO_SINK@ "${SIRO_KIOSK_VOLUME:-0.85}" >/dev/null 2>&1 || true
-fi
-if command -v pactl >/dev/null 2>&1; then
-  laptop_mic="$(pactl list short sources 2>/dev/null | awk '$2 ~ /^alsa_input\.pci-/ && $2 !~ /\.monitor$/ {print $2; exit}')"
-  if [[ -n "$laptop_mic" ]]; then
-    pactl set-default-source "$laptop_mic" >/dev/null 2>&1 || true
-    pactl set-source-mute "$laptop_mic" 0 >/dev/null 2>&1 || true
-    pactl set-source-volume "$laptop_mic" 100% >/dev/null 2>&1 || true
-  fi
 fi
 
 # Ensure fcitx5 has Traditional Chinese Chewing (新酷音注音) configured

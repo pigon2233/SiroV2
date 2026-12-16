@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,20 @@ const VAD_PREROLL_FRAMES: usize = 10; // 300ms
 const VAD_TAIL_HOLD_MS: u64 = 1500;
 const VAD_MIN_VOICED_MS: f32 = 350.0;
 const VAD_MAX_MS: f32 = 29_000.0;
-const VAD_MAX_FLOOR: f32 = 0.05;
+/// Ignore the first frames of a fresh capture: the codec emits a DC step while it settles.
+const VAD_SETTLE_FRAMES: usize = 25; // 750ms
+/// Noise floor = 10th percentile of the recent band-passed levels (about 5 s).
+const VAD_FLOOR_WINDOW: usize = 167;
+const VAD_FLOOR_MIN_HISTORY: usize = 10;
+// Measured on the built-in mic: noise peaks at 1.35x this floor, speech syllables at 2-5x.
+const VAD_START_RATIO: f32 = 2.0;
+const VAD_END_RATIO: f32 = 1.5;
+/// How fast the speech counter drains on a soft frame, so gaps between syllables do not reset it.
+const VAD_LEAK_MS: f32 = 12.0;
+const VAD_MIN_THRESHOLD: f32 = 0.0005;
+/// The laptop's built-in analog mic clips permanently at 100% (60 dB of analog gain); at 0.2 its
+/// noise floor is about 0.002 and speech is clean. Override with `SIRO_MIC_VOLUME`.
+const BUILTIN_MIC_VOLUME: &str = "0.2";
 
 fn private_audio_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
@@ -37,45 +50,199 @@ fn private_audio_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// Prefer laptop built-in PCI mic (`alsa_input.pci-*`) over USB webcam mics unless overridden
-/// by `SIRO_MIC_SOURCE`. Excludes `.monitor` loopback sinks.
-pub fn resolve_preferred_mic_target() -> Option<String> {
+/// Pick the capture source from `pw-dump` JSON: `(node id, node name)` of the built-in PCI mic.
+fn builtin_mic_from_dump(dump: &serde_json::Value) -> Option<(u64, String)> {
+    dump.as_array()?.iter().find_map(|obj| {
+        let props = obj.pointer("/info/props")?;
+        if props.get("media.class")?.as_str()? != "Audio/Source" {
+            return None;
+        }
+        let name = props.get("node.name")?.as_str()?;
+        name.starts_with("alsa_input.pci-")
+            .then(|| Some((obj.get("id")?.as_u64()?, name.to_string())))?
+    })
+}
+
+/// Prefer the laptop's built-in mic over USB webcam mics unless `SIRO_MIC_SOURCE` overrides it,
+/// and put it at a usable gain. Uses `pw-dump`/`wpctl` because `pactl` is not installed.
+/// `None` means "let PipeWire use its default source".
+pub fn prepare_mic_target() -> Option<String> {
     if let Ok(explicit) = std::env::var("SIRO_MIC_SOURCE") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
-    let out = Command::new("pactl")
-        .args(["list", "short", "sources"])
+    let out = Command::new("pw-dump")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
+    let dump = serde_json::from_slice(&out.stdout).ok()?;
+    let (id, name) = builtin_mic_from_dump(&dump)?;
+    let volume = std::env::var("SIRO_MIC_VOLUME")
+        .ok()
+        .filter(|v| v.trim().parse::<f32>().is_ok())
+        .unwrap_or_else(|| BUILTIN_MIC_VOLUME.to_string());
+    let id = id.to_string();
+    for args in [["set-mute", &id, "0"], ["set-volume", &id, volume.trim()]] {
+        let _ = Command::new("wpctl")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut pci_mic: Option<String> = None;
-    let mut fallback_mic: Option<String> = None;
-    for line in stdout.lines() {
-        let mut cols = line.split_whitespace();
-        let _id = cols.next();
-        let Some(name) = cols.next() else {
-            continue;
+    Some(name)
+}
+
+/// Second-order IIR section (RBJ cookbook, Q = 0.707).
+struct Biquad {
+    b: [f32; 3],
+    a: [f32; 2],
+    z: [f32; 2],
+}
+
+impl Biquad {
+    fn new(cutoff_hz: f32, high_pass: bool) -> Self {
+        let w = 2.0 * std::f32::consts::PI * cutoff_hz / VAD_RATE as f32;
+        let (cos, alpha) = (w.cos(), w.sin() * std::f32::consts::FRAC_1_SQRT_2);
+        let a0 = 1.0 + alpha;
+        let (edge, mid) = if high_pass {
+            ((1.0 + cos) / 2.0, -(1.0 + cos))
+        } else {
+            ((1.0 - cos) / 2.0, 1.0 - cos)
         };
-        if name.contains(".monitor") {
-            continue;
-        }
-        if name.starts_with("alsa_input.pci-") {
-            pci_mic = Some(name.to_string());
-            break;
-        }
-        if fallback_mic.is_none() && name.starts_with("alsa_input.") && !name.contains("usb-") {
-            fallback_mic = Some(name.to_string());
+        Self {
+            b: [edge / a0, mid / a0, edge / a0],
+            a: [-2.0 * cos / a0, (1.0 - alpha) / a0],
+            z: [0.0; 2],
         }
     }
-    pci_mic.or(fallback_mic)
+
+    fn step(&mut self, x: f32) -> f32 {
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
+/// Splits a stream of 30 ms PCM frames into utterances. Levels are measured in the 300-3400 Hz
+/// voice band so DC offset, hum and fan rumble neither trigger nor mask speech.
+struct UtteranceDetector {
+    high_pass: Biquad,
+    low_pass: Biquad,
+    settle: usize,
+    levels: VecDeque<f32>,
+    preroll: VecDeque<Vec<u8>>,
+    captured: Vec<u8>,
+    speaking: bool,
+    loud_ms: f32,
+    quiet_ms: f32,
+    spoken_ms: f32,
+    mic_hot: bool,
+}
+
+impl UtteranceDetector {
+    fn new() -> Self {
+        Self {
+            high_pass: Biquad::new(300.0, true),
+            low_pass: Biquad::new(3400.0, false),
+            settle: VAD_SETTLE_FRAMES,
+            levels: VecDeque::with_capacity(VAD_FLOOR_WINDOW + 1),
+            preroll: VecDeque::with_capacity(VAD_PREROLL_FRAMES + 1),
+            captured: Vec::new(),
+            speaking: false,
+            loud_ms: 0.0,
+            quiet_ms: 0.0,
+            spoken_ms: 0.0,
+            mic_hot: false,
+        }
+    }
+
+    /// Drop any partial utterance (SIRO is talking or busy) but keep the learned noise floor.
+    fn reset(&mut self) {
+        self.preroll.clear();
+        self.captured.clear();
+        self.speaking = false;
+        self.loud_ms = 0.0;
+        self.quiet_ms = 0.0;
+        self.spoken_ms = 0.0;
+        self.mic_hot = false;
+    }
+
+    fn voice_level(&mut self, frame: &[u8]) -> f32 {
+        let mut sum = 0.0_f32;
+        for c in frame.chunks_exact(2) {
+            let x = f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0;
+            let y = self.low_pass.step(self.high_pass.step(x));
+            sum += y * y;
+        }
+        (sum / (frame.len() / 2).max(1) as f32).sqrt()
+    }
+
+    fn floor(&self) -> f32 {
+        let mut sorted: Vec<f32> = self.levels.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        sorted.get(sorted.len() / 10).copied().unwrap_or(0.0)
+    }
+
+    /// Feed one frame; returns the utterance's PCM once it has ended.
+    fn push(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        let level = self.voice_level(frame);
+        if self.settle > 0 {
+            self.settle -= 1;
+            return None;
+        }
+        // The window keeps sliding while speaking, so a fan spinning up cannot hold the
+        // detector open: within seconds it becomes the new floor.
+        self.levels.push_back(level);
+        if self.levels.len() > VAD_FLOOR_WINDOW {
+            self.levels.pop_front();
+        }
+        let floor = self.floor();
+        let start = (floor * VAD_START_RATIO).max(VAD_MIN_THRESHOLD);
+        let end = (floor * VAD_END_RATIO).max(VAD_MIN_THRESHOLD * 0.65);
+        self.mic_hot = level > start;
+
+        if !self.speaking {
+            self.preroll.push_back(frame.to_vec());
+            if self.preroll.len() > VAD_PREROLL_FRAMES {
+                self.preroll.pop_front();
+            }
+            if self.levels.len() < VAD_FLOOR_MIN_HISTORY {
+                return None;
+            }
+            self.loud_ms = if level > start {
+                self.loud_ms + VAD_FRAME_MS
+            } else {
+                (self.loud_ms - VAD_LEAK_MS).max(0.0)
+            };
+            if self.loud_ms >= VAD_START_MS {
+                self.speaking = true;
+                self.quiet_ms = 0.0;
+                self.spoken_ms = self.loud_ms;
+                self.captured = self.preroll.drain(..).flatten().collect();
+            }
+            return None;
+        }
+
+        self.captured.extend_from_slice(frame);
+        self.spoken_ms += VAD_FRAME_MS;
+        if level > end {
+            self.quiet_ms = 0.0;
+        } else {
+            self.quiet_ms += VAD_FRAME_MS;
+        }
+        if self.quiet_ms < VAD_END_SILENCE_MS && self.spoken_ms < VAD_MAX_MS {
+            return None;
+        }
+        let valid = self.spoken_ms - self.quiet_ms >= VAD_MIN_VOICED_MS;
+        let pcm = std::mem::take(&mut self.captured);
+        self.reset();
+        valid.then_some(pcm)
+    }
 }
 
 /// Native PipeWire audio controller:
@@ -87,10 +254,10 @@ pub struct NativeAudio {
     recorder: Arc<Mutex<Option<(Child, PathBuf)>>>,
     player: Arc<Mutex<Option<(Child, PathBuf)>>>,
     envelope: Arc<Mutex<Option<EnvelopePlayback>>>,
-    auto_stop: Arc<AtomicBool>,
-    auto_running: Arc<AtomicBool>,
+    /// Bumped by every start/stop; a listener thread lives only while its number is current.
+    auto_generation: Arc<AtomicU64>,
     vad_speaking: Arc<AtomicBool>,
-    mic_rms_x10000: Arc<AtomicU32>,
+    mic_hot: Arc<AtomicBool>,
 }
 
 impl NativeAudio {
@@ -176,7 +343,7 @@ impl NativeAudio {
         let path = private_audio_dir().join(format!("mic-{}.wav", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut cmd = Command::new("pw-record");
-        if let Some(target) = resolve_preferred_mic_target() {
+        if let Some(target) = prepare_mic_target() {
             cmd.arg("--target").arg(target);
         }
         let child = cmd
@@ -216,20 +383,17 @@ impl NativeAudio {
         F: Fn(Vec<u8>) + Send + 'static,
         B: Fn() -> bool + Send + 'static,
     {
-        if self.auto_running.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.auto_stop.store(false, Ordering::SeqCst);
-        let stop_flag = Arc::clone(&self.auto_stop);
-        let running_flag = Arc::clone(&self.auto_running);
+        let mine = self.auto_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = Arc::clone(&self.auto_generation);
         let vad_speaking_flag = Arc::clone(&self.vad_speaking);
-        let mic_rms_atom = Arc::clone(&self.mic_rms_x10000);
+        let mic_hot_flag = Arc::clone(&self.mic_hot);
         let audio = self.clone();
 
         std::thread::spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
+            let current = || generation.load(Ordering::SeqCst) == mine;
+            while current() {
                 let mut cmd = Command::new("pw-record");
-                if let Some(target) = resolve_preferred_mic_target() {
+                if let Some(target) = prepare_mic_target() {
                     cmd.arg("--target").arg(target);
                 }
                 let mut child = match cmd
@@ -260,119 +424,57 @@ impl NativeAudio {
                 };
 
                 let mut frame = vec![0u8; VAD_FRAME_BYTES];
-                let mut preroll: VecDeque<Vec<u8>> = VecDeque::with_capacity(VAD_PREROLL_FRAMES + 1);
-                let mut captured: Vec<u8> = Vec::new();
-                let mut speaking = false;
-                let mut loud_ms: f32 = 0.0;
-                let mut quiet_ms: f32 = 0.0;
-                let mut spoken_ms: f32 = 0.0;
-                let mut floor: f32 = 0.0008;
+                let mut detector = UtteranceDetector::new();
                 let mut hold_until = Instant::now();
 
-                while !stop_flag.load(Ordering::Relaxed) {
+                while current() {
                     if stdout.read_exact(&mut frame).is_err() {
                         break;
                     }
-                    if audio.is_playing() || audio.is_recording() || is_busy() {
+                    let busy = audio.is_playing() || audio.is_recording() || is_busy();
+                    if busy {
                         hold_until = Instant::now() + Duration::from_millis(VAD_TAIL_HOLD_MS);
-                        if speaking {
-                            speaking = false;
-                            vad_speaking_flag.store(false, Ordering::Relaxed);
-                            captured.clear();
-                            loud_ms = 0.0;
-                            quiet_ms = 0.0;
-                            spoken_ms = 0.0;
-                        }
-                        mic_rms_atom.store(0, Ordering::Relaxed);
-                        preroll.clear();
-                        continue;
                     }
-                    if !speaking && Instant::now() < hold_until {
-                        preroll.clear();
-                        loud_ms = 0.0;
-                        mic_rms_atom.store(0, Ordering::Relaxed);
-                        continue;
-                    }
-
-                    let level = pcm_rms(&frame);
-                    mic_rms_atom.store((level * 10_000.0).min(10_000.0) as u32, Ordering::Relaxed);
-                    // Adaptive threshold supporting both normal laptop mics and quiet USB webcams
-                    let threshold = (floor * 3.2).max(0.0025);
-
-                    if !speaking {
-                        preroll.push_back(frame.clone());
-                        while preroll.len() > VAD_PREROLL_FRAMES {
-                            preroll.pop_front();
-                        }
-                        if level > threshold {
-                            loud_ms += VAD_FRAME_MS;
-                            floor = (floor * 0.995 + level * 0.005).min(VAD_MAX_FLOOR);
-                            if loud_ms >= VAD_START_MS {
-                                speaking = true;
-                                vad_speaking_flag.store(true, Ordering::Relaxed);
-                                quiet_ms = 0.0;
-                                spoken_ms = loud_ms;
-                                captured.clear();
-                                for f in preroll.drain(..) {
-                                    captured.extend_from_slice(&f);
-                                }
-                            }
-                        } else {
-                            loud_ms = 0.0;
-                            floor = (floor * 0.96 + level * 0.04).clamp(0.0002, VAD_MAX_FLOOR);
-                        }
+                    let finished = if busy || Instant::now() < hold_until {
+                        detector.reset();
+                        None
                     } else {
-                        captured.extend_from_slice(&frame);
-                        spoken_ms += VAD_FRAME_MS;
-                        if level > threshold * 0.65 {
-                            quiet_ms = 0.0;
-                        } else {
-                            quiet_ms += VAD_FRAME_MS;
-                        }
-                        if quiet_ms >= VAD_END_SILENCE_MS || spoken_ms >= VAD_MAX_MS {
-                            let valid = spoken_ms - quiet_ms >= VAD_MIN_VOICED_MS;
-                            speaking = false;
-                            vad_speaking_flag.store(false, Ordering::Relaxed);
-                            loud_ms = 0.0;
-                            quiet_ms = 0.0;
-                            spoken_ms = 0.0;
-                            if valid && !captured.is_empty() {
-                                let boosted = normalize_pcm_s16le(&captured);
-                                let wav = wrap_pcm_as_wav(&boosted, VAD_RATE, 1);
-                                on_utterance(wav);
-                            }
-                            captured.clear();
-                        }
+                        detector.push(&frame)
+                    };
+                    if !current() {
+                        break;
+                    }
+                    vad_speaking_flag.store(detector.speaking, Ordering::Relaxed);
+                    mic_hot_flag.store(detector.mic_hot, Ordering::Relaxed);
+                    if let Some(pcm) = finished {
+                        on_utterance(wrap_pcm_as_wav(&normalize_pcm_s16le(&pcm), VAD_RATE, 1));
                     }
                 }
 
-                vad_speaking_flag.store(false, Ordering::Relaxed);
                 let _ = child.kill();
                 let _ = child.wait();
-                if !stop_flag.load(Ordering::Relaxed) {
+                if current() {
+                    vad_speaking_flag.store(false, Ordering::Relaxed);
+                    mic_hot_flag.store(false, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }
-            vad_speaking_flag.store(false, Ordering::Relaxed);
-            mic_rms_atom.store(0, Ordering::Relaxed);
-            running_flag.store(false, Ordering::SeqCst);
         });
     }
 
     pub fn stop_auto_vad(&self) {
-        self.auto_stop.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_auto_vad_running(&self) -> bool {
-        self.auto_running.load(Ordering::Relaxed)
+        self.auto_generation.fetch_add(1, Ordering::SeqCst);
+        self.vad_speaking.store(false, Ordering::Relaxed);
+        self.mic_hot.store(false, Ordering::Relaxed);
     }
 
     pub fn is_vad_speaking(&self) -> bool {
         self.vad_speaking.load(Ordering::Relaxed)
     }
 
-    pub fn current_mic_level(&self) -> f32 {
-        self.mic_rms_x10000.load(Ordering::Relaxed) as f32 / 10_000.0
+    /// True while the mic currently hears something above the room's noise floor.
+    pub fn is_mic_hot(&self) -> bool {
+        self.mic_hot.load(Ordering::Relaxed)
     }
 }
 
@@ -401,7 +503,8 @@ pub fn normalize_pcm_s16le(pcm: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn pcm_rms(bytes: &[u8]) -> f32 {
+#[cfg(test)]
+fn pcm_rms(bytes: &[u8]) -> f32 {
     if bytes.len() < 2 {
         return 0.0;
     }
@@ -538,5 +641,83 @@ mod tests {
         let rms_after = pcm_rms(&boosted);
         assert!(rms_after > rms_before * 8.0);
         assert!(rms_after <= 0.8);
+    }
+
+    /// 30 ms frame: deterministic noise of amplitude `noise` plus a 700 Hz "voice" and DC.
+    fn frame(index: usize, noise: f32, voice: f32, dc: f32) -> Vec<u8> {
+        let mut seed = index as u32 * 7919 + 1;
+        (0..VAD_FRAME_SAMPLES)
+            .flat_map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = (seed >> 16) as f32 / 32768.0 - 1.0;
+                let t = (index * VAD_FRAME_SAMPLES + i) as f32 / VAD_RATE as f32;
+                let v = (t * 700.0 * std::f32::consts::TAU).sin();
+                let x = (n * noise + v * voice + dc).clamp(-1.0, 1.0);
+                ((x * 32767.0) as i16).to_le_bytes()
+            })
+            .collect()
+    }
+
+    fn run(d: &mut UtteranceDetector, range: std::ops::Range<usize>, n: f32, v: f32, dc: f32) -> usize {
+        range.filter(|&i| d.push(&frame(i, n, v, dc)).is_some()).count()
+    }
+
+    #[test]
+    fn detector_captures_speech_at_both_loud_and_very_quiet_mic_levels() {
+        for scale in [1.0, 0.1] {
+            let mut d = UtteranceDetector::new();
+            assert_eq!(run(&mut d, 0..100, 0.004 * scale, 0.0, 0.0), 0);
+            assert!(!d.speaking);
+            assert_eq!(run(&mut d, 100..140, 0.004 * scale, 0.02 * scale, 0.0), 0);
+            assert!(d.speaking);
+            assert_eq!(run(&mut d, 140..180, 0.004 * scale, 0.0, 0.0), 1);
+            assert!(!d.speaking);
+        }
+    }
+
+    #[test]
+    fn detector_ignores_dc_offset_and_recovers_from_a_noise_step() {
+        let mut d = UtteranceDetector::new();
+        run(&mut d, 0..100, 0.004, 0.0, 0.0);
+        run(&mut d, 100..200, 0.004, 0.0, 0.3);
+        assert!(!d.speaking);
+        // Fan spins up to 5x: must settle in seconds instead of staying open until VAD_MAX_MS.
+        run(&mut d, 200..500, 0.02, 0.0, 0.3);
+        assert!(!d.speaking);
+        assert!(!d.mic_hot);
+    }
+
+    #[test]
+    fn builtin_mic_is_picked_over_usb_and_monitors() {
+        let node = |id: u64, class: &str, name: &str| {
+            serde_json::json!({"id": id, "info": {"props": {"media.class": class, "node.name": name}}})
+        };
+        let usb = node(48, "Audio/Source", "alsa_input.usb-w300.analog-stereo");
+        let dump = serde_json::json!([
+            {"id": 1, "info": null},
+            node(5, "Audio/Sink", "alsa_output.pci-0000.analog-stereo"),
+            usb,
+            node(67, "Audio/Source", "alsa_input.pci-0000.analog-stereo"),
+        ]);
+        assert_eq!(
+            builtin_mic_from_dump(&dump),
+            Some((67, "alsa_input.pci-0000.analog-stereo".to_string()))
+        );
+        assert_eq!(builtin_mic_from_dump(&serde_json::json!([usb])), None);
+    }
+
+    /// Replays a real recording: `SIRO_VAD_WAV=clip.wav cargo test -- --ignored --nocapture replay`
+    #[test]
+    #[ignore = "needs a local 16 kHz mono recording"]
+    fn replay_recording() {
+        let wav = std::fs::read(std::env::var("SIRO_VAD_WAV").unwrap()).unwrap();
+        let mut d = UtteranceDetector::new();
+        for (i, f) in wav[44..].chunks_exact(VAD_FRAME_BYTES).enumerate() {
+            let before = d.speaking;
+            let done = d.push(f);
+            if d.speaking != before {
+                println!("{:.2}s speaking={} pcm={:?}", i as f32 * 0.03, d.speaking, done.map(|p| p.len() / 32));
+            }
+        }
     }
 }

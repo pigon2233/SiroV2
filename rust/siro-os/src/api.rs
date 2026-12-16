@@ -373,6 +373,9 @@ async fn transcribe_and_send(
 
     let tok = token_holder.lock().unwrap().clone();
     let Some(token) = tok else {
+        let mut s = state.lock().unwrap();
+        s.stt_status = "尚未連上後端，剛才的語音沒有送出".to_string();
+        s.bump();
         return;
     };
     let resp = client

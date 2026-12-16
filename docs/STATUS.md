@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-17 — siro-os 自動收音與輸入框中文修復（分支 fix/siro-os-stt-ime；LOCAL_ONLY / NOT PUSHED）
+
+- **自動收音**：選麥克風原本靠 `pactl`，但本機沒裝，實際一直用預設的 USB webcam 麥克風（人聲約 0.0003，低於固定門檻 0.0025，永不觸發）。改用 `pw-dump`/`wpctl` 選內建麥克風。內建麥克風在 100% 音量有 60 dB 類比增益、持續爆音，改為 0.2（`SIRO_MIC_VOLUME`、`SIRO_MIC_SOURCE` 可覆寫）。VAD 改量 300–3400 Hz 並以近 5 秒的第 10 百分位為底噪。
+- **輸入框中文**：egui 自動 ID 依序編號，上方狀態列一出現就讓輸入框換 ID、掉焦點並中斷組字。時有時無的區塊改放進固定容器，輸入框用固定 ID。
+- **驗證**：隔離 headless sway + fcitx5 chewing + 真 release shell + 假後台：語音播放中仍送出「你好我」「你好」；喇叭播三句收到三句。未驗證：真人說話、Whisper 辨識準確度、siro 正式桌面。
+
 ## 2026-12-17 — SIRO OS 階段 0–5 完成、自我升級補強與「完全放行＋可還原安全網」（v0.1.26-laptop；LOCAL_ONLY / NOT PUSHED）
 
 - **階段 0（地基與純 Rust SIRO OS）**：

@@ -570,57 +570,63 @@ impl eframe::App for SiroOsApp {
             .show(ctx, |ui| {
                 let bar_w = (ctx.screen_rect().width() * 0.56).clamp(480.0, 780.0);
                 ui.vertical_centered(|ui| {
-                    // Optional expandable recent chat history
-                    if self.show_chat_history && !snap.chat.is_empty() {
-                        Frame::new()
-                            .fill(GLASS_BG)
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::same(10))
-                            .stroke(Stroke::new(1.0_f32, BORDER_GLOW))
-                            .show(ui, |ui| {
-                                ui.set_width(bar_w);
-                                egui::ScrollArea::vertical()
-                                    .max_height(210.0)
-                                    .stick_to_bottom(true)
-                                    .show(ui, |ui| {
-                                        for msg in snap.chat.iter().rev().take(16).rev() {
-                                            let who = if msg.role == "user" { "庫洛米" } else { "SIRO" };
-                                            let c = if msg.role == "user" { ACCENT_AMBER } else { ACCENT_CYAN };
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(RichText::new(format!("{who}：")).color(c).strong().size(12.5));
-                                                ui.label(RichText::new(&msg.text).color(TEXT_PRIMARY).size(12.5));
-                                            });
-                                        }
-                                    });
-                            });
-                        ui.add_space(6.0);
-                    }
+                    // egui numbers widgets in order, so anything optional above the command row
+                    // lives in an always-present container. Otherwise each appearing status line
+                    // renames the input and buttons: focus drops, IME composition aborts mid-word
+                    // and clicks are swallowed.
+                    ui.vertical_centered(|ui| {
+                        // Optional expandable recent chat history
+                        if self.show_chat_history && !snap.chat.is_empty() {
+                            Frame::new()
+                                .fill(GLASS_BG)
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::same(10))
+                                .stroke(Stroke::new(1.0_f32, BORDER_GLOW))
+                                .show(ui, |ui| {
+                                    ui.set_width(bar_w);
+                                    egui::ScrollArea::vertical()
+                                        .max_height(210.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            for msg in snap.chat.iter().rev().take(16).rev() {
+                                                let who = if msg.role == "user" { "庫洛米" } else { "SIRO" };
+                                                let c = if msg.role == "user" { ACCENT_AMBER } else { ACCENT_CYAN };
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(RichText::new(format!("{who}：")).color(c).strong().size(12.5));
+                                                    ui.label(RichText::new(&msg.text).color(TEXT_PRIMARY).size(12.5));
+                                                });
+                                            }
+                                        });
+                                });
+                            ui.add_space(6.0);
+                        }
 
-                    // Live subtitle bubble (latest SIRO line or streaming reply)
-                    let subtitle = if !snap.streaming_reply.is_empty() {
-                        Some(snap.streaming_reply.as_str())
-                    } else {
-                        snap.chat
-                            .iter()
-                            .rev()
-                            .find(|m| m.role != "user")
-                            .map(|m| m.text.as_str())
-                    };
-                    if let Some(line) = subtitle {
-                        Frame::new()
-                            .fill(GLASS_BG)
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(egui::Margin::symmetric(14, 8))
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if snap.is_streaming { ACCENT_EMERALD } else { BORDER_GLOW },
-                            ))
-                            .show(ui, |ui| {
-                                ui.set_max_width(bar_w);
-                                ui.label(RichText::new(line).color(TEXT_PRIMARY).size(14.5));
-                            });
-                        ui.add_space(6.0);
-                    }
+                        // Live subtitle bubble (latest SIRO line or streaming reply)
+                        let subtitle = if !snap.streaming_reply.is_empty() {
+                            Some(snap.streaming_reply.as_str())
+                        } else {
+                            snap.chat
+                                .iter()
+                                .rev()
+                                .find(|m| m.role != "user")
+                                .map(|m| m.text.as_str())
+                        };
+                        if let Some(line) = subtitle {
+                            Frame::new()
+                                .fill(GLASS_BG)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(egui::Margin::symmetric(14, 8))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if snap.is_streaming { ACCENT_EMERALD } else { BORDER_GLOW },
+                                ))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(bar_w);
+                                    ui.label(RichText::new(line).color(TEXT_PRIMARY).size(14.5));
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
 
                     // Spatial Command & Voice Input Pill
                     Frame::new()
@@ -630,21 +636,22 @@ impl eframe::App for SiroOsApp {
                         .stroke(Stroke::new(1.0_f32, BORDER_GLOW))
                         .show(ui, |ui| {
                             ui.set_width(bar_w);
-                            if !snap.stt_status.is_empty() {
-                                ui.label(RichText::new(&snap.stt_status).color(ACCENT_EMERALD).size(11.5));
-                            } else if self.audio.is_vad_speaking() {
-                                ui.label(RichText::new("● 正在聽你說話…").color(ACCENT_EMERALD).size(11.5));
-                            }
-                            if let Some(err) = &snap.gateway_error {
-                                ui.label(RichText::new(format!("⚠ {err}")).color(ACCENT_ROSE).size(11.5));
-                            }
+                            ui.vertical(|ui| {
+                                if !snap.stt_status.is_empty() {
+                                    ui.label(RichText::new(&snap.stt_status).color(ACCENT_EMERALD).size(11.5));
+                                } else if self.audio.is_vad_speaking() {
+                                    ui.label(RichText::new("● 正在聽你說話…").color(ACCENT_EMERALD).size(11.5));
+                                }
+                                if let Some(err) = &snap.gateway_error {
+                                    ui.label(RichText::new(format!("⚠ {err}")).color(ACCENT_ROSE).size(11.5));
+                                }
+                            });
                             ui.horizontal(|ui| {
-                                let mic_lvl = self.audio.current_mic_level();
                                 let auto_lbl = if !snap.auto_stt_enabled {
                                     "🎙 手動"
                                 } else if self.audio.is_vad_speaking() {
                                     "🎙 收音中"
-                                } else if mic_lvl > 0.002 {
+                                } else if self.audio.is_mic_hot() {
                                     "🎙 自動●"
                                 } else {
                                     "🎙 自動"
@@ -683,6 +690,7 @@ impl eframe::App for SiroOsApp {
                                 }
 
                                 let edit = egui::TextEdit::singleline(&mut self.input)
+                                    .id(egui::Id::new("siro_chat_input"))
                                     .hint_text("對 SIRO 說話、下系統指令，或 Enter 送出…")
                                     .desired_width((bar_w - 300.0).max(140.0));
                                 let resp = ui.add(edit);
@@ -745,6 +753,7 @@ impl eframe::App for SiroOsApp {
                     ui.add_space(4.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.question_draft)
+                            .id(egui::Id::new("siro_question_input"))
                             .hint_text("輸入回覆（按下送出才寫入）…")
                             .desired_width(300.0),
                     );

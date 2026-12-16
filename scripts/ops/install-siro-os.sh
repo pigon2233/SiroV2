@@ -148,17 +148,6 @@ if "vrm-renderer" in updated and "siro-state.json" in updated:
 SIG_PY
 fi
 
-# Switch siro's PipeWire default audio source to the laptop's built-in PCI microphone (not USB webcam)
-if command -v pactl >/dev/null 2>&1; then
-  laptop_mic="$(pactl list short sources 2>/dev/null | awk '$2 ~ /^alsa_input\.pci-/ && $2 !~ /\.monitor$/ {print $2; exit}')"
-  if [[ -n "$laptop_mic" ]]; then
-    pactl set-default-source "$laptop_mic" >/dev/null 2>&1 || true
-    pactl set-source-mute "$laptop_mic" 0 >/dev/null 2>&1 || true
-    pactl set-source-volume "$laptop_mic" 100% >/dev/null 2>&1 || true
-    echo "  default mic -> $laptop_mic"
-  fi
-fi
-
 # Cache wheels, pinned context tokenizer, and siro-runtime for self-promote clean-copy tests
 mkdir -p /home/siro/siro/wheels
 cp -a "$STAGE_DIR"/siro_companion-*.whl /home/siro/siro/wheels/
@@ -261,6 +250,8 @@ if [[ -n "$SWAY_SOCK" ]]; then
   done
   SWAYSOCK="$SWAY_SOCK" swaymsg 'exec fcitx5 -d --replace' >/dev/null 2>&1 || true
 fi
+# Restart the running shell on the new binary (its runner loop relaunches it from current/)
+pkill -u "$(id -u)" -x siro-os-shell || true
 # Warm up & verify local GPT-SoVITS TTS
 TOK="$(curl -sf -X POST http://127.0.0.1:8000/v1/session -H 'Origin: http://127.0.0.1:8000' | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')"
 TTS_RES="$(curl -sS --max-time 60 -w 'HTTP=%{http_code} BYTES=%{size_download}' -o /dev/null \
