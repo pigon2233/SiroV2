@@ -8,9 +8,9 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use siro_deploy::{
-    Layout, http_health_ready, latest_backup, perform_rollback, preserve_model_assets, run_cmd,
-    smoke_test_release, switch_with_auto_rollback, validate_tag, verify_tag_in_repo,
-    wait_health_ready,
+    Layout, http_health_ready, latest_backup, make_release_readonly, make_writable_recursive,
+    perform_rollback, preserve_model_assets, run_cmd, smoke_test_release,
+    switch_with_auto_rollback, validate_tag, verify_tag_in_repo, wait_health_ready,
     write_auto_update_units,
 };
 
@@ -52,6 +52,8 @@ fn epoch_secs() -> u64 {
 
 fn checkout_tag(repo: &str, tag: &str, dest: &Path) -> Result<(), String> {
     if dest.exists() {
+        make_writable_recursive(dest)
+            .map_err(|e| format!("failed to unlock existing release {}: {e}", dest.display()))?;
         run_cmd("git", &["fetch", "--tags", "--force", "origin"], Some(dest))?;
         run_cmd("git", &["checkout", "--detach", tag], Some(dest))?;
     } else {
@@ -159,8 +161,44 @@ fn reuse_runtime(release_dir: &Path, current: Option<&Path>) -> Result<(), Strin
     Ok(())
 }
 
-fn build_release(release_dir: &Path, current: Option<&Path>) -> Result<(), String> {
+fn install_cached_wheels(layout: &Layout, release_dir: &Path) -> Result<(), String> {
+    let wheels_dir = layout.wheels_dir();
+    let Ok(entries) = fs::read_dir(&wheels_dir) else {
+        return Ok(());
+    };
+    let mut wheels: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "whl"))
+        .collect();
+    wheels.sort();
+    if wheels.is_empty() {
+        return Ok(());
+    }
+    let py = release_dir.join(".venv").join("bin").join("python");
+    if !py.is_file() {
+        return Ok(());
+    }
+    let py_s = py.to_string_lossy().into_owned();
+    for whl in wheels {
+        let whl_s = whl.to_string_lossy().into_owned();
+        run_cmd(
+            "uv",
+            &["pip", "install", "--python", &py_s, &whl_s],
+            Some(release_dir),
+        )?;
+        println!("Installed cached wheel {}", whl.display());
+    }
+    Ok(())
+}
+
+fn build_release(
+    layout: &Layout,
+    release_dir: &Path,
+    current: Option<&Path>,
+) -> Result<(), String> {
     run_cmd("uv", &["sync", "--locked", "--no-dev"], Some(release_dir))?;
+    install_cached_wheels(layout, release_dir)?;
     if release_dir.join("Cargo.toml").is_file() {
         if Command::new("cargo").arg("--version").output().is_ok() {
             run_cmd(
@@ -231,6 +269,7 @@ fn cmd_deploy(args: &[String]) -> Result<(), String> {
     let mut use_systemd = true;
     let mut skip_build = false;
     let mut skip_smoke = false;
+    let mut lock_readonly = true;
 
     let mut i = 1;
     while i < args.len() {
@@ -261,6 +300,10 @@ fn cmd_deploy(args: &[String]) -> Result<(), String> {
             }
             "--skip-smoke" => {
                 skip_smoke = true;
+                i += 1;
+            }
+            "--writable" => {
+                lock_readonly = false;
                 i += 1;
             }
             other => return Err(format!("unknown argument for deploy: '{other}'")),
@@ -299,7 +342,16 @@ fn cmd_deploy(args: &[String]) -> Result<(), String> {
     let prepared = (|| -> Result<(), String> {
         backup_before_deploy(&layout)?;
         if !skip_build {
-            build_release(&target_release, layout.current_target().as_deref())?;
+            build_release(&layout, &target_release, layout.current_target().as_deref())?;
+        }
+        if lock_readonly {
+            make_release_readonly(&target_release).map_err(|e| {
+                format!(
+                    "failed to lock release {} read-only: {e}",
+                    target_release.display()
+                )
+            })?;
+            println!("Locked release read-only: {}", target_release.display());
         }
         if !skip_smoke {
             println!("Running smoke check on temporary port {smoke_port}...");

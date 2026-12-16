@@ -32,15 +32,20 @@ git --git-dir=/srv/siro.git fetch --no-tags "$STAGE_DIR/repo.git" refs/heads/mai
 git --git-dir=/srv/siro.git fetch --force "$STAGE_DIR/repo.git" "refs/tags/$TAG:refs/tags/$TAG"
 
 if [[ "$OLD" != "/home/siro/siro/releases/$TAG" ]]; then
+  if [[ -d "/home/siro/siro/releases/$TAG" ]]; then
+    chmod -R u+w "/home/siro/siro/releases/$TAG" || true
+  fi
   rm -rf "/home/siro/siro/releases/$TAG"
-  "$STAGE_DIR/siro-deploy" deploy "$TAG" --repo /srv/siro.git
+  "$STAGE_DIR/siro-deploy" deploy "$TAG" --repo /srv/siro.git --writable
 else
   echo "  $TAG is already current; refreshing files from /srv/siro.git"
+  chmod -R u+w "/home/siro/siro/releases/$TAG" || true
   git -C "/home/siro/siro/releases/$TAG" fetch --tags --force /srv/siro.git "$TAG"
   git -C "/home/siro/siro/releases/$TAG" checkout -f FETCH_HEAD
 fi
 
 CUR="$(readlink -f /home/siro/siro/current)"
+chmod -R u+w "$CUR" || true
 mkdir -p "$CUR/rust/siro-os/target/release"
 cp -a "$STAGE_DIR/siro-os-shell" "$CUR/rust/siro-os/target/release/siro-os-shell.new"
 chmod +x "$CUR/rust/siro-os/target/release/siro-os-shell.new" "$CUR/scripts/start-siro-os"
@@ -81,6 +86,8 @@ for ENV_FILE in /home/siro/siro/config/.env.local "$CUR/config/.env.local"; do
     fi
   done
 done
+# Lock deployed release read-only so live code cannot be edited in place
+chmod -R a-w "$CUR"
 SIRO_EOF
 
 echo "==> [2/5] 安裝 SIRO OS Wayland session（保留 siro-kiosk.desktop 作為自動回滾備援）"

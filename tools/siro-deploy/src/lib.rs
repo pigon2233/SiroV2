@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -53,6 +53,10 @@ impl Layout {
 
     pub fn backups_dir(&self) -> PathBuf {
         self.base.join("backups")
+    }
+
+    pub fn wheels_dir(&self) -> PathBuf {
+        self.base.join("wheels")
     }
 
     pub fn env_local_file(&self) -> PathBuf {
@@ -399,8 +403,16 @@ pub fn smoke_test_release(release_dir: &Path, smoke_port: u16) -> Result<(), Str
 }
 
 /// Recursively copy a directory tree (used to carry over built/LFS model assets across releases).
+/// Ensures destination directories and files remain owner-writable during staging even when
+/// `src` comes from a read-only previous release.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
+    if let Ok(meta) = fs::metadata(dst) {
+        let mode = meta.permissions().mode();
+        if mode & 0o200 == 0 {
+            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode | 0o200));
+        }
+    }
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
@@ -409,14 +421,71 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
         if file_type.is_dir() {
             copy_dir_recursive(&from, &to)?;
         } else if file_type.is_file() {
+            if to.exists()
+                && let Ok(meta) = fs::metadata(&to)
+            {
+                let mode = meta.permissions().mode();
+                if mode & 0o200 == 0 {
+                    let _ = fs::set_permissions(&to, fs::Permissions::from_mode(mode | 0o200));
+                }
+            }
             fs::copy(&from, &to)?;
+            if let Ok(meta) = fs::metadata(&to) {
+                let mode = meta.permissions().mode();
+                if mode & 0o200 == 0 {
+                    let _ = fs::set_permissions(&to, fs::Permissions::from_mode(mode | 0o200));
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// Carry over `models/vrm-renderer` and Git-LFS `models/siro-gsv-v3` weights from the previous
-/// `current` release when the new release checkout lacks them (or only has LFS pointer stubs).
+/// Recursively strip all write bits (`a-w`) from a deployed release directory (bottom-up so
+/// directories are locked after their children). Skips symlinks so external targets are untouched.
+pub fn make_release_readonly(root: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            make_release_readonly(&entry.path())?;
+        }
+    }
+    let mode = meta.permissions().mode();
+    let ro_mode = mode & !0o222;
+    if ro_mode != mode {
+        fs::set_permissions(root, fs::Permissions::from_mode(ro_mode))?;
+    }
+    Ok(())
+}
+
+/// Recursively restore owner-write bits (`u+w`) top-down so an existing read-only release
+/// directory can be refreshed or cleaned up safely. Skips symlinks.
+pub fn make_writable_recursive(root: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mode = meta.permissions().mode();
+    let rw_mode = mode | 0o200;
+    if rw_mode != mode {
+        fs::set_permissions(root, fs::Permissions::from_mode(rw_mode))?;
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            make_writable_recursive(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Carry over `models/vrm-renderer`, `config/body-assets`, and Git-LFS `models/siro-gsv-v3`
+/// weights from the previous `current` release when the new release checkout lacks them
+/// (or only has LFS pointer stubs).
 pub fn preserve_model_assets(layout: &Layout, target_release: &Path) -> io::Result<Vec<String>> {
     let Some(prev) = layout.current_target() else {
         return Ok(Vec::new());
@@ -433,6 +502,13 @@ pub fn preserve_model_assets(layout: &Layout, target_release: &Path) -> io::Resu
         copied.push("models/vrm-renderer".to_string());
     }
 
+    let prev_body = prev.join("config").join("body-assets");
+    let dst_body = target_release.join("config").join("body-assets");
+    if prev_body.is_dir() && !dst_body.join("siro-vrm").join("model.vrm").is_file() {
+        copy_dir_recursive(&prev_body, &dst_body)?;
+        copied.push("config/body-assets".to_string());
+    }
+
     let prev_gsv = prev.join("models").join("siro-gsv-v3");
     let dst_gsv = target_release.join("models").join("siro-gsv-v3");
     let prev_ckpt_len = fs::metadata(prev_gsv.join("siro_v3-e12.ckpt"))
@@ -444,6 +520,20 @@ pub fn preserve_model_assets(layout: &Layout, target_release: &Path) -> io::Resu
     if prev_ckpt_len >= 1024 && dst_ckpt_len < 1024 {
         copy_dir_recursive(&prev_gsv, &dst_gsv)?;
         copied.push("models/siro-gsv-v3".to_string());
+    }
+
+    let prev_shell = prev.join("rust/siro-os/target/release/siro-os-shell");
+    let dst_shell = target_release.join("rust/siro-os/target/release/siro-os-shell");
+    if prev_shell.is_file() && !dst_shell.is_file() {
+        if let Some(parent) = dst_shell.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&prev_shell, &dst_shell)?;
+        if let Ok(meta) = fs::metadata(&dst_shell) {
+            let mode = meta.permissions().mode() | 0o755;
+            let _ = fs::set_permissions(&dst_shell, fs::Permissions::from_mode(mode));
+        }
+        copied.push("rust/siro-os/target/release/siro-os-shell".to_string());
     }
 
     Ok(copied)
@@ -654,5 +744,41 @@ mod tests {
         assert!(verify_tag_in_repo(repo.to_str().unwrap(), "v0.1.404-laptop").is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn release_readonly_locks_tree_and_allows_carrying_assets_to_next_release() {
+        let layout = temp_layout("readonly-rel");
+        let r1 = layout.release_dir("v0.1.0");
+        let r2 = layout.release_dir("v0.2.0");
+        fs::create_dir_all(r1.join("src")).unwrap();
+        fs::write(r1.join("src/app.py"), "print('v1')").unwrap();
+        fs::create_dir_all(r1.join("config/body-assets/siro-vrm")).unwrap();
+        fs::write(r1.join("config/body-assets/siro-vrm/model.vrm"), b"vrm-data").unwrap();
+        fs::create_dir_all(r1.join("models/vrm-renderer")).unwrap();
+        fs::write(r1.join("models/vrm-renderer/index.html"), "<html>ok</html>").unwrap();
+
+        make_release_readonly(&r1).unwrap();
+        assert_eq!(
+            fs::metadata(r1.join("src/app.py")).unwrap().permissions().mode() & 0o222,
+            0
+        );
+        assert_eq!(
+            fs::metadata(r1.join("src")).unwrap().permissions().mode() & 0o222,
+            0
+        );
+        assert!(fs::write(r1.join("src/app.py"), "tampered").is_err());
+        assert!(fs::write(r1.join("src/new.py"), "injected").is_err());
+
+        // Carrying assets from a read-only previous release into a new release must still succeed.
+        fs::create_dir_all(&r2).unwrap();
+        atomic_switch_symlink(&layout.current_link(), &r1).unwrap();
+        let copied = preserve_model_assets(&layout, &r2).unwrap();
+        assert!(copied.contains(&"models/vrm-renderer".to_string()));
+        assert!(copied.contains(&"config/body-assets".to_string()));
+        assert!(r2.join("config/body-assets/siro-vrm/model.vrm").is_file());
+
+        make_writable_recursive(&r1).unwrap();
+        let _ = fs::remove_dir_all(&layout.base);
     }
 }
