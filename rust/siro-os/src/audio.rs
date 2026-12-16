@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,8 @@ pub struct NativeAudio {
     envelope: Arc<Mutex<Option<EnvelopePlayback>>>,
     auto_stop: Arc<AtomicBool>,
     auto_running: Arc<AtomicBool>,
+    vad_speaking: Arc<AtomicBool>,
+    mic_rms_x10000: Arc<AtomicU32>,
 }
 
 impl NativeAudio {
@@ -175,116 +177,135 @@ impl NativeAudio {
         self.auto_stop.store(false, Ordering::SeqCst);
         let stop_flag = Arc::clone(&self.auto_stop);
         let running_flag = Arc::clone(&self.auto_running);
+        let vad_speaking_flag = Arc::clone(&self.vad_speaking);
+        let mic_rms_atom = Arc::clone(&self.mic_rms_x10000);
         let audio = self.clone();
 
         std::thread::spawn(move || {
-            let mut child = match Command::new("pw-record")
-                .args([
-                    "--raw",
-                    "--format=s16",
-                    "--rate=16000",
-                    "--channels=1",
-                    "-",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(_) => {
-                    running_flag.store(false, Ordering::SeqCst);
-                    return;
-                }
-            };
-
-            let Some(mut stdout) = child.stdout.take() else {
-                let _ = child.kill();
-                running_flag.store(false, Ordering::SeqCst);
-                return;
-            };
-
-            let mut frame = vec![0u8; VAD_FRAME_BYTES];
-            let mut preroll: VecDeque<Vec<u8>> = VecDeque::with_capacity(VAD_PREROLL_FRAMES + 1);
-            let mut captured: Vec<u8> = Vec::new();
-            let mut speaking = false;
-            let mut loud_ms: f32 = 0.0;
-            let mut quiet_ms: f32 = 0.0;
-            let mut spoken_ms: f32 = 0.0;
-            let mut floor: f32 = 0.01;
-            let mut hold_until = Instant::now();
-
             while !stop_flag.load(Ordering::Relaxed) {
-                if stdout.read_exact(&mut frame).is_err() {
-                    break;
-                }
-                if audio.is_playing() || audio.is_recording() || is_busy() {
-                    hold_until = Instant::now() + Duration::from_millis(VAD_TAIL_HOLD_MS);
-                    if speaking {
-                        speaking = false;
-                        captured.clear();
-                        loud_ms = 0.0;
-                        quiet_ms = 0.0;
-                        spoken_ms = 0.0;
+                let mut child = match Command::new("pw-record")
+                    .args([
+                        "--raw",
+                        "--format=s16",
+                        "--rate=16000",
+                        "--channels=1",
+                        "-",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
                     }
-                    preroll.clear();
-                    continue;
-                }
-                if !speaking && Instant::now() < hold_until {
-                    preroll.clear();
-                    loud_ms = 0.0;
-                    continue;
-                }
+                };
 
-                let level = pcm_rms(&frame);
-                let threshold = (floor * 3.0).max(0.012);
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                };
 
-                if !speaking {
-                    preroll.push_back(frame.clone());
-                    while preroll.len() > VAD_PREROLL_FRAMES {
-                        preroll.pop_front();
+                let mut frame = vec![0u8; VAD_FRAME_BYTES];
+                let mut preroll: VecDeque<Vec<u8>> = VecDeque::with_capacity(VAD_PREROLL_FRAMES + 1);
+                let mut captured: Vec<u8> = Vec::new();
+                let mut speaking = false;
+                let mut loud_ms: f32 = 0.0;
+                let mut quiet_ms: f32 = 0.0;
+                let mut spoken_ms: f32 = 0.0;
+                let mut floor: f32 = 0.0008;
+                let mut hold_until = Instant::now();
+
+                while !stop_flag.load(Ordering::Relaxed) {
+                    if stdout.read_exact(&mut frame).is_err() {
+                        break;
                     }
-                    if level > threshold {
-                        loud_ms += VAD_FRAME_MS;
-                        floor = (floor * 0.995 + level * 0.005).min(VAD_MAX_FLOOR);
-                        if loud_ms >= VAD_START_MS {
-                            speaking = true;
-                            quiet_ms = 0.0;
-                            spoken_ms = loud_ms;
+                    if audio.is_playing() || audio.is_recording() || is_busy() {
+                        hold_until = Instant::now() + Duration::from_millis(VAD_TAIL_HOLD_MS);
+                        if speaking {
+                            speaking = false;
+                            vad_speaking_flag.store(false, Ordering::Relaxed);
                             captured.clear();
-                            for f in preroll.drain(..) {
-                                captured.extend_from_slice(&f);
+                            loud_ms = 0.0;
+                            quiet_ms = 0.0;
+                            spoken_ms = 0.0;
+                        }
+                        mic_rms_atom.store(0, Ordering::Relaxed);
+                        preroll.clear();
+                        continue;
+                    }
+                    if !speaking && Instant::now() < hold_until {
+                        preroll.clear();
+                        loud_ms = 0.0;
+                        mic_rms_atom.store(0, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    let level = pcm_rms(&frame);
+                    mic_rms_atom.store((level * 10_000.0).min(10_000.0) as u32, Ordering::Relaxed);
+                    // Adaptive threshold supporting both normal laptop mics and quiet USB webcams
+                    let threshold = (floor * 3.2).max(0.0025);
+
+                    if !speaking {
+                        preroll.push_back(frame.clone());
+                        while preroll.len() > VAD_PREROLL_FRAMES {
+                            preroll.pop_front();
+                        }
+                        if level > threshold {
+                            loud_ms += VAD_FRAME_MS;
+                            floor = (floor * 0.995 + level * 0.005).min(VAD_MAX_FLOOR);
+                            if loud_ms >= VAD_START_MS {
+                                speaking = true;
+                                vad_speaking_flag.store(true, Ordering::Relaxed);
+                                quiet_ms = 0.0;
+                                spoken_ms = loud_ms;
+                                captured.clear();
+                                for f in preroll.drain(..) {
+                                    captured.extend_from_slice(&f);
+                                }
                             }
+                        } else {
+                            loud_ms = 0.0;
+                            floor = (floor * 0.96 + level * 0.04).clamp(0.0002, VAD_MAX_FLOOR);
                         }
                     } else {
-                        loud_ms = 0.0;
-                        floor = (floor * 0.97 + level * 0.03).clamp(0.002, VAD_MAX_FLOOR);
-                    }
-                } else {
-                    captured.extend_from_slice(&frame);
-                    spoken_ms += VAD_FRAME_MS;
-                    if level > threshold * 0.7 {
-                        quiet_ms = 0.0;
-                    } else {
-                        quiet_ms += VAD_FRAME_MS;
-                    }
-                    if quiet_ms >= VAD_END_SILENCE_MS || spoken_ms >= VAD_MAX_MS {
-                        let valid = spoken_ms - quiet_ms >= VAD_MIN_VOICED_MS;
-                        speaking = false;
-                        loud_ms = 0.0;
-                        quiet_ms = 0.0;
-                        spoken_ms = 0.0;
-                        if valid && !captured.is_empty() {
-                            let wav = wrap_pcm_as_wav(&captured, VAD_RATE, 1);
-                            on_utterance(wav);
+                        captured.extend_from_slice(&frame);
+                        spoken_ms += VAD_FRAME_MS;
+                        if level > threshold * 0.65 {
+                            quiet_ms = 0.0;
+                        } else {
+                            quiet_ms += VAD_FRAME_MS;
                         }
-                        captured.clear();
+                        if quiet_ms >= VAD_END_SILENCE_MS || spoken_ms >= VAD_MAX_MS {
+                            let valid = spoken_ms - quiet_ms >= VAD_MIN_VOICED_MS;
+                            speaking = false;
+                            vad_speaking_flag.store(false, Ordering::Relaxed);
+                            loud_ms = 0.0;
+                            quiet_ms = 0.0;
+                            spoken_ms = 0.0;
+                            if valid && !captured.is_empty() {
+                                let boosted = normalize_pcm_s16le(&captured);
+                                let wav = wrap_pcm_as_wav(&boosted, VAD_RATE, 1);
+                                on_utterance(wav);
+                            }
+                            captured.clear();
+                        }
                     }
+                }
+
+                vad_speaking_flag.store(false, Ordering::Relaxed);
+                let _ = child.kill();
+                let _ = child.wait();
+                if !stop_flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(1));
                 }
             }
-
-            let _ = child.kill();
-            let _ = child.wait();
+            vad_speaking_flag.store(false, Ordering::Relaxed);
+            mic_rms_atom.store(0, Ordering::Relaxed);
             running_flag.store(false, Ordering::SeqCst);
         });
     }
@@ -296,6 +317,39 @@ impl NativeAudio {
     pub fn is_auto_vad_running(&self) -> bool {
         self.auto_running.load(Ordering::Relaxed)
     }
+
+    pub fn is_vad_speaking(&self) -> bool {
+        self.vad_speaking.load(Ordering::Relaxed)
+    }
+
+    pub fn current_mic_level(&self) -> f32 {
+        self.mic_rms_x10000.load(Ordering::Relaxed) as f32 / 10_000.0
+    }
+}
+
+/// Apply gentle peak normalization (up to 12x gain) to quiet s16le PCM captures so Whisper
+/// transcribes quiet USB webcam microphones cleanly without clipping.
+pub fn normalize_pcm_s16le(pcm: &[u8]) -> Vec<u8> {
+    if pcm.len() < 2 {
+        return pcm.to_vec();
+    }
+    let mut peak: i32 = 0;
+    for chunk in pcm.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+        peak = peak.max(s.abs());
+    }
+    // Skip if virtually silent or already loud (>= 30% full scale)
+    if peak < 60 || peak >= 9800 {
+        return pcm.to_vec();
+    }
+    let gain = (23_000.0 / peak as f32).min(12.0);
+    let mut out = Vec::with_capacity(pcm.len());
+    for chunk in pcm.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32;
+        let scaled = (s * gain).clamp(-32767.0, 32767.0) as i16;
+        out.extend_from_slice(&scaled.to_le_bytes());
+    }
+    out
 }
 
 pub fn pcm_rms(bytes: &[u8]) -> f32 {
@@ -422,5 +476,18 @@ mod tests {
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(wav.len(), 44 + pcm.len());
+    }
+
+    #[test]
+    fn normalize_pcm_boosts_quiet_webcam_audio_without_clipping() {
+        let mut quiet = Vec::new();
+        for _ in 0..480 {
+            quiet.extend_from_slice(&500i16.to_le_bytes()); // ~0.015 amplitude
+        }
+        let boosted = normalize_pcm_s16le(&quiet);
+        let rms_before = pcm_rms(&quiet);
+        let rms_after = pcm_rms(&boosted);
+        assert!(rms_after > rms_before * 8.0);
+        assert!(rms_after <= 0.8);
     }
 }

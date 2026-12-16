@@ -609,15 +609,22 @@ impl eframe::App for SiroOsApp {
                             ui.set_width(bar_w);
                             if !snap.stt_status.is_empty() {
                                 ui.label(RichText::new(&snap.stt_status).color(ACCENT_EMERALD).size(11.5));
+                            } else if self.audio.is_vad_speaking() {
+                                ui.label(RichText::new("● 正在聽你說話…").color(ACCENT_EMERALD).size(11.5));
                             }
                             if let Some(err) = &snap.gateway_error {
                                 ui.label(RichText::new(format!("⚠ {err}")).color(ACCENT_ROSE).size(11.5));
                             }
                             ui.horizontal(|ui| {
-                                let auto_lbl = if snap.auto_stt_enabled {
-                                    "🎙 自動"
-                                } else {
+                                let mic_lvl = self.audio.current_mic_level();
+                                let auto_lbl = if !snap.auto_stt_enabled {
                                     "🎙 手動"
+                                } else if self.audio.is_vad_speaking() {
+                                    "🎙 收音中"
+                                } else if mic_lvl > 0.002 {
+                                    "🎙 自動●"
+                                } else {
+                                    "🎙 自動"
                                 };
                                 let auto_color = if snap.auto_stt_enabled && snap.microphone_allowed
                                 {

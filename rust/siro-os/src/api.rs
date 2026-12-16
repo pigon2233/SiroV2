@@ -392,9 +392,15 @@ async fn transcribe_and_send(
             s.stt_status = "後端麥克風開關未啟用（403）".to_string();
             s.bump();
         }
-        _ => {
+        Ok(r) => {
+            let code = r.status().as_u16();
             let mut s = state.lock().unwrap();
-            s.stt_status = "語音辨識失敗".to_string();
+            s.stt_status = format!("語音辨識失敗（HTTP {code}）");
+            s.bump();
+        }
+        Err(err) => {
+            let mut s = state.lock().unwrap();
+            s.stt_status = format!("語音辨識連線失敗：{err}");
             s.bump();
         }
     }
