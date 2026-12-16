@@ -17,9 +17,16 @@ if [[ "${1:-}" == "--install-deps" ]]; then
   INSTALL_DEPS=1
 fi
 
-echo "==> [1/3] 將 siro 帳號加入 video 群組（允許存取 /dev/video*）"
+echo "==> [1/3] 將 siro 帳號加入 video 群組並立即授與 /dev/video* 權限"
 usermod -aG video siro
-ls -la /dev/video* 2>/dev/null || echo "  目前尚未偵測到 /dev/video*（插入 USB 攝影機後即會自動偵測）"
+if compgen -G "/dev/video*" >/dev/null 2>&1; then
+  ls -la /dev/video*
+  if command -v setfacl >/dev/null 2>&1; then
+    setfacl -m u:siro:rw /dev/video* || true
+  fi
+else
+  echo "  目前尚未偵測到 /dev/video*（插入 USB 攝影機後即會自動偵測）"
+fi
 
 if [[ "$INSTALL_DEPS" -eq 1 ]]; then
   echo "==> [2/3] 安裝 opencv-python-headless 與 mediapipe 到線上版本 .venv"
@@ -45,7 +52,7 @@ else
 fi
 systemctl --user restart siro-gateway.service
 sleep 3
-curl -sf http://127.0.0.1:8000/v1/brain/presence && echo ""
+curl -sf -X POST http://127.0.0.1:8000/v1/brain/presence/check && echo ""
 ENV_EOF
 
 echo "==> Phase 5 camera presence setup complete!"
