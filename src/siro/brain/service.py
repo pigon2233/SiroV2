@@ -374,4 +374,7 @@ def build_router(service: BrainService | None) -> APIRouter:
             }
         return await service.task_tool({"task": body.task})
 
+    from siro.brain.os_control import register_os_routes
+
+    register_os_routes(router)
     return router

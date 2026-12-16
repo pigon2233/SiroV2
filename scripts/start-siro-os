@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Launch SIRO OS (pure Rust siro-os-shell on Sway) for the `siro` account.
+# Keeps NVIDIA RTX 3050 free for GPT-SoVITS voice inference by preferring the AMD iGPU.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "$script_dir/.." && pwd)"
+port="${SIRO_GATEWAY_PORT:-8000}"
+shell_bin="${SIRO_OS_SHELL_BIN:-$repo_root/rust/siro-os/target/release/siro-os-shell}"
+sway_template="$repo_root/config/siro-os/sway-siro-os.conf"
+
+# Prefer AMD iGPU for Sway & wgpu so RTX 3050 stays dedicated to voice/inference
+if [[ -z "${WLR_DRM_DEVICES:-}" ]]; then
+  for card in /sys/class/drm/card[0-9]; do
+    [[ -d "$card" ]] || continue
+    driver="$(basename "$(readlink -f "$card/device/driver" 2>/dev/null || true)" 2>/dev/null || true)"
+    vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
+    if [[ "$driver" == "amdgpu" || "$vendor" == "0x1002" || "$driver" == "i915" || "$driver" == "xe" ]]; then
+      export WLR_DRM_DEVICES="/dev/dri/$(basename "$card")"
+      break
+    fi
+  done
+fi
+
+# Wait briefly for siro-gateway.service on cold boot
+for _ in $(seq 1 60); do
+  if curl --fail --silent --max-time 1 "http://127.0.0.1:${port}/health/ready" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+# Unmute default speaker
+if command -v wpctl >/dev/null 2>&1; then
+  wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 >/dev/null 2>&1 || true
+  wpctl set-volume @DEFAULT_AUDIO_SINK@ "${SIRO_KIOSK_VOLUME:-0.85}" >/dev/null 2>&1 || true
+fi
+
+export XMODIFIERS="@im=fcitx"
+export GTK_IM_MODULE="fcitx"
+export QT_IM_MODULE="fcitx"
+export SIRO_GATEWAY_URL="http://127.0.0.1:${port}"
+
+conf="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/siro-os-sway.XXXXXX")"
+{
+  cat "$sway_template"
+  printf '\nexec fcitx5 -d --replace\n'
+  printf 'exec sh -c '\''while true; do %q; sleep 1; done'\''\n' "$shell_bin"
+} >"$conf"
+
+trap 'rm -f "$conf"' EXIT
+exec sway --unsupported-gpu -c "$conf"

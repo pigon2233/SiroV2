@@ -59,3 +59,4 @@ logs/*.jsonl
 env_workspace/cold_archive/*
 !env_workspace/cold_archive/.gitkeep
 rust/siro-companion/target/
+rust/siro-os/target/

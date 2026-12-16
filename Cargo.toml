@@ -1,6 +1,6 @@
 [workspace]
 members = ["runtime/siro-runtime", "tools/siro-deploy"]
-exclude = ["rust/siro-companion"]
+exclude = ["rust/siro-companion", "rust/siro-os"]
 resolver = "3"
 
 [workspace.package]

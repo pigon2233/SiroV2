@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=SIRO OS (Pure Rust)
+Comment=Pure Rust SIRO OS neural shell on Sway (no Chrome kiosk, no Ubuntu GNOME)
+Exec=/home/siro/siro/current/scripts/start-siro-os
+Type=Application
+DesktopNames=sway
