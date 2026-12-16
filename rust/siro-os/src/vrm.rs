@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const MAX_JOINTS: usize = 256;
+const MSAA_SAMPLES: u32 = 4;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -31,10 +32,11 @@ struct CameraUniform {
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct MaterialUniform {
     base_color: [f32; 4],
+    shade_color: [f32; 4],
     alpha_cutoff: f32,
     is_mask: f32,
-    _pad0: f32,
-    _pad1: f32,
+    is_blend: f32,
+    is_face: f32,
 }
 
 struct NodeRest {
@@ -58,6 +60,7 @@ struct GpuPrimitive {
     index_buf: wgpu::Buffer,
     index_count: u32,
     material_bind_group: wgpu::BindGroup,
+    is_mask: bool,
     is_blend: bool,
     double_sided: bool,
     morph: Option<MorphData>,
@@ -66,6 +69,8 @@ struct GpuPrimitive {
 pub struct VrmRenderer {
     opaque_cull_pipeline: wgpu::RenderPipeline,
     opaque_nocull_pipeline: wgpu::RenderPipeline,
+    mask_cull_pipeline: wgpu::RenderPipeline,
+    mask_nocull_pipeline: wgpu::RenderPipeline,
     blend_cull_pipeline: wgpu::RenderPipeline,
     blend_nocull_pipeline: wgpu::RenderPipeline,
     scene_bind_group: wgpu::BindGroup,
@@ -77,6 +82,8 @@ pub struct VrmRenderer {
     inverse_bind_mats: Vec<Mat4>,
     human_bones: HashMap<String, usize>,
     motions: MotionController,
+    msaa_tex: Option<wgpu::Texture>,
+    msaa_view: Option<wgpu::TextureView>,
     color_tex: Option<wgpu::Texture>,
     color_view: Option<wgpu::TextureView>,
     depth_view: Option<wgpu::TextureView>,
@@ -100,7 +107,7 @@ impl VrmRenderer {
         let (doc, buffers, images) = gltf::import(path)
             .map_err(|e| format!("failed to import VRM {}: {e}", path.display()))?;
 
-        let (human_bones, expr_bindings) = parse_vrm_metadata(path);
+        let (human_bones, expr_bindings, mtoon_shades) = parse_vrm_metadata(path);
         let motions = match motions_dir {
             Some(dir) if dir.is_dir() => MotionController::load_dir(dir),
             _ => MotionController::load_dir(Path::new("")),
@@ -250,20 +257,66 @@ impl VrmRenderer {
         });
 
         let target_format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let opaque_cull_pipeline =
-            build_pipeline(device, &pipeline_layout, &shader, target_format, false, true);
-        let opaque_nocull_pipeline =
-            build_pipeline(device, &pipeline_layout, &shader, target_format, false, false);
-        let blend_cull_pipeline =
-            build_pipeline(device, &pipeline_layout, &shader, target_format, true, true);
-        let blend_nocull_pipeline =
-            build_pipeline(device, &pipeline_layout, &shader, target_format, true, false);
+        let opaque_cull_pipeline = build_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            target_format,
+            false,
+            false,
+            true,
+        );
+        let opaque_nocull_pipeline = build_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            target_format,
+            false,
+            false,
+            false,
+        );
+        let mask_cull_pipeline = build_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            target_format,
+            false,
+            true,
+            true,
+        );
+        let mask_nocull_pipeline = build_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            target_format,
+            false,
+            true,
+            false,
+        );
+        let blend_cull_pipeline = build_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            target_format,
+            true,
+            false,
+            true,
+        );
+        let blend_nocull_pipeline = build_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            target_format,
+            true,
+            false,
+            false,
+        );
 
         let init_cam = CameraUniform {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 1.38, 1.55, 1.0],
-            light_dir: [0.35, 0.55, 0.85, 0.0],
-            rim_color: [0.22, 0.74, 0.97, 0.28],
+            light_dir: [0.28, 0.82, 0.50, 0.0],
+            rim_color: [0.85, 0.90, 0.98, 0.04],
         };
         let camera_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vrm_camera_buf"),
@@ -315,8 +368,8 @@ impl VrmRenderer {
         }
 
         // Materials
-        let mut mat_entries: Vec<(wgpu::BindGroup, bool, bool)> = Vec::new();
-        for material in doc.materials() {
+        let mut mat_entries: Vec<(wgpu::BindGroup, bool, bool, bool)> = Vec::new();
+        for (mat_i, material) in doc.materials().enumerate() {
             let pbr = material.pbr_metallic_roughness();
             let base_color = pbr.base_color_factor();
             let alpha_mode = material.alpha_mode();
@@ -324,6 +377,12 @@ impl VrmRenderer {
             let is_blend = matches!(alpha_mode, gltf::material::AlphaMode::Blend);
             let alpha_cutoff = material.alpha_cutoff().unwrap_or(0.5);
             let double_sided = material.double_sided();
+            let mat_name = material.name().unwrap_or("").to_ascii_lowercase();
+            let is_face = mat_name.contains("face") || mat_name.contains("skin");
+            let shade_rgb = mtoon_shades
+                .get(mat_i)
+                .copied()
+                .unwrap_or([0.90, 0.82, 0.86]);
 
             let tex_view = pbr
                 .base_color_texture()
@@ -332,10 +391,11 @@ impl VrmRenderer {
 
             let mat_uniform = MaterialUniform {
                 base_color,
+                shade_color: [shade_rgb[0], shade_rgb[1], shade_rgb[2], 1.0],
                 alpha_cutoff,
                 is_mask: if is_mask { 1.0 } else { 0.0 },
-                _pad0: 0.0,
-                _pad1: 0.0,
+                is_blend: if is_blend { 1.0 } else { 0.0 },
+                is_face: if is_face { 1.0 } else { 0.0 },
             };
             let mat_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vrm_mat_buf"),
@@ -363,7 +423,7 @@ impl VrmRenderer {
                     },
                 ],
             });
-            mat_entries.push((bg, is_blend, double_sided));
+            mat_entries.push((bg, is_mask, is_blend, double_sided));
         }
 
         // Build meshes + sparse morph target deltas for Face expressions
@@ -471,12 +531,13 @@ impl VrmRenderer {
                 queue.write_buffer(&index_buf, 0, bytemuck::cast_slice(&indices));
 
                 let mat_idx = prim.material().index().unwrap_or(0);
-                if let Some((bg, is_blend, double_sided)) = mat_entries.get(mat_idx) {
+                if let Some((bg, is_mask, is_blend, double_sided)) = mat_entries.get(mat_idx) {
                     primitives.push(GpuPrimitive {
                         vertex_buf,
                         index_buf,
                         index_count: indices.len() as u32,
                         material_bind_group: bg.clone(),
+                        is_mask: *is_mask,
                         is_blend: *is_blend,
                         double_sided: *double_sided,
                         morph,
@@ -491,6 +552,8 @@ impl VrmRenderer {
         Ok(Self {
             opaque_cull_pipeline,
             opaque_nocull_pipeline,
+            mask_cull_pipeline,
+            mask_nocull_pipeline,
             blend_cull_pipeline,
             blend_nocull_pipeline,
             scene_bind_group,
@@ -502,6 +565,8 @@ impl VrmRenderer {
             inverse_bind_mats,
             human_bones,
             motions,
+            msaa_tex: None,
+            msaa_view: None,
             color_tex: None,
             color_view: None,
             depth_view: None,
@@ -633,25 +698,20 @@ impl VrmRenderer {
         let view = Mat4::look_at_rh(cam_pos, target, Vec3::Y);
         let proj = Mat4::perspective_rh(fov_rad, aspect, 0.05, 30.0);
 
-        let rim_color = if is_speaking || mouth_level > 0.05 {
-            [0.10, 0.85, 0.65, 0.40]
-        } else if is_busy {
-            [0.95, 0.65, 0.15, 0.34]
-        } else {
-            [0.22, 0.74, 0.97, 0.26]
-        };
+        // Ultra-subtle neutral rim only; no neon glow halo around hair/background
+        let rim_color = [0.85, 0.90, 0.98, 0.04];
 
         let cam_uniform = CameraUniform {
             view_proj: (proj * view).to_cols_array_2d(),
             camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
-            light_dir: [0.35, 0.55, 0.85, 0.0],
+            light_dir: [0.28, 0.82, 0.50, 0.0],
             rim_color,
         };
         render_state
             .queue
             .write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&cam_uniform));
 
-        // 5. Render pass
+        // 5. 4x MSAA Render pass resolved cleanly into `color_view`
         let mut encoder = render_state
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -661,16 +721,17 @@ impl VrmRenderer {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("vrm_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: self.color_view.as_ref().unwrap(),
-                    resolve_target: None,
+                    view: self.msaa_view.as_ref().unwrap(),
+                    resolve_target: Some(self.color_view.as_ref().unwrap()),
                     ops: wgpu::Operations {
+                        // Deep clean slate matching ui.rs CentralPanel (no bright blue wash)
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.024,
-                            g: 0.040,
-                            b: 0.072,
+                            r: 0.004,
+                            g: 0.006,
+                            b: 0.012,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -687,11 +748,13 @@ impl VrmRenderer {
 
             rpass.set_bind_group(0, &self.scene_bind_group, &[]);
             for prim in &self.primitives {
-                let pipeline = match (prim.is_blend, prim.double_sided) {
-                    (false, false) => &self.opaque_cull_pipeline,
-                    (false, true) => &self.opaque_nocull_pipeline,
-                    (true, false) => &self.blend_cull_pipeline,
-                    (true, true) => &self.blend_nocull_pipeline,
+                let pipeline = match (prim.is_blend, prim.is_mask, prim.double_sided) {
+                    (true, _, false) => &self.blend_cull_pipeline,
+                    (true, _, true) => &self.blend_nocull_pipeline,
+                    (false, true, false) => &self.mask_cull_pipeline,
+                    (false, true, true) => &self.mask_nocull_pipeline,
+                    (false, false, false) => &self.opaque_cull_pipeline,
+                    (false, false, true) => &self.opaque_nocull_pipeline,
                 };
                 rpass.set_pipeline(pipeline);
                 rpass.set_bind_group(1, &prim.material_bind_group, &[]);
@@ -709,6 +772,22 @@ impl VrmRenderer {
         if self.tex_size == (w, h) && self.egui_tex_id.is_some() {
             return;
         }
+        let msaa_tex = render_state.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vrm_msaa_color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let msaa_view = msaa_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let color_tex = render_state.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("vrm_color_target"),
             size: wgpu::Extent3d {
@@ -733,7 +812,7 @@ impl VrmRenderer {
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: MSAA_SAMPLES,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -758,6 +837,8 @@ impl VrmRenderer {
             self.egui_tex_id = Some(id);
         }
 
+        self.msaa_tex = Some(msaa_tex);
+        self.msaa_view = Some(msaa_view);
         self.color_tex = Some(color_tex);
         self.color_view = Some(color_view);
         self.depth_view = Some(depth_view);
@@ -886,22 +967,41 @@ impl VrmRenderer {
 
 type ExprBindingMap = HashMap<String, Vec<(usize, usize, f32)>>;
 
-fn parse_vrm_metadata(path: &Path) -> (HashMap<String, usize>, ExprBindingMap) {
+fn parse_vrm_metadata(path: &Path) -> (HashMap<String, usize>, ExprBindingMap, Vec<[f32; 3]>) {
     let mut bones = HashMap::new();
     let mut exprs: ExprBindingMap = HashMap::new();
+    let mut shades: Vec<[f32; 3]> = Vec::new();
     let Ok(bytes) = std::fs::read(path) else {
-        return (bones, exprs);
+        return (bones, exprs, shades);
     };
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
-        return (bones, exprs);
+        return (bones, exprs, shades);
     }
     let chunk_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
     if bytes.len() < 20 + chunk_len {
-        return (bones, exprs);
+        return (bones, exprs, shades);
     }
     let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes[20..20 + chunk_len]) else {
-        return (bones, exprs);
+        return (bones, exprs, shades);
     };
+
+    if let Some(mats) = root.get("materials").and_then(|v| v.as_array()) {
+        for m in mats {
+            let sf = m
+                .pointer("/extensions/VRMC_materials_mtoon/shadeColorFactor")
+                .and_then(|v| v.as_array())
+                .filter(|a| a.len() >= 3)
+                .map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(0.90) as f32,
+                        a[1].as_f64().unwrap_or(0.82) as f32,
+                        a[2].as_f64().unwrap_or(0.86) as f32,
+                    ]
+                })
+                .unwrap_or([0.90, 0.82, 0.86]);
+            shades.push(sf);
+        }
+    }
 
     if let Some(hb) = root
         .pointer("/extensions/VRMC_vrm/humanoid/humanBones")
@@ -949,7 +1049,7 @@ fn parse_vrm_metadata(path: &Path) -> (HashMap<String, usize>, ExprBindingMap) {
         }
     }
 
-    (bones, exprs)
+    (bones, exprs, shades)
 }
 
 fn compute_rest_rot(
@@ -1086,8 +1186,27 @@ fn build_pipeline(
     shader: &wgpu::ShaderModule,
     target_format: wgpu::TextureFormat,
     blend: bool,
+    alpha_to_coverage: bool,
     cull_back: bool,
 ) -> wgpu::RenderPipeline {
+    let blend_state = if blend {
+        // Keep destination alpha pinned at 1.0 (OVER for alpha) so semi-transparent VRM quads
+        // never punch translucent halo artifacts into egui's background composite.
+        wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }
+    } else {
+        wgpu::BlendState::REPLACE
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("vrm_pipeline"),
         layout: Some(layout),
@@ -1132,11 +1251,7 @@ fn build_pipeline(
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target_format,
-                blend: Some(if blend {
-                    wgpu::BlendState::ALPHA_BLENDING
-                } else {
-                    wgpu::BlendState::REPLACE
-                }),
+                blend: Some(blend_state),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),
@@ -1157,7 +1272,11 @@ fn build_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: alpha_to_coverage,
+        },
         multiview: None,
         cache: None,
     })

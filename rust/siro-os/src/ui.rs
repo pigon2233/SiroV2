@@ -154,7 +154,7 @@ impl eframe::App for SiroOsApp {
 
         // ---- 1. FULL-SCREEN 3D VRM STAGE (ALWAYS THE HERO OF SIRO OS) ------------------
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(Color32::from_rgb(6, 10, 18)))
+            .frame(Frame::NONE.fill(Color32::from_rgb(14, 18, 28)))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let ppp = ctx.pixels_per_point();

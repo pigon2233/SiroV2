@@ -7,10 +7,11 @@ struct CameraUniform {
 
 struct MaterialUniform {
     base_color: vec4<f32>,
+    shade_color: vec4<f32>,
     alpha_cutoff: f32,
     is_mask: f32,
-    _pad0: f32,
-    _pad1: f32,
+    is_blend: f32,
+    is_face: f32,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -69,24 +70,45 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let tex = textureSample(base_tex, base_sampler, in.uv);
     let albedo = tex * mat.base_color;
 
-    if (mat.is_mask > 0.5 && albedo.a < mat.alpha_cutoff) {
-        discard;
+    var out_alpha = albedo.a;
+    if (mat.is_mask > 0.5) {
+        // Anti-aliased alpha-to-coverage cutout for silky hair & cloth edges under 4x MSAA
+        let fw = max(fwidth(albedo.a), 0.0005);
+        out_alpha = clamp((albedo.a - mat.alpha_cutoff) / fw + 0.5, 0.0, 1.0);
+        if (out_alpha < 0.05) {
+            discard;
+        }
+    } else if (mat.is_blend < 0.5) {
+        out_alpha = 1.0;
     }
 
     let n = normalize(in.world_normal);
     let l = normalize(cam.light_dir.xyz);
     let v = normalize(cam.camera_pos.xyz - in.world_pos);
 
-    // Soft anime MToon-inspired half-Lambert shading (bright, clean skin & hair tones)
+    // MToon-style linear anime shading with distinct face/jawline/neck depth:
+    // High-angle key light casts clean soft shadows under the chin and onto the neck.
     let ndotl = dot(n, l);
-    let half_lambert = clamp(ndotl * 0.5 + 0.5, 0.0, 1.0);
-    let toon = smoothstep(0.32, 0.62, half_lambert);
-    let shadow_tint = vec3<f32>(0.80, 0.83, 0.92);
-    let lit_color = albedo.rgb * mix(shadow_tint, vec3<f32>(1.04, 1.03, 1.02), toon);
+    let toon = smoothstep(-0.18, 0.30, ndotl);
 
-    // Subtle SIRO OS rim light on silhouette edges
-    let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.2);
+    // Subtle downward-normal occlusion accentuates the chin-to-neck crease and collar
+    let under_ao = mix(0.72, 1.0, smoothstep(-0.68, 0.18, n.y));
+    // Gentle grazing contour darkening keeps the jawline & cheekbones readable against the neck
+    let view_dot = max(dot(n, v), 0.0);
+    let contour = mix(0.84, 1.0, smoothstep(0.05, 0.42, view_dot));
+
+    // Combine material's MToon shadeColorFactor with natural linear shadow depth
+    // (0.56 linear ~= 0.77 sRGB, avoiding the previous washed-out 0.80 linear / 0.91 sRGB)
+    let base_shadow = mat.shade_color.rgb * vec3<f32>(0.58, 0.54, 0.58);
+    let lit_gain = select(vec3<f32>(0.90, 0.89, 0.88), vec3<f32>(0.86, 0.85, 0.84), mat.is_face > 0.5);
+    let shaded = albedo.rgb * mix(base_shadow, lit_gain, toon) * under_ao * contour;
+
+    // Gentle highlight roll-off so fair anime skin never clips flat white
+    let soft_lit = shaded / (vec3<f32>(1.0) + shaded * 0.14);
+
+    // Ultra-subtle neutral rim ONLY on lit opaque edges (zero neon halo on transparent meshes)
+    let fresnel = pow(1.0 - view_dot, 4.5) * toon * (1.0 - mat.is_blend);
     let rim = cam.rim_color.rgb * fresnel * cam.rim_color.a;
 
-    return vec4<f32>(lit_color + rim, albedo.a);
+    return vec4<f32>(soft_lit + rim, out_alpha);
 }
