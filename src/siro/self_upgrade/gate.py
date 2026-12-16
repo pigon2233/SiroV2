@@ -32,6 +32,9 @@ EXIT_NEEDS_OWNER_APPROVAL = 3
 PROTECTED_PATH_PATTERNS: tuple[str, ...] = (
     "scripts/siro-gate",
     "scripts/siro-promote",
+    "scripts/siro-guard",
+    "scripts/siro-audit",
+    "scripts/siro-snapshot",
     "scripts/deploy-laptop",
     "scripts/rollback-laptop",
     "scripts/start-siro-os",
@@ -40,6 +43,7 @@ PROTECTED_PATH_PATTERNS: tuple[str, ...] = (
     "scripts/setup-remote-access",
     "scripts/ops/*",
     "src/siro/self_upgrade/*",
+    "src/siro/safety/*",
     "tools/siro-deploy/*",
     "config/siro-os/*",
     "config/kiosk/*",

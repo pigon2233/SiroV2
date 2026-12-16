@@ -70,6 +70,7 @@ class PromoteResult:
     tag: str | None = None
     rolled_back: bool = False
     requires_owner_approval: bool = False
+    snapshot_taken: bool = False
     reason: str = ""
     gate_report_path: str | None = None
     live_check: LiveCheckResult | None = None
@@ -492,6 +493,24 @@ def _resolve_deploy_bin(explicit: Path | None, repo_root: Path) -> Path:
     )
 
 
+def _take_pre_promote_snapshot(tag: str, repo_root: Path) -> bool:
+    """Best-effort pre-promote Timeshift snapshot via `siro-snapshot`."""
+    candidates = [
+        Path.home() / "siro" / "bin" / "siro-snapshot",
+        repo_root / "scripts" / "siro-snapshot",
+    ]
+    script = next((c for c in candidates if c.is_file() and os.access(c, os.X_OK)), None)
+    if script is None:
+        return False
+    proc = subprocess.run(
+        [str(script), "--comment", f"pre-promote {tag}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
 def promote_branch(
     branch: str,
     *,
@@ -505,11 +524,13 @@ def promote_branch(
     env_file: Path | None = None,
     deploy_bin: Path | None = None,
     skip_sync: bool = False,
+    skip_snapshot: bool = False,
     no_systemd: bool = False,
     gate_fn: Callable[..., GateReport] = run_gate,
     verify_fn: Callable[..., LiveCheckResult] = verify_live_deployment,
     notify_fn: Callable[[str], bool] | None = None,
     deploy_runner: Callable[[Sequence[str]], tuple[int, str, str]] | None = None,
+    snapshot_fn: Callable[[str], bool] | None = None,
 ) -> PromoteResult:
     """Execute the complete Phase 1 self-promote + auto-rollback workflow."""
     branch = validate_branch_name(branch)
@@ -672,6 +693,14 @@ def promote_branch(
                 gate_report_path=str(report_path),
             )
 
+        # 3.5 Pre-deploy Timeshift snapshot (Phase 2 safety net)
+        snapshot_taken = False
+        if not skip_snapshot:
+            if snapshot_fn is not None:
+                snapshot_taken = bool(snapshot_fn(new_tag))
+            elif deploy_runner is None:
+                snapshot_taken = _take_pre_promote_snapshot(new_tag, clean_dir)
+
         # 4. Deploy via siro-deploy
         bin_path = (
             deploy_bin if deploy_runner is not None else _resolve_deploy_bin(deploy_bin, clean_dir)
@@ -709,6 +738,7 @@ def promote_branch(
                 branch=branch,
                 tag=new_tag,
                 rolled_back="rolled back" in d_err.lower(),
+                snapshot_taken=snapshot_taken,
                 reason=reason,
                 gate_report_path=str(report_path),
                 notified_owner=notified,
@@ -752,6 +782,7 @@ def promote_branch(
                 branch=branch,
                 tag=new_tag,
                 rolled_back=rb_ok,
+                snapshot_taken=snapshot_taken,
                 reason=reason,
                 gate_report_path=str(report_path),
                 live_check=live,
@@ -776,6 +807,7 @@ def promote_branch(
             branch=branch,
             tag=new_tag,
             rolled_back=False,
+            snapshot_taken=snapshot_taken,
             reason=ok_msg,
             gate_report_path=str(report_path),
             live_check=live,
@@ -789,8 +821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="siro-promote",
         description=(
-            "Gate, merge, tag, deploy, and live-verify a SIRO feature branch "
-            "with auto-rollback."
+            "Gate, merge, tag, deploy, and live-verify a SIRO feature branch with auto-rollback."
         ),
     )
     parser.add_argument("branch", help="Feature branch to promote (e.g. siro/fix-foo).")
@@ -835,6 +866,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Skip `uv sync` in the clean checkout.",
     )
     parser.add_argument(
+        "--skip-snapshot",
+        action="store_true",
+        help="Skip pre-deploy Timeshift snapshot.",
+    )
+    parser.add_argument(
         "--no-systemd",
         action="store_true",
         help="Pass --no-systemd to siro-deploy (for testing).",
@@ -851,6 +887,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         owner_approved=args.owner_approved,
         deploy_bin=args.deploy_bin,
         skip_sync=args.skip_sync,
+        skip_snapshot=args.skip_snapshot,
         no_systemd=args.no_systemd,
     )
     print(result.to_json())

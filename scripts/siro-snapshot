@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Create an on-demand Timeshift rsync snapshot (used before `siro-promote` deploys).
+# Runs passwordlessly via `/etc/sudoers.d/50-siro-timeshift` when invoked as `siro`.
+set -euo pipefail
+
+COMMENT="siro-manual"
+if [[ "${1:-}" == "--comment" && -n "${2:-}" ]]; then
+  COMMENT="$2"
+elif [[ -n "${1:-}" ]]; then
+  COMMENT="$1"
+fi
+
+if ! command -v timeshift >/dev/null 2>&1; then
+  echo "timeshift is not installed" >&2
+  exit 127
+fi
+
+if [[ ! -f /etc/timeshift/timeshift.json ]]; then
+  echo "timeshift is not configured (/etc/timeshift/timeshift.json missing)" >&2
+  exit 2
+fi
+
+if [[ "$(id -u)" -eq 0 ]]; then
+  exec timeshift --create --comments "$COMMENT" --tags O --scripted
+else
+  exec sudo -n /usr/bin/timeshift --create --comments "$COMMENT" --tags O --scripted
+fi
