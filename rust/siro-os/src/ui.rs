@@ -1,5 +1,7 @@
 use crate::api::{ShellState, UiCommand};
+use crate::audio::NativeAudio;
 use crate::vrm::VrmRenderer;
+use crate::vrma::MENU_GESTURES;
 use egui::{Color32, CornerRadius, Frame, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -19,6 +21,7 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 pub struct SiroOsApp {
     state: Arc<Mutex<ShellState>>,
     tx: mpsc::UnboundedSender<UiCommand>,
+    audio: NativeAudio,
     vrm: Option<VrmRenderer>,
     vrm_error: Option<String>,
     started_at: Instant,
@@ -28,18 +31,21 @@ pub struct SiroOsApp {
     show_hud: bool,
     show_chat_history: bool,
     show_companion_core: bool,
+    show_gesture_menu: bool,
 }
 
 impl SiroOsApp {
     pub fn new(
         state: Arc<Mutex<ShellState>>,
         tx: mpsc::UnboundedSender<UiCommand>,
+        audio: NativeAudio,
         vrm: Option<VrmRenderer>,
         vrm_error: Option<String>,
     ) -> Self {
         Self {
             state,
             tx,
+            audio,
             vrm,
             vrm_error,
             started_at: Instant::now(),
@@ -49,6 +55,7 @@ impl SiroOsApp {
             show_hud: true,
             show_chat_history: false,
             show_companion_core: false,
+            show_gesture_menu: false,
         }
     }
 
@@ -59,7 +66,18 @@ impl SiroOsApp {
 
 impl eframe::App for SiroOsApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        let snap = self.state.lock().unwrap().clone();
+        let (snap, spoken_cue) = {
+            let mut guard = self.state.lock().unwrap();
+            let cue = guard.last_spoken_for_gesture.take();
+            (guard.clone(), cue)
+        };
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+        if let Some(vrm) = self.vrm.as_mut() {
+            vrm.set_emotion(&snap.emotion_name, snap.emotion_intensity);
+            if let Some(text) = spoken_cue {
+                vrm.trigger_speech_gesture(&text, elapsed);
+            }
+        }
 
         // F9 toggles spatial HUD panels so user can enjoy pure full-screen 3D VRM anytime
         if ctx.input(|i| i.key_pressed(egui::Key::F9)) {
@@ -78,25 +96,45 @@ impl eframe::App for SiroOsApp {
                 let px_w = (rect.width() * ppp).round() as u32;
                 let px_h = (rect.height() * ppp).round() as u32;
 
-                // Subtle interactive orbit/zoom directly on the 3D VRM stage
+                // Interactive orbit/zoom + tap to pat/poke + right-click gesture menu
                 let stage_resp = ui.interact(
                     rect,
                     ui.id().with("vrm_stage_drag"),
-                    egui::Sense::drag(),
+                    egui::Sense::click_and_drag(),
                 );
                 if let Some(vrm) = self.vrm.as_mut() {
+                    if stage_resp.clicked()
+                        && let Some(pos) = stage_resp.interact_pointer_pos()
+                    {
+                        let rel_y = (pos.y - rect.top()) / rect.height().max(1.0);
+                        if rel_y < 0.42 {
+                            vrm.perform_gesture("pat", elapsed);
+                        } else {
+                            vrm.perform_gesture("poke", elapsed);
+                        }
+                    }
+                    stage_resp.context_menu(|ui| {
+                        ui.label(RichText::new("SIRO 動作選單").color(ACCENT_CYAN).strong());
+                        ui.separator();
+                        for &(id, label) in MENU_GESTURES {
+                            if ui.button(label).clicked() {
+                                vrm.perform_gesture(id, elapsed);
+                                ui.close_menu();
+                            }
+                        }
+                    });
                     if stage_resp.dragged() {
                         let d = stage_resp.drag_delta();
                         vrm.camera_yaw = (vrm.camera_yaw - d.x * 0.005).clamp(-1.2, 1.2);
-                        vrm.camera_y_offset = (vrm.camera_y_offset + d.y * 0.0015).clamp(0.85, 1.55);
+                        vrm.camera_y_offset = (vrm.camera_y_offset + d.y * 0.0015).clamp(0.65, 1.55);
                     }
                     let scroll = ui.input(|i| i.raw_scroll_delta.y);
                     if scroll.abs() > 0.1 && stage_resp.hovered() {
-                        vrm.camera_zoom = (vrm.camera_zoom - scroll * 0.002).clamp(0.75, 2.6);
+                        vrm.camera_zoom = (vrm.camera_zoom - scroll * 0.002).clamp(0.75, 3.0);
                     }
 
                     if let Some(rs) = frame.wgpu_render_state() {
-                        let elapsed = self.started_at.elapsed().as_secs_f32();
+                        let mouth_level = self.audio.current_mouth_level();
                         let tex_id = vrm.render_to_texture(
                             rs,
                             px_w,
@@ -105,6 +143,7 @@ impl eframe::App for SiroOsApp {
                             &snap.avatar.pose,
                             snap.is_streaming,
                             snap.brain.busy,
+                            mouth_level,
                         );
                         ui.painter().image(
                             tex_id,
@@ -478,10 +517,13 @@ impl eframe::App for SiroOsApp {
                                 if ui.button("紀錄").clicked() {
                                     self.show_chat_history = !self.show_chat_history;
                                 }
+                                if ui.button("動作").clicked() {
+                                    self.show_gesture_menu = !self.show_gesture_menu;
+                                }
 
                                 let edit = egui::TextEdit::singleline(&mut self.input)
                                     .hint_text("對 SIRO 說話、下系統指令，或 Enter 送出…")
-                                    .desired_width((bar_w - 220.0).max(180.0));
+                                    .desired_width((bar_w - 268.0).max(150.0));
                                 let resp = ui.add(edit);
                                 let enter =
                                     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -494,6 +536,25 @@ impl eframe::App for SiroOsApp {
                         });
                 });
             });
+
+        if self.show_gesture_menu
+            && let Some(vrm) = self.vrm.as_mut()
+        {
+            egui::Window::new(format!("🎭 動作包（{} clips）", vrm.loaded_clip_count()))
+                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -90.0))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.set_max_width(420.0);
+                        for &(id, label) in MENU_GESTURES {
+                            if ui.button(label).clicked() {
+                                vrm.perform_gesture(id, elapsed);
+                            }
+                        }
+                    });
+                });
+        }
 
         // ---- 6. NON-FOCUS-STEALING PROJECTION CARDS (questions.md + SIRO pushes) -------
         let pending_q = snap

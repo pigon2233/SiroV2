@@ -2,8 +2,10 @@ mod api;
 mod audio;
 mod ui;
 mod vrm;
+mod vrma;
 
 use api::{DEFAULT_BASE_URL, ShellState, spawn_backend};
+use audio::NativeAudio;
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -53,6 +55,21 @@ fn locate_vrm_model() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn locate_motions_dir() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("SIRO_VRM_MOTIONS_DIR") {
+        let p = PathBuf::from(env_path);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        PathBuf::from("models/vrm-renderer/motions"),
+        PathBuf::from("/home/siro/siro/current/models/vrm-renderer/motions"),
+        PathBuf::from("/home/jasonliao/文件/Siro/SiroV2/models/vrm-renderer/motions"),
+    ];
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
 fn main() -> eframe::Result {
     let base_url =
         std::env::var("SIRO_GATEWAY_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
@@ -71,11 +88,17 @@ fn main() -> eframe::Result {
             configure_cjk_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
+            let motions_dir = locate_motions_dir();
             let mut loaded_vrm = None;
             let mut vrm_err = None;
             if let Some(rs) = &cc.wgpu_render_state {
                 match locate_vrm_model() {
-                    Some(path) => match VrmRenderer::load(&path, &rs.device, &rs.queue) {
+                    Some(path) => match VrmRenderer::load(
+                        &path,
+                        motions_dir.as_deref(),
+                        &rs.device,
+                        &rs.queue,
+                    ) {
                         Ok(r) => loaded_vrm = Some(r),
                         Err(e) => vrm_err = Some(e),
                     },
@@ -90,8 +113,14 @@ fn main() -> eframe::Result {
             }
 
             let state = Arc::new(Mutex::new(ShellState::default()));
-            let tx = spawn_backend(base_url.clone(), Arc::clone(&state), cc.egui_ctx.clone());
-            Ok(Box::new(SiroOsApp::new(state, tx, loaded_vrm, vrm_err)))
+            let audio = NativeAudio::default();
+            let tx = spawn_backend(
+                base_url.clone(),
+                Arc::clone(&state),
+                audio.clone(),
+                cc.egui_ctx.clone(),
+            );
+            Ok(Box::new(SiroOsApp::new(state, tx, audio, loaded_vrm, vrm_err)))
         }),
     )
 }

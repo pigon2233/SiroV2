@@ -149,6 +149,9 @@ pub struct ShellState {
     pub questions: Vec<QuestionItem>,
     pub windows: Vec<SwayWindow>,
     pub projections: Vec<ProjectionCard>,
+    pub last_spoken_for_gesture: Option<String>,
+    pub emotion_name: String,
+    pub emotion_intensity: f32,
 }
 
 impl Default for ShellState {
@@ -177,6 +180,9 @@ impl Default for ShellState {
             questions: Vec::new(),
             windows: Vec::new(),
             projections: Vec::new(),
+            last_spoken_for_gesture: None,
+            emotion_name: "neutral".to_string(),
+            emotion_intensity: 0.0,
         }
     }
 }
@@ -229,6 +235,7 @@ fn now_hms() -> String {
 pub fn spawn_backend(
     base_url: String,
     state: Arc<Mutex<ShellState>>,
+    audio: NativeAudio,
     ctx: egui::Context,
 ) -> mpsc::UnboundedSender<UiCommand> {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -237,7 +244,7 @@ pub fn spawn_backend(
             .enable_all()
             .build()
             .expect("tokio runtime");
-        rt.block_on(run_backend(base_url, state, ctx, rx));
+        rt.block_on(run_backend(base_url, state, audio, ctx, rx));
     });
     tx
 }
@@ -291,6 +298,7 @@ async fn synthesize_and_play(
 async fn run_backend(
     base_url: String,
     state: Arc<Mutex<ShellState>>,
+    audio: NativeAudio,
     ctx: egui::Context,
     mut rx: mpsc::UnboundedReceiver<UiCommand>,
 ) {
@@ -300,7 +308,6 @@ async fn run_backend(
         .expect("reqwest client");
 
     let token_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let audio = NativeAudio::default();
 
     // Task 1: WebSocket event stream (auto-reconnecting)
     {
@@ -714,6 +721,7 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> O
             s.is_streaming = false;
             if !s.streaming_reply.trim().is_empty() {
                 let final_text = std::mem::take(&mut s.streaming_reply);
+                s.last_spoken_for_gesture = Some(final_text.clone());
                 s.chat.push_back(ChatMessage {
                     role: "siro".to_string(),
                     text: final_text.clone(),
@@ -723,6 +731,14 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> O
                     s.chat.pop_front();
                 }
                 return Some(final_text);
+            }
+            None
+        }
+        "affect_state" => {
+            if let Some(dom) = val.get("dominant").and_then(|v| v.as_str()) {
+                s.emotion_name = dom.to_string();
+                s.emotion_intensity =
+                    val.get("intensity").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
             }
             None
         }

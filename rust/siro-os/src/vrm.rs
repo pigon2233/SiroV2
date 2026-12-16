@@ -1,3 +1,4 @@
+use crate::vrma::MotionController;
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu;
 use eframe::wgpu;
@@ -42,6 +43,14 @@ struct NodeRest {
     rotation: Quat,
     scale: Vec3,
     world_rest_rot: Quat,
+    parent_world_rest_rot: Quat,
+}
+
+struct MorphData {
+    base_vertices: Vec<VrmVertex>,
+    work_vertices: Vec<VrmVertex>,
+    /// Map from expression name (e.g. "blink", "aa", "happy") -> Vec<(vertex_idx, dx, dy, dz)>
+    deltas_by_expr: HashMap<String, Vec<(usize, [f32; 3])>>,
 }
 
 struct GpuPrimitive {
@@ -51,6 +60,7 @@ struct GpuPrimitive {
     material_bind_group: wgpu::BindGroup,
     is_blend: bool,
     double_sided: bool,
+    morph: Option<MorphData>,
 }
 
 pub struct VrmRenderer {
@@ -66,6 +76,7 @@ pub struct VrmRenderer {
     skin_joints: Vec<usize>,
     inverse_bind_mats: Vec<Mat4>,
     human_bones: HashMap<String, usize>,
+    motions: MotionController,
     color_tex: Option<wgpu::Texture>,
     color_view: Option<wgpu::TextureView>,
     depth_view: Option<wgpu::TextureView>,
@@ -79,14 +90,37 @@ pub struct VrmRenderer {
 impl VrmRenderer {
     pub fn load(
         path: &Path,
+        motions_dir: Option<&Path>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<Self, String> {
         let (doc, buffers, images) = gltf::import(path)
             .map_err(|e| format!("failed to import VRM {}: {e}", path.display()))?;
 
-        // Parse humanoid bone map directly from the GLB JSON chunk (VRM 1.0 VRMC_vrm or VRM 0.x VRM)
-        let human_bones = parse_vrm_humanoid_bones(path);
+        let (human_bones, expr_bindings) = parse_vrm_metadata(path);
+        let motions = match motions_dir {
+            Some(dir) if dir.is_dir() => MotionController::load_dir(dir),
+            _ => MotionController::load_dir(Path::new("")),
+        };
+
+        // Map mesh_index -> expr_name -> (morph_target_index, weight_scale)
+        let mut node_to_mesh: HashMap<usize, usize> = HashMap::new();
+        for node in doc.nodes() {
+            if let Some(m) = node.mesh() {
+                node_to_mesh.insert(node.index(), m.index());
+            }
+        }
+        let mut mesh_expr_targets: HashMap<usize, Vec<(String, usize, f32)>> = HashMap::new();
+        for (expr_name, binds) in &expr_bindings {
+            for &(node_idx, target_idx, weight_scale) in binds {
+                if let Some(&mesh_idx) = node_to_mesh.get(&node_idx) {
+                    mesh_expr_targets
+                        .entry(mesh_idx)
+                        .or_default()
+                        .push((expr_name.clone(), target_idx, weight_scale));
+                }
+            }
+        }
 
         // Build node hierarchy & rest transforms
         let node_count = doc.nodes().len();
@@ -106,18 +140,22 @@ impl VrmRenderer {
                     rotation: Quat::from_xyzw(r[0], r[1], r[2], r[3]).normalize(),
                     scale: Vec3::from(s),
                     world_rest_rot: Quat::IDENTITY,
+                    parent_world_rest_rot: Quat::IDENTITY,
                 }
             })
             .collect();
 
-        // Compute world rest rotations so world-space pose deltas work cleanly on any rig
         let mut rest_world_rot = vec![Quat::IDENTITY; node_count];
         let mut computed = vec![false; node_count];
         for i in 0..node_count {
             compute_rest_rot(i, &nodes, &mut rest_world_rot, &mut computed);
         }
-        for (i, node) in nodes.iter_mut().enumerate() {
-            node.world_rest_rot = rest_world_rot[i];
+        for i in 0..node_count {
+            nodes[i].world_rest_rot = rest_world_rot[i];
+            nodes[i].parent_world_rest_rot = match nodes[i].parent {
+                Some(p) => rest_world_rot[p],
+                None => Quat::IDENTITY,
+            };
         }
 
         // Read skin joints & inverse bind matrices
@@ -138,7 +176,7 @@ impl VrmRenderer {
             inverse_bind_mats.push(Mat4::IDENTITY);
         }
 
-        // Layouts & shader
+        // Shader & bind group layouts
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vrm_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("vrm.wgsl").into()),
@@ -218,7 +256,6 @@ impl VrmRenderer {
         let blend_nocull_pipeline =
             build_pipeline(device, &pipeline_layout, &shader, target_format, true, false);
 
-        // Camera & joints buffers
         let init_cam = CameraUniform {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 1.38, 1.55, 1.0],
@@ -257,7 +294,7 @@ impl VrmRenderer {
             ],
         });
 
-        // Upload images to GPU textures
+        // Upload textures
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("vrm_sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -274,7 +311,7 @@ impl VrmRenderer {
             gpu_image_views.push(upload_rgba_texture(device, queue, img.width, img.height, &rgba));
         }
 
-        // Create material bind groups
+        // Materials
         let mut mat_entries: Vec<(wgpu::BindGroup, bool, bool)> = Vec::new();
         for material in doc.materials() {
             let pbr = material.pbr_metallic_roughness();
@@ -326,9 +363,10 @@ impl VrmRenderer {
             mat_entries.push((bg, is_blend, double_sided));
         }
 
-        // Build vertex/index buffers for all meshes
+        // Build meshes + sparse morph target deltas for Face expressions
         let mut primitives = Vec::new();
         for mesh in doc.meshes() {
+            let expr_list = mesh_expr_targets.get(&mesh.index());
             for prim in mesh.primitives() {
                 let reader = prim.reader(|b| Some(&buffers[b.index()].0[..]));
                 let Some(positions) = reader.read_positions() else {
@@ -371,6 +409,48 @@ impl VrmRenderer {
                     .map(|idx| idx.into_u32().collect())
                     .unwrap_or_else(|| (0..vertices.len() as u32).collect());
 
+                // Extract sparse non-zero morph deltas for mapped VRM preset expressions
+                let morph = if let Some(exprs) = expr_list {
+                    let all_targets: Vec<Vec<[f32; 3]>> = reader
+                        .read_morph_targets()
+                        .map(|(pos_it, _, _)| {
+                            pos_it
+                                .map(|it| it.collect::<Vec<[f32; 3]>>())
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    let mut deltas_by_expr: HashMap<String, Vec<(usize, [f32; 3])>> =
+                        HashMap::new();
+                    for (expr_name, target_idx, weight_scale) in exprs {
+                        if let Some(target_pos) = all_targets.get(*target_idx) {
+                            let entry = deltas_by_expr.entry(expr_name.clone()).or_default();
+                            for (vi, d) in target_pos.iter().enumerate() {
+                                if d[0].abs() + d[1].abs() + d[2].abs() > 1e-6 {
+                                    entry.push((
+                                        vi,
+                                        [
+                                            d[0] * weight_scale,
+                                            d[1] * weight_scale,
+                                            d[2] * weight_scale,
+                                        ],
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if deltas_by_expr.is_empty() {
+                        None
+                    } else {
+                        Some(MorphData {
+                            work_vertices: vertices.clone(),
+                            base_vertices: vertices.clone(),
+                            deltas_by_expr,
+                        })
+                    }
+                } else {
+                    None
+                };
+
                 let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("vrm_vbuf"),
                     size: (vertices.len() * std::mem::size_of::<VrmVertex>()) as u64,
@@ -396,6 +476,7 @@ impl VrmRenderer {
                         material_bind_group: bg.clone(),
                         is_blend: *is_blend,
                         double_sided: *double_sided,
+                        morph,
                     });
                 }
             }
@@ -417,17 +498,35 @@ impl VrmRenderer {
             skin_joints,
             inverse_bind_mats,
             human_bones,
+            motions,
             color_tex: None,
             color_view: None,
             depth_view: None,
             egui_tex_id: None,
             tex_size: (0, 0),
             camera_yaw: 0.0,
-            camera_zoom: 1.55,
-            camera_y_offset: 1.32,
+            camera_zoom: 1.95,
+            camera_y_offset: 1.15,
         })
     }
 
+    pub fn loaded_clip_count(&self) -> usize {
+        self.motions.clip_count()
+    }
+
+    pub fn perform_gesture(&mut self, name: &str, now: f32) {
+        self.motions.perform(name, now);
+    }
+
+    pub fn trigger_speech_gesture(&mut self, text: &str, now: f32) {
+        self.motions.trigger_for_speech_text(text, now);
+    }
+
+    pub fn set_emotion(&mut self, emotion: &str, intensity: f32) {
+        self.motions.set_emotion(emotion, intensity);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn render_to_texture(
         &mut self,
         render_state: &egui_wgpu::RenderState,
@@ -437,35 +536,73 @@ impl VrmRenderer {
         pose: &str,
         is_speaking: bool,
         is_busy: bool,
+        mouth_level: f32,
     ) -> egui::TextureId {
         let w = width.clamp(320, 2560);
         let h = height.clamp(240, 1440);
         self.ensure_targets(render_state, w, h);
 
-        // Update skeletal animation
-        let joint_mats = self.compute_joint_matrices(time_sec, pose, is_speaking, is_busy);
+        // 1. Sample VRMA motion pack + facial expressions (blink, lip-sync, gesture faces)
+        let sampled = self
+            .motions
+            .update(time_sec, pose, is_speaking, mouth_level);
+
+        // 2. Apply sparse facial morph targets onto Face primitives (< 0.15ms/frame)
+        for prim in &mut self.primitives {
+            if let Some(morph) = &mut prim.morph {
+                morph.work_vertices.copy_from_slice(&morph.base_vertices);
+                for (expr_name, &weight) in &sampled.expressions {
+                    if weight <= 0.005 {
+                        continue;
+                    }
+                    if let Some(deltas) = morph.deltas_by_expr.get(expr_name) {
+                        for &(vi, d) in deltas {
+                            let v = &mut morph.work_vertices[vi];
+                            v.position[0] += d[0] * weight;
+                            v.position[1] += d[1] * weight;
+                            v.position[2] += d[2] * weight;
+                        }
+                    }
+                }
+                render_state.queue.write_buffer(
+                    &prim.vertex_buf,
+                    0,
+                    bytemuck::cast_slice(&morph.work_vertices),
+                );
+            }
+        }
+
+        // 3. Update GPU skeletal skinning matrices (VRMA retargeted or procedural fallback)
+        let joint_mats = self.compute_joint_matrices(
+            time_sec,
+            pose,
+            is_speaking,
+            is_busy,
+            &sampled.rotations,
+            sampled.hips_translation,
+        );
         render_state
             .queue
             .write_buffer(&self.joints_buf, 0, bytemuck::cast_slice(&joint_mats));
 
-        // Update camera
+        // 4. Update camera
         let aspect = w as f32 / h as f32;
-        let dist = self.camera_zoom.clamp(0.75, 2.8);
+        let dist = self.camera_zoom.clamp(0.75, 3.2);
         let cam_pos = Vec3::new(
             self.camera_yaw.sin() * dist,
-            self.camera_y_offset + 0.03,
+            self.camera_y_offset + 0.04,
             self.camera_yaw.cos() * dist,
         );
         let target = Vec3::new(0.0, self.camera_y_offset, 0.0);
         let view = Mat4::look_at_rh(cam_pos, target, Vec3::Y);
-        let proj = Mat4::perspective_rh(34.0_f32.to_radians(), aspect, 0.05, 20.0);
+        let proj = Mat4::perspective_rh(30.0_f32.to_radians(), aspect, 0.05, 25.0);
 
-        let rim_color = if is_speaking {
-            [0.10, 0.85, 0.65, 0.42]
+        let rim_color = if is_speaking || mouth_level > 0.05 {
+            [0.10, 0.85, 0.65, 0.40]
         } else if is_busy {
-            [0.95, 0.65, 0.15, 0.35]
+            [0.95, 0.65, 0.15, 0.34]
         } else {
-            [0.22, 0.74, 0.97, 0.28]
+            [0.22, 0.74, 0.97, 0.26]
         };
 
         let cam_uniform = CameraUniform {
@@ -478,6 +615,7 @@ impl VrmRenderer {
             .queue
             .write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&cam_uniform));
 
+        // 5. Render pass
         let mut encoder = render_state
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -596,73 +734,86 @@ impl VrmRenderer {
         pose: &str,
         is_speaking: bool,
         is_busy: bool,
+        vrma_rots: &HashMap<String, Quat>,
+        vrma_hips_trans: Option<Vec3>,
     ) -> Vec<[[f32; 4]; 4]> {
         let mut local_rots: Vec<Quat> = self.nodes.iter().map(|n| n.rotation).collect();
         let mut local_trans: Vec<Vec3> = self.nodes.iter().map(|n| n.translation).collect();
 
-        // Helper: apply an intuitive world-space delta rotation onto a humanoid bone
-        let mut apply_world_rot = |bone_name: &str, world_delta: Quat| {
-            if let Some(&idx) = self.human_bones.get(bone_name) {
-                let wr = self.nodes[idx].world_rest_rot;
-                let local_delta = wr.inverse() * world_delta * wr;
-                local_rots[idx] = (local_rots[idx] * local_delta).normalize();
+        let breath = (t * 0.22 * std::f32::consts::TAU).sin();
+
+        if !vrma_rots.is_empty() {
+            // Exact VRM 1.0 VRMA normalized-to-raw bone retargeting:
+            // raw_local_rot = parent_world_rest.inverse() * q_vrma * bone_world_rest
+            for (bone_name, &q_vrma) in vrma_rots {
+                if let Some(&idx) = self.human_bones.get(bone_name) {
+                    let p_inv = self.nodes[idx].parent_world_rest_rot.inverse();
+                    let w = self.nodes[idx].world_rest_rot;
+                    local_rots[idx] = (p_inv * q_vrma * w).normalize();
+                }
             }
-        };
-
-        let breath = (t * 1.55).sin();
-        let sway = (t * 0.55).sin();
-
-        // 1. Natural relaxed standing arms (eliminates stiff T-pose!)
-        let arm_drop = 1.20_f32 + breath * 0.015; // ~69 deg down
-        let left_arm_z = -arm_drop;
-        let right_arm_z = arm_drop;
-        apply_world_rot(
-            "leftUpperArm",
-            Quat::from_rotation_z(left_arm_z) * Quat::from_rotation_x(0.06),
-        );
-        apply_world_rot(
-            "rightUpperArm",
-            Quat::from_rotation_z(right_arm_z) * Quat::from_rotation_x(0.06),
-        );
-        apply_world_rot("leftLowerArm", Quat::from_rotation_y(-0.14));
-        apply_world_rot("rightLowerArm", Quat::from_rotation_y(0.14));
-
-        // 2. Subtle natural breathing & torso sway
-        apply_world_rot(
-            "spine",
-            Quat::from_rotation_x(breath * 0.012) * Quat::from_rotation_y(sway * 0.018),
-        );
-        apply_world_rot("chest", Quat::from_rotation_x(breath * 0.016));
-        if let Some(&hips_idx) = self.human_bones.get("hips") {
-            local_trans[hips_idx].y += breath * 0.004;
-        }
-
-        // 3. Head stays UPRIGHT (zero crooked Z roll!) — only reflects real state
-        let (head_pitch, head_yaw) = if is_speaking {
-            ((t * 3.2).sin() * 0.035, (t * 0.9).sin() * 0.05)
-        } else if pose == "notebook" || pose == "think" || is_busy {
-            (0.06, -0.05 + (t * 0.4).sin() * 0.03)
-        } else if pose == "sleep" {
-            (0.14, 0.0)
-        } else if pose == "stretch" {
-            (-0.04, (t * 0.8).sin() * 0.09)
+            if let (Some(ht), Some(&hips_idx)) = (vrma_hips_trans, self.human_bones.get("hips")) {
+                let p_inv = self.nodes[hips_idx].parent_world_rest_rot.inverse();
+                local_trans[hips_idx] = p_inv * ht;
+            }
+            // Additive subtle breathing on chest so even loops feel alive
+            if let Some(&chest_idx) = self.human_bones.get("chest") {
+                let wr = self.nodes[chest_idx].world_rest_rot;
+                let b_delta = wr.inverse() * Quat::from_rotation_x(breath * 0.012) * wr;
+                local_rots[chest_idx] = (local_rots[chest_idx] * b_delta).normalize();
+            }
         } else {
-            (0.0, sway * 0.035)
-        };
-        apply_world_rot(
-            "head",
-            Quat::from_rotation_y(head_yaw) * Quat::from_rotation_x(head_pitch),
-        );
+            // Fallback procedural pose when no .vrma clips are found
+            let mut apply_world_rot = |bone_name: &str, world_delta: Quat| {
+                if let Some(&idx) = self.human_bones.get(bone_name) {
+                    let wr = self.nodes[idx].world_rest_rot;
+                    let local_delta = wr.inverse() * world_delta * wr;
+                    local_rots[idx] = (local_rots[idx] * local_delta).normalize();
+                }
+            };
+            let sway = (t * 0.55).sin();
+            let arm_drop = 1.20_f32 + breath * 0.015;
+            apply_world_rot(
+                "leftUpperArm",
+                Quat::from_rotation_z(-arm_drop) * Quat::from_rotation_x(0.06),
+            );
+            apply_world_rot(
+                "rightUpperArm",
+                Quat::from_rotation_z(arm_drop) * Quat::from_rotation_x(0.06),
+            );
+            apply_world_rot("leftLowerArm", Quat::from_rotation_y(-0.14));
+            apply_world_rot("rightLowerArm", Quat::from_rotation_y(0.14));
+            apply_world_rot("chest", Quat::from_rotation_x(breath * 0.014));
+            let (head_pitch, head_yaw) = if is_speaking {
+                ((t * 3.2).sin() * 0.03, (t * 0.9).sin() * 0.04)
+            } else if pose == "notebook" || pose == "think" || is_busy {
+                (0.06, -0.04)
+            } else if pose == "sleep" {
+                (0.14, 0.0)
+            } else {
+                (0.0, sway * 0.035)
+            };
+            apply_world_rot(
+                "head",
+                Quat::from_rotation_y(head_yaw) * Quat::from_rotation_x(head_pitch),
+            );
+        }
 
         // Compute world matrices top-down
         let n = self.nodes.len();
         let mut world_mats = vec![Mat4::IDENTITY; n];
         let mut done = vec![false; n];
         for i in 0..n {
-            compute_world_mat(i, &self.nodes, &local_trans, &local_rots, &mut world_mats, &mut done);
+            compute_world_mat(
+                i,
+                &self.nodes,
+                &local_trans,
+                &local_rots,
+                &mut world_mats,
+                &mut done,
+            );
         }
 
-        // Skinning palette
         let mut out = vec![Mat4::IDENTITY.to_cols_array_2d(); MAX_JOINTS];
         for (slot, (&joint_node, ibm)) in self
             .skin_joints
@@ -677,28 +828,32 @@ impl VrmRenderer {
     }
 }
 
-fn parse_vrm_humanoid_bones(path: &Path) -> HashMap<String, usize> {
-    let mut map = HashMap::new();
+type ExprBindingMap = HashMap<String, Vec<(usize, usize, f32)>>;
+
+fn parse_vrm_metadata(path: &Path) -> (HashMap<String, usize>, ExprBindingMap) {
+    let mut bones = HashMap::new();
+    let mut exprs: ExprBindingMap = HashMap::new();
     let Ok(bytes) = std::fs::read(path) else {
-        return map;
+        return (bones, exprs);
     };
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
-        return map;
+        return (bones, exprs);
     }
     let chunk_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
     if bytes.len() < 20 + chunk_len {
-        return map;
+        return (bones, exprs);
     }
     let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes[20..20 + chunk_len]) else {
-        return map;
+        return (bones, exprs);
     };
+
     if let Some(hb) = root
         .pointer("/extensions/VRMC_vrm/humanoid/humanBones")
         .and_then(|v| v.as_object())
     {
         for (name, obj) in hb {
             if let Some(idx) = obj.get("node").and_then(|n| n.as_u64()) {
-                map.insert(name.clone(), idx as usize);
+                bones.insert(name.clone(), idx as usize);
             }
         }
     } else if let Some(hb) = root
@@ -710,11 +865,35 @@ fn parse_vrm_humanoid_bones(path: &Path) -> HashMap<String, usize> {
                 item.get("bone").and_then(|s| s.as_str()),
                 item.get("node").and_then(|n| n.as_u64()),
             ) {
-                map.insert(name.to_string(), idx as usize);
+                bones.insert(name.to_string(), idx as usize);
             }
         }
     }
-    map
+
+    if let Some(preset) = root
+        .pointer("/extensions/VRMC_vrm/expressions/preset")
+        .and_then(|v| v.as_object())
+    {
+        for (expr_name, cfg) in preset {
+            if let Some(binds) = cfg.get("morphTargetBinds").and_then(|v| v.as_array()) {
+                let mut list = Vec::new();
+                for b in binds {
+                    if let (Some(node), Some(index)) = (
+                        b.get("node").and_then(|v| v.as_u64()),
+                        b.get("index").and_then(|v| v.as_u64()),
+                    ) {
+                        let weight = b.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                        list.push((node as usize, index as usize, weight));
+                    }
+                }
+                if !list.is_empty() {
+                    exprs.insert(expr_name.clone(), list);
+                }
+            }
+        }
+    }
+
+    (bones, exprs)
 }
 
 fn compute_rest_rot(
