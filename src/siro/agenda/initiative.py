@@ -13,6 +13,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, time, timedelta
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -24,13 +25,16 @@ MODEL_FLAG = "SIRO_INITIATIVE_MODEL"
 KIND = "initiative"
 STATE_FILE = "initiative.json"
 PRIORITY = 50
-OWNER_SILENT = timedelta(minutes=45)  # never cut into a conversation that just happened
-BETWEEN_THOUGHTS = timedelta(minutes=90)
-EAGER_BETWEEN_THOUGHTS = timedelta(minutes=40)  # when she misses him a lot
+# Throttles that never depend on whether he answered (owner, 2026-12-17: "if I do not answer
+# you stay silent forever, so you are never proactive"). Tune them here.
+OWNER_SILENT = timedelta(minutes=10)  # never cut into a conversation that just happened
+BETWEEN_THOUGHTS = timedelta(minutes=30)  # how often she may stop to think about speaking
+EAGER_BETWEEN_THOUGHTS = timedelta(minutes=20)  # when she misses him a lot
+MIN_GAP_BETWEEN_LINES = timedelta(minutes=25)  # at least this long between two spoken lines
+SIMILAR_RATIO = 0.8  # a new line this close to a recent one counts as a repeat
+RECENT_FOR_REPEATS = 10
 MISS_AT = 70.0
-MAX_UNANSWERED = 3
 EXPIRES = timedelta(minutes=30)  # a thought is about this moment; stale ones are dropped
-REPLY_WINDOW = timedelta(minutes=15)
 LONG_SILENCE = timedelta(hours=6)
 KEEP_HISTORY = 20
 MAX_LINE = 90
@@ -125,6 +129,7 @@ class Initiative:
     # ---- thinking ---------------------------------------------------------------------
 
     def unanswered_streak(self) -> int:
+        """Informational only (shown to the model); it never blocks speaking."""
         streak = 0
         for entry in reversed(self.state().get("history", [])):
             if entry.get("replied"):
@@ -143,13 +148,11 @@ class Initiative:
             return None
         state = self.state()
         thought_at = state.get("thought_at")
-        streak = self.unanswered_streak()
-        if not force and streak >= MAX_UNANSWERED:
-            return None  # three in a row with no answer: wait for him to speak first
-        # Missing him a lot shortens the wait; unanswered lines stretch it (x2 each).
-        base = EAGER_BETWEEN_THOUGHTS if miss >= MISS_AT else BETWEEN_THOUGHTS
-        between = min(base * (2 ** max(0, streak - 1)), timedelta(hours=6))
+        # Fixed spacing only: whether he answered her last line does not matter.
+        between = EAGER_BETWEEN_THOUGHTS if miss >= MISS_AT else BETWEEN_THOUGHTS
         if not force and thought_at and now - datetime.fromisoformat(str(thought_at)) < between:
+            return None
+        if not force and self.since_last_line(now) < MIN_GAP_BETWEEN_LINES:
             return None
         last = await self._last_chat()
         if not force and last is not None and now - last < OWNER_SILENT:
@@ -162,7 +165,7 @@ class Initiative:
             log.info("initiative: chose silence")
             return None
         line, why = thought
-        if any(h.get("line") == line for h in state["history"]):
+        if self.is_repeat(line, state["history"]):
             log.info("initiative: dropped a repeated line")
             return None
         item = new_item(
@@ -178,6 +181,31 @@ class Initiative:
         item["expires_at"] = (now + EXPIRES).isoformat()
         log.info("initiative: wants to speak")
         return item
+
+    def since_last_line(self, now: datetime) -> timedelta:
+        """Time since she last spoke on her own (a very long time when she never has)."""
+        history = self.state().get("history", [])
+        if not history:
+            return timedelta(days=365)
+        try:
+            return now - datetime.fromisoformat(str(history[-1]["at"]))
+        except (KeyError, ValueError):
+            return timedelta(days=365)
+
+    @staticmethod
+    def is_repeat(line: str, history: Sequence[Mapping[str, Any]]) -> bool:
+        """The same or almost the same words as one of her recent lines."""
+        def norm(text: str) -> str:
+            return "".join(ch for ch in text if ch.isalnum())
+
+        mine = norm(line)
+        for entry in list(history)[-RECENT_FOR_REPEATS:]:
+            old = norm(str(entry.get("line", "")))
+            if not old or not mine:
+                continue
+            if mine == old or SequenceMatcher(None, mine, old).ratio() >= SIMILAR_RATIO:
+                return True
+        return False
 
     async def prompt(self, now: datetime, last: datetime | None) -> str:
         local = now.astimezone(self._zone)
@@ -202,11 +230,12 @@ class Initiative:
                 ]
         said = self.state()["history"][-5:]
         if said:
-            lines.append("你之前主動說過（不要重複；他沒回的那類少說）：")
+            lines.append("你之前主動說過（不要重複同樣的話或同樣的主題；他沒回只代表他忙，不代表你不能說）：")
             lines += [
                 f"- {h.get('line')}（{'他有回' if h.get('replied') else '他沒回'}）" for h in said
             ]
         lines += [
+            "只有真的有新東西才說：剛做完的事、剛發現的事、具體的關心、想問他的一件事；沒有新東西就輸出 speak=false。",
             "好的主動：接續他沒做完的事、關心一個具體的狀況、分享一個和他有關的小發現、早上或很晚時簡短招呼。",
             "不要：客套問候、問「需要幫忙嗎」、編造你沒做過的事或沒看到的事、提系統內部細節、拿電腦維護的技術筆記當話題。",
             "叫他的名字照工作區的設定。一到兩句繁體中文口語，不超過六十字，不要表情符號。",
@@ -239,10 +268,7 @@ class Initiative:
             changed = "resumed"
         if state["history"]:
             latest = state["history"][-1]
-            if (
-                not latest.get("replied")
-                and now - datetime.fromisoformat(str(latest["at"])) <= REPLY_WINDOW
-            ):
-                latest["replied"] = True
+            # Any later message from him counts as an answer (information for the prompt only).
+            latest["replied"] = True
         self._save(state)
         return changed

@@ -147,3 +147,74 @@ def test_unanswered_streak_counts_trailing_unreplied(tmp_path):
 
     thinker = Thinker([{"replied": True}, {"replied": False}, {"replied": False}])
     assert thinker.unanswered_streak() == 2
+
+
+@pytest.mark.asyncio
+async def test_unanswered_lines_no_longer_block_speaking(tmp_path: Path) -> None:
+    lines = iter(
+        [
+            "我把儀表板整理好了。",
+            "你昨天提的那個輸入法問題有進展嗎？",
+            "外面好像在下雨，記得帶傘。",
+            "剛才發現一首你可能會喜歡的歌。",
+            "今晚想早點休息還是再忙一下？",
+        ]
+    )
+
+    class Varied(Brain):
+        async def ask(self, prompt: str) -> str | None:
+            self.prompts.append(prompt)
+            return json.dumps({"speak": True, "line": next(lines), "why": "有新東西"})
+
+    brain = Varied()
+    agenda, thinker, said = make(tmp_path, brain)
+    when = NOW
+    for _ in range(5):  # five lines in a row, he never answers
+        await agenda.tick(when)
+        when += timedelta(minutes=60)
+    assert len(said) == 5
+    assert thinker.unanswered_streak() == 5
+    assert not hasattr(initiative, "MAX_UNANSWERED")
+
+
+@pytest.mark.asyncio
+async def test_gap_between_lines_is_fixed_and_ignores_replies(tmp_path: Path) -> None:
+    lines = iter(["剛把備份整理完了。", "窗外的雨停了，空氣應該很清爽。"])
+
+    class Varied(Brain):
+        async def ask(self, prompt: str) -> str | None:
+            self.prompts.append(prompt)
+            return json.dumps({"speak": True, "line": next(lines), "why": "x"})
+
+    agenda, thinker, said = make(tmp_path, Varied())
+    await agenda.tick(NOW)
+    assert len(said) == 1
+    too_soon = initiative.MIN_GAP_BETWEEN_LINES - timedelta(minutes=1)
+    assert thinker.since_last_line(NOW + too_soon) < initiative.MIN_GAP_BETWEEN_LINES
+    assert await thinker.consider(NOW + too_soon) is None
+    later = NOW + initiative.MIN_GAP_BETWEEN_LINES + initiative.BETWEEN_THOUGHTS
+    assert await thinker.consider(later) is not None
+
+
+@pytest.mark.asyncio
+async def test_quiet_hours_stay_silent_even_with_old_unanswered_lines(tmp_path: Path) -> None:
+    brain = Brain()
+    night, _, said = make(tmp_path, brain)
+    await night.tick(datetime(2026, 11, 20, 18, 30, tzinfo=UTC))  # 02:30 in Taipei
+    assert said == [] and brain.prompts == []
+
+
+def test_repeats_and_near_repeats_are_dropped() -> None:
+    history = [{"line": "下午了，起來喝口水吧。"}]
+    assert initiative.Initiative.is_repeat("下午了，起來喝口水吧！", history)
+    assert initiative.Initiative.is_repeat("下午了 起來喝口水吧", history)
+    assert not initiative.Initiative.is_repeat("剛才我把儀表板整理好了。", history)
+    assert not initiative.Initiative.is_repeat("嗨", [])
+
+
+@pytest.mark.asyncio
+async def test_owner_not_interrupted_while_he_just_spoke(tmp_path: Path) -> None:
+    brain = Brain()
+    agenda, _, said = make(tmp_path, brain, silent_for=timedelta(minutes=3))
+    await agenda.tick(NOW)
+    assert said == [] and brain.prompts == []
