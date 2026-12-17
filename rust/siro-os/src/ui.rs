@@ -714,6 +714,9 @@ impl eframe::App for SiroOsApp {
         } else if self.audio.is_vad_speaking() {
             status.push(("● 正在聽你說話…".to_string(), ACCENT_EMERALD));
         }
+        if snap.is_streaming && snap.streaming_reply.is_empty() {
+            status.push(("SIRO 正在想…".to_string(), ACCENT_CYAN));
+        }
         if let Some(err) = &snap.gateway_error {
             status.push((format!("⚠ {err}"), ACCENT_ROSE));
         }

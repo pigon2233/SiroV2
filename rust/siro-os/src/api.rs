@@ -172,6 +172,8 @@ pub struct ShellState {
     pub chat: VecDeque<ChatMessage>,
     pub streaming_reply: String,
     pub is_streaming: bool,
+    /// Counts sent turns, so a finished older request cannot end a newer one.
+    pub turn_seq: u64,
     pub voice_enabled: bool,
     pub auto_stt_enabled: bool,
     pub microphone_allowed: bool,
@@ -207,6 +209,7 @@ impl Default for ShellState {
             chat: VecDeque::new(),
             streaming_reply: String::new(),
             is_streaming: false,
+            turn_seq: 0,
             voice_enabled: true,
             auto_stt_enabled: true,
             microphone_allowed: true,
@@ -487,6 +490,11 @@ async fn transcribe_and_send(
                         s.bump();
                     }
                     if !heard.is_empty() {
+                        // A second sentence caught while the first was being transcribed must
+                        // not cancel the reply already under way.
+                        while state.lock().unwrap().is_streaming {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
                         send_chat_turn(
                             client,
                             base_url,
@@ -884,7 +892,12 @@ async fn run_backend(
     while let Some(cmd) = rx.recv().await {
         match cmd {
             UiCommand::SendChat(text) => {
-                send_chat_turn(&client, &base_url, &token_holder, &state, &ctx, text, "text").await;
+                // In its own task: the buttons and the next message must work during a reply.
+                let (c, b, th) = (client.clone(), base_url.clone(), Arc::clone(&token_holder));
+                let (st, cx) = (Arc::clone(&state), ctx.clone());
+                tokio::spawn(async move {
+                    send_chat_turn(&c, &b, &th, &st, &cx, text, "text").await;
+                });
             }
             UiCommand::AnswerQuestion { id, action, text } => {
                 let _ = client
@@ -1070,6 +1083,22 @@ async fn run_backend(
     }
 }
 
+/// The gateway answers `/turns` only once the whole reply is done (its own limit is 900 s).
+const TURN_TIMEOUT: Duration = Duration::from_secs(960);
+
+/// Ends turn `seq` after its request returned, unless a newer turn has replaced it.
+fn finish_turn(s: &mut ShellState, seq: u64, failure: Option<String>) {
+    if s.turn_seq != seq {
+        return;
+    }
+    // Also covers overheard speech, which the gateway starts but never ends with an event.
+    s.is_streaming = false;
+    if let Some(reason) = failure {
+        s.stt_status = format!("這句沒有完成（{reason}），請再說一次");
+    }
+    s.bump();
+}
+
 async fn send_chat_turn(
     client: &reqwest::Client,
     base_url: &str,
@@ -1079,8 +1108,9 @@ async fn send_chat_turn(
     text: String,
     input_mode: &str,
 ) {
-    {
+    let seq = {
         let mut s = state.lock().unwrap();
+        s.turn_seq += 1;
         s.chat.push_back(ChatMessage {
             role: "user".to_string(),
             text: text.clone(),
@@ -1093,7 +1123,8 @@ async fn send_chat_turn(
         s.stt_status.clear();
         s.is_streaming = true;
         s.bump();
-    }
+        s.turn_seq
+    };
     ctx.request_repaint();
     let mut failure: Option<String> = None;
     for attempt in 0..2 {
@@ -1108,6 +1139,7 @@ async fn send_chat_turn(
             .post(format!(
                 "{base_url}/v1/conversations/{CONVERSATION_SESSION_ID}/turns"
             ))
+            .timeout(TURN_TIMEOUT)
             .header("Origin", base_url)
             .bearer_auth(&token)
             .json(&TurnPayload {
@@ -1135,15 +1167,8 @@ async fn send_chat_turn(
             }
         }
     }
-    // Without this the shell would wait for a reply forever and keep the mic paused.
-    if let Some(reason) = failure {
-        let mut s = state.lock().unwrap();
-        s.is_streaming = false;
-        s.stt_status = format!("這句沒有送出（{reason}），請再說一次");
-        s.bump();
-        drop(s);
-        ctx.request_repaint();
-    }
+    finish_turn(&mut state.lock().unwrap(), seq, failure);
+    ctx.request_repaint();
 }
 
 enum WsAction {
@@ -1186,11 +1211,17 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> W
             WsAction::None
         }
         "assistant_terminal" => {
-            s.is_streaming = false;
             let term_state = val
                 .get("state")
                 .and_then(|v| v.as_str())
                 .unwrap_or("completed");
+            if term_state == "cancelled"
+                && val.get("error").and_then(|v| v.as_str()) == Some("superseded")
+            {
+                // The owner's next message replaced this reply; that newer turn is now running.
+                return WsAction::StopTts;
+            }
+            s.is_streaming = false;
             if term_state != "completed" {
                 let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("");
                 let note = if term_state == "cancelled" {
@@ -1284,6 +1315,30 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn superseded_reply_keeps_waiting_for_the_newer_turn() {
+        let state = Arc::new(Mutex::new(ShellState::default()));
+        state.lock().unwrap().turn_seq = 2;
+        handle_ws_event(&state, &serde_json::json!({"type": "turn_started"}));
+        let old = serde_json::json!({
+            "type": "assistant_terminal", "state": "cancelled", "error": "superseded"
+        });
+        handle_ws_event(&state, &old);
+        finish_turn(&mut state.lock().unwrap(), 1, Some("timeout".into()));
+        let s = state.lock().unwrap();
+        assert!(s.is_streaming && s.chat.is_empty() && s.stt_status.is_empty());
+    }
+
+    #[test]
+    fn overheard_speech_without_a_reply_event_frees_the_mic() {
+        let state = Arc::new(Mutex::new(ShellState::default()));
+        state.lock().unwrap().turn_seq = 1;
+        handle_ws_event(&state, &serde_json::json!({"type": "turn_started"}));
+        finish_turn(&mut state.lock().unwrap(), 1, None);
+        assert!(!state.lock().unwrap().is_streaming);
+    }
+
 
     #[test]
     fn session_token_triggers_refresh_before_300s_expiry() {
