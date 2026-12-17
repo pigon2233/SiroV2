@@ -125,6 +125,28 @@ pub struct VrmRenderer {
     last_frame_time: f32,
 }
 
+/// Vertical extent that must stay visible: soles (with toes toward the camera) to raised hands.
+const BODY_BOTTOM_M: f32 = -0.06;
+const BODY_TOP_M: f32 = 1.84;
+/// Half of the width SIRO needs, gesturing arms included.
+const BODY_HALF_WIDTH_M: f32 = 0.48;
+
+/// Visible height (m) and camera centre that keep the whole body between the top and bottom
+/// UI bands, given as fractions of the view height.
+fn stage_frame(aspect: f32, top_inset: f32, bottom_inset: f32) -> (f32, f32) {
+    let usable = (1.0 - top_inset - bottom_inset).max(0.3);
+    let visible_height = ((BODY_TOP_M - BODY_BOTTOM_M) / usable).max(1.15 / aspect.max(0.35));
+    let center_y = BODY_BOTTOM_M + visible_height * (0.5 - bottom_inset);
+    (visible_height, center_y)
+}
+
+/// Half of the body's on-screen width, in the same units as `screen`.
+pub fn body_half_width(screen: egui::Vec2, top_px: f32, bottom_px: f32) -> f32 {
+    let h = screen.y.max(1.0);
+    let (visible_height, _) = stage_frame(screen.x / h, top_px / h, bottom_px / h);
+    BODY_HALF_WIDTH_M / visible_height * h
+}
+
 impl VrmRenderer {
     pub fn load(
         path: &Path,
@@ -696,6 +718,8 @@ impl VrmRenderer {
         is_speaking: bool,
         is_busy: bool,
         mouth_level: f32,
+        top_inset: f32,
+        bottom_inset: f32,
     ) -> egui::TextureId {
         let w = width.clamp(320, 2560);
         let h = height.clamp(240, 1440);
@@ -762,8 +786,7 @@ impl VrmRenderer {
         let aspect = w as f32 / h as f32;
         let fov_rad = 24.0_f32.to_radians();
         let half_tan = (fov_rad * 0.5).tan();
-        let visible_height = (2.18_f32).max(1.15 / aspect.max(0.35));
-        let center_y = 0.86_f32;
+        let (visible_height, center_y) = stage_frame(aspect, top_inset, bottom_inset);
         let dist = (visible_height * 0.5) / half_tan + 0.18;
         let cam_pos = Vec3::new(0.0, center_y, dist);
         let target = Vec3::new(0.0, center_y, 0.0);

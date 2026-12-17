@@ -118,7 +118,9 @@ fn main() -> eframe::Result {
                 audio.clone(),
                 cc.egui_ctx.clone(),
             );
-            Ok(Box::new(SiroOsApp::new(state, tx, audio, loaded_vrm, vrm_err)))
+            Ok(Box::new(SiroOsApp::new(
+                state, tx, audio, loaded_vrm, vrm_err, motions_dir,
+            )))
         }),
     )
 }

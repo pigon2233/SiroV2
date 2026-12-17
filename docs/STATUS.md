@@ -1,5 +1,12 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-17 — siro-os 版面與說話手勢（分支 fix/siro-os-regressions；LOCAL_ONLY / NOT PUSHED；尚未部署）
+
+- **版面**：底部改為單列細條（≤ 44 px，可按「收起」）；字幕、狀態與對話紀錄移到左下欄，投影卡片疊在其上，questions 與動作選單在右側，欄寬避開角色身體。鏡頭依上下列高度計算，腳底保持在輸入列之上。
+- **動作**：HUD 顯示 clip 數；找不到 motions 目錄或 0 clip 時一律顯示警告。說話手勢原本只看文字串流，而語音在串流結束後才播放，所以播語音時沒有手勢；改為播放語音也算說話中。
+- **驗證**：無頭 sway＋假 gateway 截圖 720p／900p／1080p 全身未被遮擋，37 clips；未在 siro 實機驗證。
+- **注意**：`models/vrm-renderer/motions` 不在 git，部署時由上一版複製。
+
 ## 2026-12-17 — v0.1.30 實機回報後的修正（v0.1.31-laptop；分支 fix/siro-os-stt-ime；LOCAL_ONLY / NOT PUSHED）
 
 - **不回覆**：`TaskStore._connect()` 的連線只 commit 不 close，等垃圾回收才釋放，檔案開啟數可破 1024（實測 1195），gateway 拒絕新連線。改為用完即關。shell 送出失敗時也不再卡在「回覆中」，會顯示原因並恢復收音。

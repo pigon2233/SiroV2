@@ -21,12 +21,27 @@ const ACCENT_ROSE: Color32 = Color32::from_rgb(244, 63, 94);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 242, 250);
 const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 
+/// Distance of the command strip from the bottom edge, and its maximum height.
+const STRIP_MARGIN: f32 = 8.0;
+const STRIP_HEIGHT: f32 = 44.0;
+/// Bottom / top bands covered by the command strip and the top bar; SIRO stands between them.
+const STAGE_BOTTOM_INSET: f32 = STRIP_MARGIN + STRIP_HEIGHT + 8.0;
+const STAGE_TOP_INSET: f32 = 50.0;
+const SIDE_MARGIN: f32 = 14.0;
+
+/// Width of the free column on each side of SIRO's body.
+fn side_column_width(screen: Vec2) -> f32 {
+    let body_half = crate::vrm::body_half_width(screen, STAGE_TOP_INSET, STAGE_BOTTOM_INSET);
+    (screen.x * 0.5 - body_half - SIDE_MARGIN * 2.0).clamp(180.0, 420.0)
+}
+
 pub struct SiroOsApp {
     state: Arc<Mutex<ShellState>>,
     tx: mpsc::UnboundedSender<UiCommand>,
     audio: NativeAudio,
     vrm: Option<VrmRenderer>,
     vrm_error: Option<String>,
+    motions_warning: Option<String>,
     started_at: Instant,
     input: String,
     question_draft: String,
@@ -37,6 +52,7 @@ pub struct SiroOsApp {
     show_chat_history: bool,
     show_companion_core: bool,
     show_gesture_menu: bool,
+    strip_collapsed: bool,
     last_pointer_pos: Option<Pos2>,
     last_user_activity_at: f32,
 }
@@ -81,6 +97,14 @@ fn save_snoozes(map: &HashMap<String, u64>) {
     }
 }
 
+fn motions_warning(dir: Option<&std::path::Path>, clips: usize) -> Option<String> {
+    match dir {
+        None => Some("⚠ 找不到 motions 目錄，SIRO 不會有動作".to_string()),
+        Some(d) if clips == 0 => Some(format!("⚠ 動作包是空的（0 clips）：{}", d.display())),
+        Some(_) => None,
+    }
+}
+
 impl SiroOsApp {
     pub fn new(
         state: Arc<Mutex<ShellState>>,
@@ -88,13 +112,18 @@ impl SiroOsApp {
         audio: NativeAudio,
         vrm: Option<VrmRenderer>,
         vrm_error: Option<String>,
+        motions_dir: Option<PathBuf>,
     ) -> Self {
+        let motions_warning = vrm
+            .as_ref()
+            .and_then(|v| motions_warning(motions_dir.as_deref(), v.loaded_clip_count()));
         Self {
             state,
             tx,
             audio,
             vrm,
             vrm_error,
+            motions_warning,
             started_at: Instant::now(),
             input: String::new(),
             question_draft: String::new(),
@@ -105,6 +134,7 @@ impl SiroOsApp {
             show_chat_history: false,
             show_companion_core: false,
             show_gesture_menu: false,
+            strip_collapsed: false,
             last_pointer_pos: None,
             last_user_activity_at: 0.0,
         }
@@ -128,6 +158,9 @@ impl eframe::App for SiroOsApp {
             cue
         };
         let snap = self.cached_state.clone();
+        let audio_playing = self.audio.is_playing();
+        // The voice only starts after the text stream has ended, so both count as speaking.
+        let is_speaking = audio_playing || (snap.is_streaming && !snap.streaming_reply.is_empty());
         let elapsed = self.started_at.elapsed().as_secs_f32();
         if let Some(vrm) = self.vrm.as_mut() {
             vrm.set_emotion(&snap.emotion_name, snap.emotion_intensity);
@@ -145,14 +178,14 @@ impl eframe::App for SiroOsApp {
         let had_input = ctx.input(|i| {
             !i.events.is_empty() || i.pointer.any_click() || i.pointer.delta().length_sq() > 0.5
         });
-        if had_input || snap.is_streaming || self.audio.is_playing() || self.audio.is_vad_speaking()
+        if had_input || snap.is_streaming || audio_playing || self.audio.is_vad_speaking()
         {
             self.last_user_activity_at = elapsed;
         }
         let user_awake = (elapsed - self.last_user_activity_at) <= 180.0
             || snap.is_streaming
             || snap.brain.busy
-            || self.audio.is_playing();
+            || audio_playing;
         let effective_pose = if snap.avatar.pose == "sleep" && user_awake {
             "idle"
         } else {
@@ -167,7 +200,7 @@ impl eframe::App for SiroOsApp {
         let text_focused = ctx.wants_keyboard_input();
         let active_motion = snap.is_streaming
             || snap.brain.busy
-            || self.audio.is_playing()
+            || audio_playing
             || cursor_active
             || text_focused
             || had_input
@@ -231,9 +264,11 @@ impl eframe::App for SiroOsApp {
                             px_h,
                             elapsed,
                             effective_pose,
-                            snap.is_streaming,
+                            is_speaking,
                             snap.brain.busy,
                             mouth_level,
+                            STAGE_TOP_INSET / rect.height().max(1.0),
+                            STAGE_BOTTOM_INSET / rect.height().max(1.0),
                         );
                         ui.painter().image(
                             tex_id,
@@ -409,6 +444,17 @@ impl eframe::App for SiroOsApp {
                             };
                             ui.label(RichText::new("S.I.R.O // STATUS").color(ACCENT_CYAN).strong().size(11.5));
                             ui.label(RichText::new(act_line).color(TEXT_PRIMARY).size(12.5));
+                            if let Some(vrm) = &self.vrm {
+                                ui.label(
+                                    RichText::new(format!("動作包 {} clips", vrm.loaded_clip_count()))
+                                        .color(if self.motions_warning.is_some() {
+                                            ACCENT_ROSE
+                                        } else {
+                                            TEXT_MUTED
+                                        })
+                                        .size(10.8),
+                                );
+                            }
                             ui.separator();
 
                             // Main + 3 background workers
@@ -564,158 +610,184 @@ impl eframe::App for SiroOsApp {
                 });
         }
 
-        // ---- 5. FLOATING BOTTOM SPATIAL SUBTITLE & VOICE/COMMAND BAR -------------------
+        // ---- 5. BOTTOM COMMAND STRIP + LEFT SUBTITLE COLUMN (both clear of SIRO's body) ----
+        let screen = ctx.screen_rect().size();
+        let column_w = side_column_width(screen);
+        let above_strip = -(STAGE_BOTTOM_INSET + 4.0);
         egui::Area::new(egui::Id::new("siro_bottom_voice_bar"))
-            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -STRIP_MARGIN))
             .show(ctx, |ui| {
-                let bar_w = (ctx.screen_rect().width() * 0.56).clamp(480.0, 780.0);
-                ui.vertical_centered(|ui| {
-                    // egui numbers widgets in order, so anything optional above the command row
-                    // lives in an always-present container. Otherwise each appearing status line
-                    // renames the input and buttons: focus drops, IME composition aborts mid-word
-                    // and clicks are swallowed.
-                    ui.vertical_centered(|ui| {
-                        // Optional expandable recent chat history
-                        if self.show_chat_history && !snap.chat.is_empty() {
-                            Frame::new()
-                                .fill(GLASS_BG)
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::same(10))
-                                .stroke(Stroke::new(1.0_f32, BORDER_GLOW))
-                                .show(ui, |ui| {
-                                    ui.set_width(bar_w);
-                                    egui::ScrollArea::vertical()
-                                        .max_height(210.0)
-                                        .stick_to_bottom(true)
-                                        .show(ui, |ui| {
-                                            for msg in snap.chat.iter().rev().take(16).rev() {
-                                                let who = if msg.role == "user" { "庫洛米" } else { "SIRO" };
-                                                let c = if msg.role == "user" { ACCENT_AMBER } else { ACCENT_CYAN };
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.label(RichText::new(format!("{who}：")).color(c).strong().size(12.5));
-                                                    ui.label(RichText::new(&msg.text).color(TEXT_PRIMARY).size(12.5));
-                                                });
-                                            }
-                                        });
-                                });
-                            ui.add_space(6.0);
-                        }
+                if self.strip_collapsed {
+                    if ui.button("展開輸入列").clicked() {
+                        self.strip_collapsed = false;
+                    }
+                    return;
+                }
+                let bar_w = (screen.x * 0.56).clamp(480.0, 780.0);
+                // Keep this row's widgets fixed: an optional widget here would rename the input,
+                // dropping focus and aborting IME composition. Status lines go in the column.
+                Frame::new()
+                    .fill(GLASS_BG)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .stroke(Stroke::new(1.0_f32, BORDER_GLOW))
+                    .show(ui, |ui| {
+                        ui.set_width(bar_w);
+                        ui.horizontal(|ui| {
+                            let auto_lbl = if !snap.auto_stt_enabled {
+                                "🎙 手動"
+                            } else if self.audio.is_vad_speaking() {
+                                "🎙 收音中"
+                            } else if self.audio.is_mic_hot() {
+                                "🎙 自動●"
+                            } else {
+                                "🎙 自動"
+                            };
+                            let auto_color = if snap.auto_stt_enabled && snap.microphone_allowed
+                            {
+                                ACCENT_EMERALD
+                            } else {
+                                TEXT_MUTED
+                            };
+                            if ui
+                                .button(RichText::new(auto_lbl).color(auto_color))
+                                .on_hover_text("切換免手動自動收音（VAD）")
+                                .clicked()
+                            {
+                                self.send_cmd(UiCommand::ToggleAutoStt);
+                            }
+                            let mic_lbl = if snap.is_recording { "⏹" } else { "🎤" };
+                            let mic_color = if snap.is_recording { ACCENT_ROSE } else { ACCENT_CYAN };
+                            if ui
+                                .button(RichText::new(mic_lbl).color(mic_color))
+                                .on_hover_text("手動按一下錄音／再按送出")
+                                .clicked()
+                            {
+                                self.send_cmd(UiCommand::ToggleMic);
+                            }
+                            let spk_lbl = if snap.voice_enabled { "🔊" } else { "🔇" };
+                            if ui.button(spk_lbl).clicked() {
+                                self.send_cmd(UiCommand::ToggleVoice);
+                            }
+                            if ui.button("紀錄").clicked() {
+                                self.show_chat_history = !self.show_chat_history;
+                            }
+                            if ui.button("動作").clicked() {
+                                self.show_gesture_menu = !self.show_gesture_menu;
+                            }
 
-                        // Live subtitle bubble (latest SIRO line or streaming reply)
-                        let subtitle = if !snap.streaming_reply.is_empty() {
-                            Some(snap.streaming_reply.as_str())
-                        } else {
-                            snap.chat
-                                .iter()
-                                .rev()
-                                .find(|m| m.role != "user")
-                                .map(|m| m.text.as_str())
-                        };
-                        if let Some(line) = subtitle {
-                            Frame::new()
-                                .fill(GLASS_BG)
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(egui::Margin::symmetric(14, 8))
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if snap.is_streaming { ACCENT_EMERALD } else { BORDER_GLOW },
-                                ))
-                                .show(ui, |ui| {
-                                    ui.set_max_width(bar_w);
-                                    ui.label(RichText::new(line).color(TEXT_PRIMARY).size(14.5));
-                                });
-                            ui.add_space(6.0);
-                        }
+                            if ui.button("收起").on_hover_text("收起輸入列").clicked() {
+                                self.strip_collapsed = true;
+                            }
+
+                            let edit = egui::TextEdit::singleline(&mut self.input)
+                                .id(egui::Id::new("siro_chat_input"))
+                                .hint_text("對 SIRO 說話、下系統指令，或 Enter 送出…")
+                                .desired_width((bar_w - 310.0).max(140.0));
+                            let resp = ui.add(edit);
+                            let enter =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (enter || ui.button("送出").clicked()) && !self.input.trim().is_empty() {
+                                let msg = std::mem::take(&mut self.input);
+                                self.send_cmd(UiCommand::SendChat(msg));
+                                resp.request_focus();
+                            }
+                        });
                     });
+            });
 
-                    // Spatial Command & Voice Input Pill
+        let subtitle = if !snap.streaming_reply.is_empty() {
+            Some(snap.streaming_reply.as_str())
+        } else {
+            snap.chat
+                .iter()
+                .rev()
+                .find(|m| m.role != "user")
+                .map(|m| m.text.as_str())
+        };
+        let mut status: Vec<(String, Color32)> = Vec::new();
+        if let Some(warn) = &self.motions_warning {
+            status.push((warn.clone(), ACCENT_ROSE));
+        }
+        if !snap.stt_status.is_empty() {
+            status.push((snap.stt_status.clone(), ACCENT_EMERALD));
+        } else if self.audio.is_vad_speaking() {
+            status.push(("● 正在聽你說話…".to_string(), ACCENT_EMERALD));
+        }
+        if let Some(err) = &snap.gateway_error {
+            status.push((format!("⚠ {err}"), ACCENT_ROSE));
+        }
+        let show_history = self.show_chat_history && !snap.chat.is_empty();
+        let mut column_top = above_strip;
+        if show_history || subtitle.is_some() || !status.is_empty() {
+            let column = egui::Area::new(egui::Id::new("siro_subtitle_column"))
+                .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(SIDE_MARGIN, above_strip))
+                .show(ctx, |ui| {
                     Frame::new()
                         .fill(GLASS_BG)
-                        .corner_radius(CornerRadius::same(14))
+                        .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(12, 8))
-                        .stroke(Stroke::new(1.0_f32, BORDER_GLOW))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if snap.is_streaming { ACCENT_EMERALD } else { BORDER_GLOW },
+                        ))
                         .show(ui, |ui| {
-                            ui.set_width(bar_w);
-                            ui.vertical(|ui| {
-                                if !snap.stt_status.is_empty() {
-                                    ui.label(RichText::new(&snap.stt_status).color(ACCENT_EMERALD).size(11.5));
-                                } else if self.audio.is_vad_speaking() {
-                                    ui.label(RichText::new("● 正在聽你說話…").color(ACCENT_EMERALD).size(11.5));
-                                }
-                                if let Some(err) = &snap.gateway_error {
-                                    ui.label(RichText::new(format!("⚠ {err}")).color(ACCENT_ROSE).size(11.5));
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                let auto_lbl = if !snap.auto_stt_enabled {
-                                    "🎙 手動"
-                                } else if self.audio.is_vad_speaking() {
-                                    "🎙 收音中"
-                                } else if self.audio.is_mic_hot() {
-                                    "🎙 自動●"
-                                } else {
-                                    "🎙 自動"
-                                };
-                                let auto_color = if snap.auto_stt_enabled && snap.microphone_allowed
-                                {
-                                    ACCENT_EMERALD
-                                } else {
-                                    TEXT_MUTED
-                                };
-                                if ui
-                                    .button(RichText::new(auto_lbl).color(auto_color))
-                                    .on_hover_text("切換免手動自動收音（VAD）")
-                                    .clicked()
-                                {
-                                    self.send_cmd(UiCommand::ToggleAutoStt);
-                                }
-                                let mic_lbl = if snap.is_recording { "⏹" } else { "🎤" };
-                                let mic_color = if snap.is_recording { ACCENT_ROSE } else { ACCENT_CYAN };
-                                if ui
-                                    .button(RichText::new(mic_lbl).color(mic_color))
-                                    .on_hover_text("手動按一下錄音／再按送出")
-                                    .clicked()
-                                {
-                                    self.send_cmd(UiCommand::ToggleMic);
-                                }
-                                let spk_lbl = if snap.voice_enabled { "🔊" } else { "🔇" };
-                                if ui.button(spk_lbl).clicked() {
-                                    self.send_cmd(UiCommand::ToggleVoice);
-                                }
-                                if ui.button("紀錄").clicked() {
-                                    self.show_chat_history = !self.show_chat_history;
-                                }
-                                if ui.button("動作").clicked() {
-                                    self.show_gesture_menu = !self.show_gesture_menu;
-                                }
-
-                                let edit = egui::TextEdit::singleline(&mut self.input)
-                                    .id(egui::Id::new("siro_chat_input"))
-                                    .hint_text("對 SIRO 說話、下系統指令，或 Enter 送出…")
-                                    .desired_width((bar_w - 300.0).max(140.0));
-                                let resp = ui.add(edit);
-                                let enter =
-                                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if (enter || ui.button("送出").clicked()) && !self.input.trim().is_empty() {
-                                    let msg = std::mem::take(&mut self.input);
-                                    self.send_cmd(UiCommand::SendChat(msg));
-                                    resp.request_focus();
-                                }
-                            });
+                            ui.set_width(column_w - 24.0);
+                            for (line, color) in &status {
+                                ui.label(RichText::new(line).color(*color).size(11.5));
+                            }
+                            egui::ScrollArea::vertical()
+                                .max_height(screen.y * 0.26)
+                                .min_scrolled_height(screen.y * 0.26)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    if show_history {
+                                        for msg in snap.chat.iter().rev().take(16).rev() {
+                                            let (who, c) = if msg.role == "user" {
+                                                ("庫洛米", ACCENT_AMBER)
+                                            } else {
+                                                ("SIRO", ACCENT_CYAN)
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{who}："))
+                                                        .color(c)
+                                                        .strong()
+                                                        .size(12.5),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&msg.text)
+                                                        .color(TEXT_PRIMARY)
+                                                        .size(12.5),
+                                                );
+                                            });
+                                        }
+                                        if !snap.streaming_reply.is_empty() {
+                                            ui.label(
+                                                RichText::new(&snap.streaming_reply)
+                                                    .color(TEXT_PRIMARY)
+                                                    .size(12.5),
+                                            );
+                                        }
+                                    } else if let Some(line) = subtitle {
+                                        ui.label(RichText::new(line).color(TEXT_PRIMARY).size(14.5));
+                                    }
+                                });
                         });
                 });
-            });
+            column_top = column.response.rect.top() - screen.y - 8.0;
+        }
 
         if self.show_gesture_menu
             && let Some(vrm) = self.vrm.as_mut()
         {
             egui::Window::new(format!("🎭 動作包（{} clips）", vrm.loaded_clip_count()))
-                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -90.0))
+                .anchor(egui::Align2::RIGHT_CENTER, Vec2::new(-SIDE_MARGIN, 60.0))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.set_max_width(420.0);
+                        ui.set_max_width(column_w - 24.0);
                         for &(id, label) in MENU_GESTURES {
                             if ui.button(label).clicked() {
                                 vrm.perform_gesture(id, elapsed);
@@ -743,11 +815,12 @@ impl eframe::App for SiroOsApp {
 
         if let Some(q) = pending_q {
             egui::Window::new("💬 待你回答（questions.md）")
-                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-SIDE_MARGIN, above_strip))
                 .collapsible(true)
                 .resizable(false)
-                .default_width(330.0)
+                .default_width(column_w - 14.0)
                 .show(ctx, |ui| {
+                    ui.set_max_width(column_w - 14.0);
                     ui.label(RichText::new(&q.title).color(ACCENT_AMBER).strong());
                     ui.label(RichText::new(truncate(&q.body, 220)).color(TEXT_PRIMARY).size(12.0));
                     ui.add_space(4.0);
@@ -755,7 +828,7 @@ impl eframe::App for SiroOsApp {
                         egui::TextEdit::singleline(&mut self.question_draft)
                             .id(egui::Id::new("siro_question_input"))
                             .hint_text("輸入回覆（按下送出才寫入）…")
-                            .desired_width(300.0),
+                            .desired_width(column_w - 24.0),
                     );
                     ui.horizontal(|ui| {
                         if ui.button("送出").clicked() && !self.question_draft.trim().is_empty() {
@@ -784,12 +857,15 @@ impl eframe::App for SiroOsApp {
 
         if let Some(card) = snap.projections.last().cloned() {
             egui::Window::new(format!("📌 {}", card.title))
-                .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(16.0, -16.0))
+                .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(SIDE_MARGIN, column_top))
                 .collapsible(true)
                 .resizable(false)
-                .default_width(320.0)
+                .default_width(column_w - 14.0)
                 .show(ctx, |ui| {
-                    ui.label(RichText::new(&card.body).color(TEXT_PRIMARY).size(12.5));
+                    ui.set_max_width(column_w - 14.0);
+                    egui::ScrollArea::vertical().max_height(screen.y * 0.22).show(ui, |ui| {
+                        ui.label(RichText::new(&card.body).color(TEXT_PRIMARY).size(12.5));
+                    });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&card.created_at).color(TEXT_MUTED).size(10.5));
                         if ui.small_button("關閉").clicked() {
@@ -830,5 +906,27 @@ fn truncate(s: &str, max_chars: usize) -> String {
         s.to_string()
     } else {
         format!("{}…", s.chars().take(max_chars).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn motions_warning_covers_missing_dir_and_empty_pack() {
+        assert!(motions_warning(None, 0).unwrap().contains("找不到"));
+        assert!(motions_warning(Some(Path::new("/m")), 0).unwrap().contains("0 clips"));
+        assert!(motions_warning(Some(Path::new("/m")), 37).is_none());
+    }
+
+    #[test]
+    fn side_columns_never_reach_the_body_on_laptop_screens() {
+        for (w, h) in [(1280.0, 720.0), (1440.0, 900.0), (1920.0, 1080.0), (2560.0, 1440.0)] {
+            let screen = Vec2::new(w, h);
+            let body = crate::vrm::body_half_width(screen, STAGE_TOP_INSET, STAGE_BOTTOM_INSET);
+            assert!(SIDE_MARGIN + side_column_width(screen) <= w * 0.5 - body);
+        }
     }
 }

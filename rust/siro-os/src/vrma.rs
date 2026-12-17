@@ -681,6 +681,14 @@ mod tests {
             "expected lip-sync aa morph while speaking"
         );
 
+        // Hand gestures must start while she talks and the idle clip is playing.
+        let mut talker = MotionController::load_dir(&dir);
+        for i in 0..60 {
+            talker.update(i as f32 * 0.05, "idle", true, 0.5);
+        }
+        let playing = talker.current.as_ref().unwrap().name.clone();
+        assert!(playing.starts_with("talk_"), "playing {playing}");
+
         let sleeping = ctrl.update(1.0, "sleep", false, 0.0);
         assert!((sleeping.expressions.get("blink").copied().unwrap_or(0.0) - 1.0).abs() < 1e-4);
     }
