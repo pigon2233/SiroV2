@@ -90,6 +90,12 @@ backoff=1
 while true; do
   echo "\$(date -Iseconds) starting siro-os-shell" >> "$log_file"
   "$shell_bin" >> "$log_file" 2>&1 || true
+  # Logging out ends sway first and the shell dies with it: that is not a crash.
+  sleep 1
+  if ! timeout 5 swaymsg -t get_version >/dev/null 2>&1; then
+    echo "\$(date -Iseconds) sway has ended (logout); stopping" >> "$log_file"
+    exit 0
+  fi
   now=\$(date +%s)
   if (( now - window_start > 300 )); then
     crashes=0

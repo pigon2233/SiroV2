@@ -1,5 +1,10 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-17 — 登出後下次登入變回 Electron/Chrome 畫面（v0.1.35-laptop；分支 fix/siro-os-turn-timeout；LOCAL_ONLY / NOT PUSHED）
+
+- **原因**：`start-siro-os` 的守護迴圈在 sway 結束後仍重試 siro-os-shell，連續失敗 3 次就寫入 `fallback-to-kiosk`，因此每次正常登出都會讓下次登入退回 kiosk。
+- **修正**：shell 結束後先確認 sway 還在；sway 已結束就停止，不計為當機。真正連續當機 3 次仍會退回 kiosk。隔離環境已驗證兩種情況。
+
 ## 2026-12-17 — 回覆超過 30 秒被誤判失敗（v0.1.34-laptop；分支 fix/siro-os-turn-timeout；LOCAL_ONLY / NOT PUSHED）
 
 - **原因**：`POST /turns` 要等整段回覆完成才回應，siro-os 卻只等 30 秒，逾時後誤報「沒有送出」並重新開麥；重說或排隊中的下一句隨即取代仍在進行的回覆，畫面只剩「已停止這次回覆」。日誌顯示 18:21:16.33 的回覆於 30.00 秒後被取代；當時外網剛斷線約 4 分鐘，回覆較慢。
