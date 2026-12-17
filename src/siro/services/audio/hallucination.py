@@ -1,3 +1,4 @@
+# ruff: noqa: RUF001, RUF003
 """Whisper hallucination filter shared by the local worker and the cloud recognizer.
 
 Whisper was trained on subtitled video, so silence, breath or room noise often comes back
@@ -22,8 +23,14 @@ MIN_AVG_LOGPROB = -1.0
 _CREDIT = re.compile(
     r"明[鏡镜][與与和及]?[點点]{2}|[點点]{2}[欄栏]目|不吝[點点][贊赞讚]|amara\.org"
     r"|字幕(由|by|製作|制作|提供|志[願愿]|翻[譯译]|組|组|君)|[獨独]播[劇剧][場场]"
+    r"|以下是繁[體体]中文的句子"
     r"|yoyo television|打[賞赏]支持|[訂订][閱阅][轉转][發发]",
     re.IGNORECASE,
+)
+# Song credits ("詞曲 李宗盛", "作詞：某某 作曲：某某"), again only as the entire segment.
+_SONG_CREDIT = re.compile(
+    r"((作詞|作词|填詞|填词|作曲|編曲|编曲|詞曲|词曲|詞|词|曲)"
+    r"\s*([:：]\s*\S{2,4}|李宗盛)[\s,，、。]*)+"
 )
 # Outros that are ordinary words, so they count only when they are the entire segment.
 _ACTION = (
@@ -41,7 +48,7 @@ _PUNCTUATION = re.compile(r"[\s\W_]+", re.UNICODE)
 
 
 def is_hallucinated(text: str) -> bool:
-    if _CREDIT.search(text):
+    if _CREDIT.search(text) or _SONG_CREDIT.fullmatch(text.strip()):
         return True
     bare = _PUNCTUATION.sub("", text)
     return bool(bare) and _OUTRO.fullmatch(bare) is not None

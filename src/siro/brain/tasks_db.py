@@ -7,12 +7,14 @@ session_id for `--resume` across restarts, and results) plus cron-style recurrin
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -226,12 +228,19 @@ class TaskStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """One transaction on its own connection, closed at once.
+
+        `with sqlite3.connect(...)` only commits; leaving the close to the garbage collector
+        let the gateway's polling reach the 1024 open-file limit and refuse every request.
+        """
+        with contextlib.closing(sqlite3.connect(str(self.db_path), timeout=15.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            with conn:
+                yield conn
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:

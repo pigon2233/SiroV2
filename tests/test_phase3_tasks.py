@@ -268,3 +268,19 @@ print(json.dumps(payload))
     assert "每日目標進度回報" in report
     assert "3/3 完成" in report
     assert delivered and "大目標已完成" in delivered[-1]
+
+
+def test_task_store_does_not_leak_connections(tmp_path: Path) -> None:
+    import gc
+    import os
+
+    store = TaskStore(tmp_path / "tasks.db")
+    gc.disable()  # the leak was hidden until the collector happened to run
+    try:
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(50):
+            store.list_tasks()
+            store.usage_summary()
+        assert len(os.listdir("/proc/self/fd")) <= before
+    finally:
+        gc.enable()

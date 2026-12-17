@@ -1,3 +1,4 @@
+# ruff: noqa: RUF001
 from __future__ import annotations
 
 import pytest
@@ -61,3 +62,15 @@ def test_groq_payload_keeps_only_trusted_segments() -> None:
 def test_groq_payload_without_segments_falls_back_to_text_filter() -> None:
     assert _trusted_text({"text": " 字幕由Amara.org社群提供 "}) == ""
     assert _trusted_text({"text": " 你好 "}) == "你好"
+
+
+def test_song_credits_and_prompt_echo_are_invented_but_talk_about_songs_is_not() -> None:
+    for text in (
+        "詞曲 李宗盛",
+        "詞曲李宗盛",
+        "作詞：李宗盛 作曲：李宗盛",
+        "以下是繁體中文的句子。",
+    ):
+        assert is_hallucinated(text), text
+    for text in ("我喜歡李宗盛", "幫我放李宗盛的歌", "編曲很難", "這首詞曲都很好聽"):
+        assert not is_hallucinated(text), text

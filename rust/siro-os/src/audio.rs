@@ -34,6 +34,13 @@ const VAD_END_RATIO: f32 = 1.5;
 /// How fast the speech counter drains on a soft frame, so gaps between syllables do not reset it.
 const VAD_LEAK_MS: f32 = 12.0;
 const VAD_MIN_THRESHOLD: f32 = 0.0005;
+/// Minimum normalized autocorrelation at a voice pitch for a loud frame to count as speech.
+/// Measured on the built-in mic: room noise and clipping peak at 0.57, speech averages 0.84.
+const VAD_MIN_VOICING: f32 = 0.65;
+const VAD_PITCH_LAGS: std::ops::RangeInclusive<usize> = 40..=200; // 400 Hz down to 80 Hz
+/// Share of full-scale samples that means the analog gain is wrong, not that someone is loud.
+const CLIPPED_RATIO: f32 = 0.01;
+const GAIN_REPAIR_INTERVAL: Duration = Duration::from_secs(10);
 /// The laptop's built-in analog mic clips permanently at 100% (60 dB of analog gain); at 0.2 its
 /// noise floor is about 0.002 and speech is clean. Override with `SIRO_MIC_VOLUME`.
 const BUILTIN_MIC_VOLUME: &str = "0.2";
@@ -134,6 +141,9 @@ struct UtteranceDetector {
     high_pass: Biquad,
     low_pass: Biquad,
     settle: usize,
+    /// Band-passed samples of the previous and the current frame, for pitch detection.
+    band: Vec<f32>,
+    clipped: f32,
     levels: VecDeque<f32>,
     preroll: VecDeque<Vec<u8>>,
     captured: Vec<u8>,
@@ -150,6 +160,8 @@ impl UtteranceDetector {
             high_pass: Biquad::new(300.0, true),
             low_pass: Biquad::new(3400.0, false),
             settle: VAD_SETTLE_FRAMES,
+            band: vec![0.0; VAD_FRAME_SAMPLES * 2],
+            clipped: 0.0,
             levels: VecDeque::with_capacity(VAD_FLOOR_WINDOW + 1),
             preroll: VecDeque::with_capacity(VAD_PREROLL_FRAMES + 1),
             captured: Vec::new(),
@@ -165,6 +177,7 @@ impl UtteranceDetector {
     fn reset(&mut self) {
         self.preroll.clear();
         self.captured.clear();
+        self.clipped = 0.0;
         self.speaking = false;
         self.loud_ms = 0.0;
         self.quiet_ms = 0.0;
@@ -173,13 +186,39 @@ impl UtteranceDetector {
     }
 
     fn voice_level(&mut self, frame: &[u8]) -> f32 {
+        let count = frame.len() / 2;
         let mut sum = 0.0_f32;
+        let mut full_scale = 0usize;
+        self.band.drain(..count.min(self.band.len()));
         for c in frame.chunks_exact(2) {
             let x = f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0;
+            full_scale += usize::from(x.abs() >= 0.98);
             let y = self.low_pass.step(self.high_pass.step(x));
             sum += y * y;
+            self.band.push(y);
         }
-        (sum / (frame.len() / 2).max(1) as f32).sqrt()
+        let count = count.max(1) as f32;
+        self.clipped = self.clipped * 0.97 + full_scale as f32 / count * 0.03;
+        (sum / count).sqrt()
+    }
+
+    /// Voices repeat at their pitch; hiss, clicks, fans and clipping do not.
+    fn is_voiced(&self) -> bool {
+        VAD_PITCH_LAGS.into_iter().any(|lag| {
+            let (a, b) = (&self.band[..self.band.len() - lag], &self.band[lag..]);
+            let (mut ab, mut aa, mut bb) = (0.0_f32, 0.0_f32, 0.0_f32);
+            for (x, y) in a.iter().zip(b) {
+                ab += x * y;
+                aa += x * x;
+                bb += y * y;
+            }
+            ab > VAD_MIN_VOICING * (aa * bb).sqrt() + 1e-12
+        })
+    }
+
+    /// The analog gain is too high (another login session shares and resets the same mixer).
+    fn is_clipping(&self) -> bool {
+        self.settle == 0 && self.clipped > CLIPPED_RATIO
     }
 
     fn floor(&self) -> f32 {
@@ -204,7 +243,7 @@ impl UtteranceDetector {
         let floor = self.floor();
         let start = (floor * VAD_START_RATIO).max(VAD_MIN_THRESHOLD);
         let end = (floor * VAD_END_RATIO).max(VAD_MIN_THRESHOLD * 0.65);
-        self.mic_hot = level > start;
+        self.mic_hot = level > start && self.is_voiced();
 
         if !self.speaking {
             self.preroll.push_back(frame.to_vec());
@@ -214,7 +253,7 @@ impl UtteranceDetector {
             if self.levels.len() < VAD_FLOOR_MIN_HISTORY {
                 return None;
             }
-            self.loud_ms = if level > start {
+            self.loud_ms = if self.mic_hot {
                 self.loud_ms + VAD_FRAME_MS
             } else {
                 (self.loud_ms - VAD_LEAK_MS).max(0.0)
@@ -426,6 +465,7 @@ impl NativeAudio {
                 let mut frame = vec![0u8; VAD_FRAME_BYTES];
                 let mut detector = UtteranceDetector::new();
                 let mut hold_until = Instant::now();
+                let mut gain_repaired_at = Instant::now();
 
                 while current() {
                     if stdout.read_exact(&mut frame).is_err() {
@@ -443,6 +483,14 @@ impl NativeAudio {
                     };
                     if !current() {
                         break;
+                    }
+                    if detector.is_clipping() && gain_repaired_at.elapsed() > GAIN_REPAIR_INTERVAL {
+                        gain_repaired_at = Instant::now();
+                        prepare_mic_target();
+                        detector = UtteranceDetector::new();
+                        vad_speaking_flag.store(false, Ordering::Relaxed);
+                        mic_hot_flag.store(false, Ordering::Relaxed);
+                        continue;
                     }
                     vad_speaking_flag.store(detector.speaking, Ordering::Relaxed);
                     mic_hot_flag.store(detector.mic_hot, Ordering::Relaxed);
@@ -685,6 +733,21 @@ mod tests {
         run(&mut d, 200..500, 0.02, 0.0, 0.3);
         assert!(!d.speaking);
         assert!(!d.mic_hot);
+    }
+
+    #[test]
+    fn detector_ignores_loud_unvoiced_noise_and_reports_clipping() {
+        let mut d = UtteranceDetector::new();
+        run(&mut d, 0..100, 0.004, 0.0, 0.0);
+        for burst in 0..5 {
+            let at = 100 + burst * 60;
+            assert_eq!(run(&mut d, at..at + 20, 0.05, 0.0, 0.0), 0);
+            assert!(!d.speaking);
+            assert_eq!(run(&mut d, at + 20..at + 60, 0.004, 0.0, 0.0), 0);
+        }
+        assert!(!d.is_clipping());
+        run(&mut d, 400..450, 0.5, 0.0, 0.9);
+        assert!(d.is_clipping());
     }
 
     #[test]

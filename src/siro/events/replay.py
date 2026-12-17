@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 
 from siro.contracts.events import Event, validate_event_json
 from siro.persistence.sqlite import SQLiteStore
@@ -27,7 +28,7 @@ class ReplayRunner:
 
     async def run(self, projector: ReplayProjector) -> int:
         def read() -> list[bytes]:
-            with sqlite3.connect(self._store.path) as connection:
+            with closing(sqlite3.connect(self._store.path)) as connection:
                 return [
                     str(row[0]).encode()
                     for row in connection.execute(

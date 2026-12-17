@@ -542,6 +542,8 @@ async fn run_backend(
                             {
                                 let mut s = state_clone.lock().unwrap();
                                 s.connected = true;
+                                // A reply cut off by the disconnect will never send its end event.
+                                s.is_streaming = false;
                                 s.gateway_error = None;
                                 s.bump();
                             }
@@ -983,8 +985,9 @@ async fn send_chat_turn(
     }
     ctx.request_repaint();
     let tok = token_holder.lock().unwrap().clone();
-    if let Some(token) = tok {
-        let _ = client
+    let failure = match tok {
+        None => Some("尚未連上後端".to_string()),
+        Some(token) => match client
             .post(format!(
                 "{base_url}/v1/conversations/{CONVERSATION_SESSION_ID}/turns"
             ))
@@ -995,7 +998,21 @@ async fn send_chat_turn(
                 input_mode,
             })
             .send()
-            .await;
+            .await
+        {
+            Ok(r) if r.status().is_success() => None,
+            Ok(r) => Some(format!("HTTP {}", r.status().as_u16())),
+            Err(err) => Some(err.to_string()),
+        },
+    };
+    // Without this the shell would wait for a reply forever and keep the mic paused.
+    if let Some(reason) = failure {
+        let mut s = state.lock().unwrap();
+        s.is_streaming = false;
+        s.stt_status = format!("這句沒有送出（{reason}），請再說一次");
+        s.bump();
+        drop(s);
+        ctx.request_repaint();
     }
 }
 
