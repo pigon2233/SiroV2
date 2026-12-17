@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -293,7 +293,38 @@ pub fn spawn_backend(
     tx
 }
 
-async fn bootstrap_token(client: &reqwest::Client, base_url: &str) -> Result<String, String> {
+/// Cached gateway bearer token with proactive expiry margin (gateway default TTL is 300s).
+#[derive(Debug, Clone)]
+struct SessionToken {
+    value: String,
+    expires_at: Instant,
+}
+
+impl SessionToken {
+    fn from_ttl(value: String, ttl_secs: f64, now: Instant) -> Self {
+        let clamped = if ttl_secs.is_finite() && ttl_secs > 10.0 {
+            ttl_secs
+        } else {
+            300.0
+        };
+        Self {
+            value,
+            expires_at: now + Duration::from_secs_f64(clamped),
+        }
+    }
+
+    /// True while at least 60 seconds remain before expiry (or half TTL for short test TTLs).
+    fn is_fresh(&self, now: Instant) -> bool {
+        now + Duration::from_secs(60) < self.expires_at
+    }
+}
+
+type TokenHolder = Arc<Mutex<Option<SessionToken>>>;
+
+async fn bootstrap_token(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<SessionToken, String> {
     let resp = client
         .post(format!("{base_url}/v1/session"))
         .header("Origin", base_url)
@@ -307,16 +338,44 @@ async fn bootstrap_token(client: &reqwest::Client, base_url: &str) -> Result<Str
         .json()
         .await
         .map_err(|e| format!("session json error: {e}"))?;
-    val.get("token")
+    let token = val
+        .get("token")
         .and_then(|v| v.as_str())
         .map(ToOwned::to_owned)
-        .ok_or_else(|| "missing token in /v1/session response".to_string())
+        .ok_or_else(|| "missing token in /v1/session response".to_string())?;
+    let ttl = val
+        .get("expires_in_seconds")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(300.0);
+    Ok(SessionToken::from_ttl(token, ttl, Instant::now()))
+}
+
+fn invalidate_token(holder: &TokenHolder) {
+    *holder.lock().unwrap() = None;
+}
+
+/// Returns a fresh session token, automatically calling `/v1/session` when missing or near expiry.
+async fn get_valid_token(
+    client: &reqwest::Client,
+    base_url: &str,
+    holder: &TokenHolder,
+) -> Result<String, String> {
+    let now = Instant::now();
+    if let Some(tok) = holder.lock().unwrap().as_ref()
+        && tok.is_fresh(now)
+    {
+        return Ok(tok.value.clone());
+    }
+    let fresh = bootstrap_token(client, base_url).await?;
+    let value = fresh.value.clone();
+    *holder.lock().unwrap() = Some(fresh);
+    Ok(value)
 }
 
 async fn synthesize_and_play(
     client: reqwest::Client,
     base_url: String,
-    token: String,
+    token_holder: TokenHolder,
     text: String,
     audio: NativeAudio,
     state: Arc<Mutex<ShellState>>,
@@ -326,32 +385,51 @@ async fn synthesize_and_play(
     if trimmed.is_empty() {
         return;
     }
-    let resp = client
-        .post(format!("{base_url}/v1/audio/speech"))
-        .timeout(Duration::from_secs(90))
-        .header("Origin", &base_url)
-        .bearer_auth(token)
-        .json(&SpeechPayload { text: trimmed })
-        .send()
-        .await;
-    match resp {
-        Ok(r) if r.status().is_success() => {
-            if let Ok(bytes) = r.bytes().await {
-                audio.play_bytes(&bytes);
+    for attempt in 0..2 {
+        let token = match get_valid_token(&client, &base_url, &token_holder).await {
+            Ok(t) => t,
+            Err(err) => {
+                let mut s = state.lock().unwrap();
+                s.route_notice = format!("語音合成取得憑證失敗：{err}");
+                s.bump();
+                ctx.request_repaint();
+                return;
             }
-        }
-        Ok(r) => {
-            let code = r.status().as_u16();
-            let mut s = state.lock().unwrap();
-            s.route_notice = format!("語音合成失敗（HTTP {code}）");
-            s.bump();
-            ctx.request_repaint();
-        }
-        Err(err) => {
-            let mut s = state.lock().unwrap();
-            s.route_notice = format!("語音合成逾時／失敗：{err}");
-            s.bump();
-            ctx.request_repaint();
+        };
+        let resp = client
+            .post(format!("{base_url}/v1/audio/speech"))
+            .timeout(Duration::from_secs(90))
+            .header("Origin", &base_url)
+            .bearer_auth(&token)
+            .json(&SpeechPayload { text: trimmed })
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().as_u16() == 401 && attempt == 0 => {
+                invalidate_token(&token_holder);
+                continue;
+            }
+            Ok(r) if r.status().is_success() => {
+                if let Ok(bytes) = r.bytes().await {
+                    audio.play_bytes(&bytes);
+                }
+                return;
+            }
+            Ok(r) => {
+                let code = r.status().as_u16();
+                let mut s = state.lock().unwrap();
+                s.route_notice = format!("語音合成失敗（HTTP {code}）");
+                s.bump();
+                ctx.request_repaint();
+                return;
+            }
+            Err(err) => {
+                let mut s = state.lock().unwrap();
+                s.route_notice = format!("語音合成逾時／失敗：{err}");
+                s.bump();
+                ctx.request_repaint();
+                return;
+            }
         }
     }
 }
@@ -359,7 +437,7 @@ async fn synthesize_and_play(
 async fn transcribe_and_send(
     client: &reqwest::Client,
     base_url: &str,
-    token_holder: &Arc<Mutex<Option<String>>>,
+    token_holder: &TokenHolder,
     state: &Arc<Mutex<ShellState>>,
     ctx: &egui::Context,
     wav: Vec<u8>,
@@ -371,57 +449,78 @@ async fn transcribe_and_send(
     }
     ctx.request_repaint();
 
-    let tok = token_holder.lock().unwrap().clone();
-    let Some(token) = tok else {
-        let mut s = state.lock().unwrap();
-        s.stt_status = "尚未連上後端，剛才的語音沒有送出".to_string();
-        s.bump();
-        return;
-    };
-    let resp = client
-        .post(format!("{base_url}/v1/audio/transcriptions?language=zh"))
-        .header("Origin", base_url)
-        .header("Content-Type", "audio/wav")
-        .bearer_auth(token)
-        .body(wav)
-        .send()
-        .await;
-    match resp {
-        Ok(r) if r.status().is_success() => {
-            if let Ok(val) = r.json::<serde_json::Value>().await {
-                let heard = val
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                {
-                    let mut s = state.lock().unwrap();
-                    s.stt_status.clear();
-                    s.bump();
-                }
-                if !heard.is_empty() {
-                    send_chat_turn(client, base_url, token_holder, state, ctx, heard, "speech")
-                        .await;
-                }
+    for attempt in 0..2 {
+        let token = match get_valid_token(client, base_url, token_holder).await {
+            Ok(t) => t,
+            Err(err) => {
+                let mut s = state.lock().unwrap();
+                s.stt_status = format!("尚未連上後端，剛才的語音沒有送出（{err}）");
+                s.bump();
+                ctx.request_repaint();
+                return;
             }
-        }
-        Ok(r) if r.status().as_u16() == 403 => {
-            let mut s = state.lock().unwrap();
-            s.microphone_allowed = false;
-            s.stt_status = "後端麥克風開關未啟用（403）".to_string();
-            s.bump();
-        }
-        Ok(r) => {
-            let code = r.status().as_u16();
-            let mut s = state.lock().unwrap();
-            s.stt_status = format!("語音辨識失敗（HTTP {code}）");
-            s.bump();
-        }
-        Err(err) => {
-            let mut s = state.lock().unwrap();
-            s.stt_status = format!("語音辨識連線失敗：{err}");
-            s.bump();
+        };
+        let resp = client
+            .post(format!("{base_url}/v1/audio/transcriptions?language=zh"))
+            .header("Origin", base_url)
+            .header("Content-Type", "audio/wav")
+            .bearer_auth(&token)
+            .body(wav.clone())
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().as_u16() == 401 && attempt == 0 => {
+                invalidate_token(token_holder);
+                continue;
+            }
+            Ok(r) if r.status().is_success() => {
+                if let Ok(val) = r.json::<serde_json::Value>().await {
+                    let heard = val
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    {
+                        let mut s = state.lock().unwrap();
+                        s.stt_status.clear();
+                        s.bump();
+                    }
+                    if !heard.is_empty() {
+                        send_chat_turn(
+                            client,
+                            base_url,
+                            token_holder,
+                            state,
+                            ctx,
+                            heard,
+                            "speech",
+                        )
+                        .await;
+                    }
+                }
+                break;
+            }
+            Ok(r) if r.status().as_u16() == 403 => {
+                let mut s = state.lock().unwrap();
+                s.microphone_allowed = false;
+                s.stt_status = "後端麥克風開關未啟用（403）".to_string();
+                s.bump();
+                break;
+            }
+            Ok(r) => {
+                let code = r.status().as_u16();
+                let mut s = state.lock().unwrap();
+                s.stt_status = format!("語音辨識失敗（HTTP {code}）");
+                s.bump();
+                break;
+            }
+            Err(err) => {
+                let mut s = state.lock().unwrap();
+                s.stt_status = format!("語音辨識連線失敗：{err}");
+                s.bump();
+                break;
+            }
         }
     }
     ctx.request_repaint();
@@ -439,7 +538,7 @@ async fn run_backend(
         .build()
         .expect("reqwest client");
 
-    let token_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let token_holder: TokenHolder = Arc::new(Mutex::new(None));
     let (vad_tx, mut vad_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
     // Start hands-free Auto VAD listener on boot (pauses automatically while SIRO is speaking/busy)
@@ -487,12 +586,13 @@ async fn run_backend(
             loop {
                 let token = match bootstrap_token(&client_clone, &base_clone).await {
                     Ok(t) => {
-                        *token_clone.lock().unwrap() = Some(t.clone());
+                        let tok_val = t.value.clone();
+                        *token_clone.lock().unwrap() = Some(t);
                         // Read /v1/runtime once per session to sync microphone kill switch
                         if let Ok(rt_resp) = client_clone
                             .get(format!("{base_clone}/v1/runtime"))
                             .header("Origin", &base_clone)
-                            .bearer_auth(&t)
+                            .bearer_auth(&tok_val)
                             .send()
                             .await
                             && let Ok(rt_val) = rt_resp.json::<serde_json::Value>().await
@@ -504,7 +604,7 @@ async fn run_backend(
                             s.microphone_allowed = mic;
                             s.bump();
                         }
-                        t
+                        tok_val
                     }
                     Err(err) => {
                         {
@@ -559,7 +659,7 @@ async fn run_backend(
                                             if state_clone.lock().unwrap().voice_enabled {
                                                 let c = client_clone.clone();
                                                 let b = base_clone.clone();
-                                                let t = token.clone();
+                                                let th = Arc::clone(&token_clone);
                                                 let a = audio_clone.clone();
                                                 let st = Arc::clone(&state_clone);
                                                 let cx = ctx_clone.clone();
@@ -567,7 +667,7 @@ async fn run_backend(
                                                     synthesize_and_play(
                                                         c,
                                                         b,
-                                                        t,
+                                                        th,
                                                         spoken_line,
                                                         a,
                                                         st,
@@ -841,14 +941,24 @@ async fn run_backend(
                 }
             }
             UiCommand::StopBackground => {
-                let tok = token_holder.lock().unwrap().clone();
-                if let Some(token) = tok {
-                    let _ = client
+                for attempt in 0..2 {
+                    let Ok(token) = get_valid_token(&client, &base_url, &token_holder).await else {
+                        break;
+                    };
+                    let resp = client
                         .post(format!("{base_url}/v1/activities/stop-background"))
                         .header("Origin", &base_url)
-                        .bearer_auth(token)
+                        .bearer_auth(&token)
                         .send()
                         .await;
+                    if let Ok(r) = resp
+                        && r.status().as_u16() == 401
+                        && attempt == 0
+                    {
+                        invalidate_token(&token_holder);
+                        continue;
+                    }
+                    break;
                 }
             }
             UiCommand::DismissProjection(id) => {
@@ -963,7 +1073,7 @@ async fn run_backend(
 async fn send_chat_turn(
     client: &reqwest::Client,
     base_url: &str,
-    token_holder: &Arc<Mutex<Option<String>>>,
+    token_holder: &TokenHolder,
     state: &Arc<Mutex<ShellState>>,
     ctx: &egui::Context,
     text: String,
@@ -980,19 +1090,26 @@ async fn send_chat_turn(
             s.chat.pop_front();
         }
         s.streaming_reply.clear();
+        s.stt_status.clear();
         s.is_streaming = true;
         s.bump();
     }
     ctx.request_repaint();
-    let tok = token_holder.lock().unwrap().clone();
-    let failure = match tok {
-        None => Some("尚未連上後端".to_string()),
-        Some(token) => match client
+    let mut failure: Option<String> = None;
+    for attempt in 0..2 {
+        let token = match get_valid_token(client, base_url, token_holder).await {
+            Ok(t) => t,
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        };
+        match client
             .post(format!(
                 "{base_url}/v1/conversations/{CONVERSATION_SESSION_ID}/turns"
             ))
             .header("Origin", base_url)
-            .bearer_auth(token)
+            .bearer_auth(&token)
             .json(&TurnPayload {
                 text: &text,
                 input_mode,
@@ -1000,11 +1117,24 @@ async fn send_chat_turn(
             .send()
             .await
         {
-            Ok(r) if r.status().is_success() => None,
-            Ok(r) => Some(format!("HTTP {}", r.status().as_u16())),
-            Err(err) => Some(err.to_string()),
-        },
-    };
+            Ok(r) if r.status().as_u16() == 401 && attempt == 0 => {
+                invalidate_token(token_holder);
+                continue;
+            }
+            Ok(r) if r.status().is_success() => {
+                failure = None;
+                break;
+            }
+            Ok(r) => {
+                failure = Some(format!("HTTP {}", r.status().as_u16()));
+                break;
+            }
+            Err(err) => {
+                failure = Some(err.to_string());
+                break;
+            }
+        }
+    }
     // Without this the shell would wait for a reply forever and keep the mic paused.
     if let Some(reason) = failure {
         let mut s = state.lock().unwrap();
@@ -1148,5 +1278,31 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> W
             WsAction::Repaint
         }
         _ => WsAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_token_triggers_refresh_before_300s_expiry() {
+        let t0 = Instant::now();
+        let tok = SessionToken::from_ttl("abc".to_string(), 300.0, t0);
+        assert!(tok.is_fresh(t0));
+        assert!(tok.is_fresh(t0 + Duration::from_secs(200)));
+        assert!(!tok.is_fresh(t0 + Duration::from_secs(241)));
+        assert!(!tok.is_fresh(t0 + Duration::from_secs(305)));
+    }
+
+    #[test]
+    fn invalidate_token_clears_cached_entry() {
+        let holder: TokenHolder = Arc::new(Mutex::new(Some(SessionToken::from_ttl(
+            "abc".to_string(),
+            300.0,
+            Instant::now(),
+        ))));
+        invalidate_token(&holder);
+        assert!(holder.lock().unwrap().is_none());
     }
 }
