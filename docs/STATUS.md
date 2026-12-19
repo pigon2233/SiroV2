@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-20 — ASTRA-QWEN4-PUPS（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
+
+- `scripts/probe_qwen4_pups.py`：固定 Loyal AI 35B PTQ1_S 檔案大小與 SHA-256；選配獨立 CPU server 測繁中、工具選擇、整次延遲、峰值 RSS 和讀盤量。不變更正式路由。
+- `ruff check src tests`、`mypy src`（280 檔）、新增兩檔 lint / mypy 通過，`pytest -v tests/unit/test_qwen4_pups_probe.py` 13 passed（合成）。未完整權重被拒絕，未執行真實推論。
+- 下一步：完成下載校驗並取得對應 PrismML 原始碼後，在限制記憶體的環境驗收。詳見 [本機實驗交接](collaboration/ASTRA-QWEN4-PUPS.md)。
+
 ## 2026-12-17 — 登出後下次登入變回 Electron/Chrome 畫面（v0.1.35-laptop；分支 fix/siro-os-turn-timeout；LOCAL_ONLY / NOT PUSHED）
 
 - **原因**：`start-siro-os` 的守護迴圈在 sway 結束後仍重試 siro-os-shell，連續失敗 3 次就寫入 `fallback-to-kiosk`，因此每次正常登出都會讓下次登入退回 kiosk。
