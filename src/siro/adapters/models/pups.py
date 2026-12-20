@@ -147,6 +147,7 @@ class PupsModel:
         self._weights: Weights | None = None
         self._format_lock = threading.Lock()
         self._busy = threading.Lock()
+        self._warming: asyncio.Event | None = None
         self._codec: Tokenizer | None = None
         self._cache = _PrefixCache() if cache_prefix else None
 
@@ -225,7 +226,7 @@ class PupsModel:
             and request.messages
             and request.messages[0].role == "system"
             and marker in request.messages[0].content
-            and (pos := rendered.find(marker)) >= 0
+            and (pos := rendered.find(marker.rstrip())) >= 0
         ):
             # Exclude even a token that straddles the marker boundary.
             live_start = encoded.char_to_token(pos)
@@ -234,8 +235,32 @@ class PupsModel:
     def count(self, request: ModelRequest) -> int:
         return len(self._encode(request)[1]) + request.max_output_tokens
 
+    async def warmup(self, request: ModelRequest) -> None:
+        """A single startup prefill, with no logits, message history, or tool dispatch."""
+        if not self._cache or not request.conversation_id or request.privacy != Privacy.LOCAL_ONLY:
+            raise ValueError("Pups warmup requires scoped local caching")
+        if not self._busy.acquire(blocking=False):
+            return
+        ready = self._warming = asyncio.Event()
+        stop = threading.Event()
+        try:
+            job = asyncio.get_running_loop().run_in_executor(None, self._infer, request, stop, None)
+            try:
+                await asyncio.shield(job)
+            except asyncio.CancelledError:
+                stop.set()
+                await asyncio.gather(job, return_exceptions=True)
+                raise
+        finally:
+            self._busy.release()
+            self._warming = None
+            ready.set()
+
     def _infer(
-        self, request: ModelRequest, stop: threading.Event, send: Callable[[ModelChunk], None]
+        self,
+        request: ModelRequest,
+        stop: threading.Event,
+        send: Callable[[ModelChunk], None] | None,
     ) -> None:
         from siro.adapters.models.pups_runtime import (
             CONTEXT,
@@ -255,6 +280,8 @@ class PupsModel:
         codec, ids, live_start = self._encode(request)
         if len(ids) + request.max_output_tokens > CONTEXT:
             raise ValueError("Pups context limit exceeded")
+        if send is None and live_start is None:
+            raise ValueError("missing static prefix boundary")
         check()
         if self._weights is None:
             kernel = Kernel(self.library, self.threads)
@@ -281,6 +308,11 @@ class PupsModel:
                     check()
                     prefix = session.snapshot()
                     ids = ids[n:]
+            if send is None:
+                check()
+                if self._cache and owner and prefix:
+                    self._cache.put(owner, request.privacy, prefix)
+                return
             while len(ids) > PREFILL:
                 session.forward(ids[:PREFILL], logits=False)
                 ids = ids[PREFILL:]
@@ -324,6 +356,17 @@ class PupsModel:
     ) -> AsyncIterator[ModelChunk]:
         if cancellation.cancelled:
             return
+        if self._warming is not None:
+            ready = asyncio.create_task(self._warming.wait())
+            cancelled = asyncio.create_task(cancellation.wait())
+            try:
+                await asyncio.wait((ready, cancelled), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                ready.cancel()
+                cancelled.cancel()
+                await asyncio.gather(ready, cancelled, return_exceptions=True)
+            if cancellation.cancelled:
+                return
         loop = asyncio.get_running_loop()
         # At most one chunk per token, usage, finished, terminal status and cancellation.
         queue: asyncio.Queue[ModelChunk | Exception | None] = asyncio.Queue(

@@ -147,6 +147,53 @@ def test_cache_reuses_exact_system_not_previous_turn_or_cancelled_state(
     assert model._cache.take(None, req.privacy, []) is None
 
 
+@pytest.mark.asyncio
+async def test_warmup_never_decodes_and_shutdown_releases_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = PupsModel(tmp_path, tmp_path, tmp_path, 1, cache_prefix=True)
+    model._weights = cast(Weights, object())
+    system = [248045, 8678, 198] + [17] * 130 + [END, 198]
+    user = [248045, 846, 198, 101, END, 198]
+    monkeypatch.setattr(model, "_encode", lambda request: (None, system + user, 130))
+    req = ModelRequest("warm", "id", conversation_id="owner")
+    started = threading.Event()
+
+    def forward(session: Session, ids: list[int], *, logits: bool = True) -> FloatArray:
+        assert not logits and ids == system[:130]
+        session.tokens.extend(ids)
+        return np.zeros(1, "f4")
+
+    monkeypatch.setattr(Session, "forward", forward)
+    await model.warmup(req)
+    assert model._cache and model._cache.take("owner", req.privacy, system[:130])
+
+    def block(session: Session, ids: list[int], *, logits: bool = True) -> FloatArray:
+        started.set()
+        for _ in range(200):
+            session.checkpoint()
+            threading.Event().wait(0.005)
+        raise AssertionError("warmup did not stop")
+
+    monkeypatch.setattr(Session, "forward", block)
+    task = asyncio.create_task(model.warmup(req))
+    assert await asyncio.to_thread(started.wait, 1)
+    token = CancellationToken()
+
+    async def collect() -> list[ModelChunk]:
+        return [chunk async for chunk in model.stream(req, token)]
+
+    waiting = asyncio.create_task(collect())
+    await asyncio.sleep(0)
+    token.cancel()
+    assert await asyncio.wait_for(waiting, 1) == []
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert not model._busy.locked()
+    assert model._cache.take("owner", req.privacy, system[:130]) is None
+
+
 @pytest.mark.parametrize("size", [5148, 8192, 8193])
 def test_candidate_gateway_counts_local_request_before_dispatch(
     size: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -160,9 +207,19 @@ def test_candidate_gateway_counts_local_request_before_dispatch(
     monkeypatch.setenv("SIRO_RUNTIME_PROFILE", "candidate")
     monkeypatch.setenv("SIRO_CLAUDE_ENABLED", "0")
     monkeypatch.setenv("SIRO_PUPS_ENABLED", "1")
+    if size == 5148:
+        monkeypatch.setenv("SIRO_PUPS_PREFIX_CACHE", "1")
+        monkeypatch.setenv("SIRO_PUPS_WARM_SESSION", "A")
     for key in ("SIRO_PUPS_MODEL", "SIRO_PUPS_TOKENIZER", "SIRO_PUPS_CPU_LIBRARY"):
         monkeypatch.setenv(key, str(tmp_path / "unused"))
     dispatched = []
+    warm: list[ModelRequest] = []
+    ready = threading.Event()
+
+    async def warmup(self: PupsModel, request: ModelRequest) -> None:
+        warm.append(request)
+        ready.set()
+        await asyncio.Event().wait()
 
     def infer(
         self: PupsModel,
@@ -171,10 +228,21 @@ def test_candidate_gateway_counts_local_request_before_dispatch(
         send: Callable[[ModelChunk], None],
     ) -> None:
         dispatched.append(request.privacy)
+        if size == 5148:
+            assert warm[0].tools == request.tools
+            assert request.messages[0].content.startswith(warm[0].messages[0].content)
         send(ModelChunk("text", "synthetic"))
 
     def run(app: object, **kwargs: object) -> None:
         with TestClient(cast(FastAPI, app)) as client:
+            if size == 5148:
+                assert ready.wait(2)
+                assert warm[0].conversation_id == "A"
+                assert warm[0].messages[0].content.endswith("[SIRO_LIVE_CONTEXT]\n")
+                assert "Verified memories:" not in warm[0].messages[0].content
+                assert not dispatched
+            else:
+                assert not warm
             token = client.post("/v1/session", headers={"origin": "http://127.0.0.1:8000"}).json()[
                 "token"
             ]
@@ -188,6 +256,7 @@ def test_candidate_gateway_counts_local_request_before_dispatch(
             assert result["error"] == ("ContextBudgetExceeded" if size > 8192 else None)
 
     monkeypatch.setattr(PupsModel, "count", lambda self, request: size)
+    monkeypatch.setattr(PupsModel, "warmup", warmup)
     monkeypatch.setattr(PupsModel, "_infer", infer)
     monkeypatch.setattr(uvicorn, "run", run)
     main()

@@ -3122,8 +3122,23 @@ def _run_gateway(
     brain_heartbeat = BrainHeartbeat.from_env(brain.runner, data_dir) if brain is not None else None
 
     recap_time = os.environ.get("SIRO_DAILY_RECAP_TIME", "23:00")
+    warm_session = os.environ.get("SIRO_PUPS_WARM_SESSION", "").strip()
+    warm_task: asyncio.Task[None] | None = None
+
+    async def warm_local_prefix() -> None:
+        from siro.adapters.models.pups import PupsModel
+
+        if not isinstance(selected_provider, PupsModel):
+            return
+        try:
+            request = await controller.static_model_request(warm_session)
+            if request is not None:
+                await selected_provider.warmup(request)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Pups prefill failed: %s", type(exc).__name__)
 
     async def start_controller() -> None:
+        nonlocal warm_task
         await controller.startup()
         if esp32_mqtt is not None:
             esp32_mqtt.start()
@@ -3155,8 +3170,17 @@ def _run_gateway(
             self_scheduler.start()
         for observer in context_observers:
             observer.start()
+        if (
+            warm_session
+            and backend == "pups:qwen4-35b-a3b-ptq1_s"
+            and os.environ.get("SIRO_PUPS_PREFIX_CACHE") == "1"
+        ):
+            warm_task = asyncio.create_task(warm_local_prefix())
 
     async def stop_controller() -> None:
+        if warm_task is not None:
+            warm_task.cancel()
+            await asyncio.gather(warm_task, return_exceptions=True)
         gesture_controller.stop()
         if esp32_mqtt is not None:
             await esp32_mqtt.close()

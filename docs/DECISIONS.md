@@ -1,5 +1,15 @@
 # 決策紀錄
 
+## ASTRA-PUPS-LATENCY / 2026-12-20 / 本機 CPU 預填與選配預熱
+
+候選 Gateway 僅在選用 Pups、開啟 `SIRO_PUPS_PREFIX_CACHE=1` 且明確設定
+`SIRO_PUPS_WARM_SESSION` 後，啟動時為指定對話（Rust 殼為 `browser`）背景預熱一次。
+沿用實際 Identity、工具目錄與提示組裝，沒有讀取記憶或歷史、建立回合、生成文字或執行工具。
+只算 live marker 前最多 3072 tokens，仍逐 token 核對、同對話、同 privacy、閒置 300 秒失效。
+不更改回合期限；啟動不等待預熱，前景等待仍計入期限並可取消，關閉時停止預熱。
+輸入分批上限 768 → 1536，矩陣核心每次仍最多 192；較長分批以暫存空間換取較少讀盤。
+不新增對外 API。冷啟動、預熱和暖機回覆須分別量測，不能把預熱移出計時當作零延遲。
+
 ## ASTRA-PUPS-RUN / 2026-12-20 / 選配本機 35B 對話
 
 `SIRO_PUPS_ENABLED=1` 明確選用單一 `LOCAL_ONLY` 對話模型，優先於既有路由，

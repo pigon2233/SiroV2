@@ -5,14 +5,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import tempfile
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.probe_qwen4_pups import MIB, proc_value
 from siro.adapters.models.pups import PupsModel
 from siro.adapters.models.router import choose_conversation_model
-from siro.ports.models import CancellationToken, ModelRequest, ToolDefinition
+from siro.ports.models import CancellationToken, ModelChunk, ModelRequest, Privacy, ToolDefinition
 
 
 async def check(model: PupsModel, *, tool: bool) -> bool:
@@ -123,38 +127,179 @@ async def check_cancel(model: PupsModel) -> bool:
     return ok
 
 
-async def main() -> int:
+def check_gateway() -> bool:
+    """Isolated real Gateway probe. Never dispatch proposals or listen on a port."""
+    import uvicorn
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from siro.adapters.models.pups_runtime import Prefix, Session
+    from siro.services.presentation.gateway import main as serve
+
+    ready = threading.Event()
+    failed = threading.Event()
+    warmup, infer, restore = PupsModel.warmup, PupsModel._infer, Session.restore
+    started = time.monotonic()
+    hits: list[int] = []
+    passed = 0
+    first: float | None = None
+
+    async def warm(model: PupsModel, request: ModelRequest) -> None:
+        try:
+            await warmup(model, request)
+            print(json.dumps({"startup_and_warm_s": time.monotonic() - started}), flush=True)
+        except Exception:
+            failed.set()
+            raise
+        finally:
+            ready.set()
+
+    def reuse(session: Session, prefix: Prefix) -> None:
+        hits.append(len(prefix.tokens))
+        restore(session, prefix)
+
+    def measure(
+        model: PupsModel,
+        request: ModelRequest,
+        stop: threading.Event,
+        send: Callable[[ModelChunk], None] | None,
+    ) -> None:
+        if request.privacy != Privacy.LOCAL_ONLY:
+            raise RuntimeError("unexpected cloud routing")
+        if send is None:
+            infer(model, request, stop, None)
+            return
+
+        def text_only(chunk: ModelChunk) -> None:
+            nonlocal first
+            if chunk.tool_call is not None:
+                raise RuntimeError("probe forbids tool execution")
+            if chunk.kind == "text" and first is None:
+                first = time.monotonic() - started
+            send(chunk)
+
+        print(
+            json.dumps(
+                {
+                    "tokens": model.count(request) - request.max_output_tokens,
+                    "tools": len(request.tools),
+                }
+            ),
+            flush=True,
+        )
+        infer(model, request, stop, text_only)
+
+    def run(app: FastAPI, **kwargs: object) -> None:
+        nonlocal started, passed, first
+        with TestClient(app) as client:
+            if not ready.wait(900):
+                raise TimeoutError("warmup did not complete")
+            if failed.is_set():
+                return
+            for prompt in (
+                "妳好，請只用繁體中文回答一句簡短的問候，不用工具。",  # noqa: RUF001
+                "再用繁體中文說一句簡短的晚安，不用工具。",  # noqa: RUF001
+            ):
+                first = None
+                started = time.monotonic()
+                token = client.post(
+                    "/v1/session", headers={"origin": "http://127.0.0.1:8000"}
+                ).json()["token"]
+                headers = {"authorization": f"Bearer {token}"}
+                response = client.post(
+                    "/v1/conversations/browser/turns", headers=headers, json={"text": prompt}
+                )
+                result = client.get("/v1/agent-runs/browser", headers=headers).json()
+                total = time.monotonic() - started
+                ok = (
+                    response.status_code == 200
+                    and result.get("state") == "completed"
+                    and result.get("backend") == PupsModel.name
+                    and result.get("error") is None
+                    and first is not None
+                    and total < 120
+                    and len(hits) == passed + 1
+                )
+                print(
+                    json.dumps(
+                        {
+                            "pass": ok,
+                            "first_s": first,
+                            "total_s": total,
+                            "restored": hits,
+                            "error": result.get("error"),
+                            "peak_rss_mib": proc_value(Path("/proc/self/status"), "VmHWM") / 1024,
+                        }
+                    ),
+                    flush=True,
+                )
+                if not ok:
+                    return
+                passed += 1
+
+    with (
+        patch.object(uvicorn, "run", run),
+        patch.object(PupsModel, "warmup", warm),
+        patch.object(PupsModel, "_infer", measure),
+        patch.object(Session, "restore", reuse),
+    ):
+        serve()
+    return passed == 2
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--tokenizer", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=6)
+    parser.add_argument("--gateway", action="store_true", help="test two post-warmup 120s turns")
     parser.add_argument(
         "--cache-prefix", action="store_true", help="also repeat the tool prompt with prefix reuse"
     )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        choice = choose_conversation_model(
-            {
-                "SIRO_PUPS_ENABLED": "1",
-                "SIRO_PUPS_MODEL": str(args.model.resolve()),
-                "SIRO_PUPS_CPU_LIBRARY": str(args.library.resolve()),
-                "SIRO_PUPS_TOKENIZER": str(args.tokenizer.resolve()),
-                "SIRO_PUPS_THREADS": str(args.threads),
-                "SIRO_PUPS_PREFIX_CACHE": "1" if args.cache_prefix else "0",
-            },
-            data_dir=Path(tmp),
-        )
+        env = {
+            "SIRO_PUPS_ENABLED": "1",
+            "SIRO_PUPS_MODEL": str(args.model.resolve()),
+            "SIRO_PUPS_CPU_LIBRARY": str(args.library.resolve()),
+            "SIRO_PUPS_TOKENIZER": str(args.tokenizer.resolve()),
+            "SIRO_PUPS_THREADS": str(args.threads),
+            "SIRO_PUPS_PREFIX_CACHE": "1" if args.cache_prefix or args.gateway else "0",
+        }
+        if args.gateway:
+            env.update(
+                HOME=tmp,
+                PATH="/usr/bin:/bin",
+                LANG="C.UTF-8",
+                OPENBLAS_NUM_THREADS="1",
+                OMP_WAIT_POLICY="PASSIVE",
+                SIRO_DATA_DIR=tmp,
+                SIRO_PUPS_WARM_SESSION="browser",
+                SIRO_RUNTIME_PROFILE="candidate",
+                SIRO_TTS_WARM="0",
+                SIRO_CLAUDE_ENABLED="0",
+                SIRO_WORKSPACE_ENABLED="0",
+                SIRO_TURN_TIMEOUT_SECONDS="120",
+                SIRO_MODEL_MAX_OUTPUT_TOKENS="80",
+            )
+            with patch.dict(os.environ, env, clear=True):
+                return 0 if check_gateway() else 1
+        choice = choose_conversation_model(env, data_dir=Path(tmp))
         if not isinstance(choice.model, PupsModel):
             raise RuntimeError("wrong provider")
-        async with asyncio.timeout(600):
-            cold = await check(choice.model, tool=False)
-            warm = await check(choice.model, tool=False)
-            tool = await check(choice.model, tool=True)
-            repeat = not args.cache_prefix or await check(choice.model, tool=True)
-            cancelled = await check_cancel(choice.model)
+        return asyncio.run(check_port(choice.model, args.cache_prefix))
+
+
+async def check_port(model: PupsModel, cache_prefix: bool) -> int:
+    async with asyncio.timeout(600):
+        cold = await check(model, tool=False)
+        warm = await check(model, tool=False)
+        tool = await check(model, tool=True)
+        repeat = not cache_prefix or await check(model, tool=True)
+        cancelled = await check_cancel(model)
     return 0 if cold and warm and tool and repeat and cancelled else 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    raise SystemExit(main())

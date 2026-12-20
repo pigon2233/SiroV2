@@ -34,7 +34,7 @@ from siro.core.context import asks_about_research
 from siro.core.conversation import ConversationEngine, TurnState
 from siro.core.expression import ExpressionDecision, ExpressionPolicy, expression_context_from_text
 from siro.core.identity import IdentityService, ImmutableCore
-from siro.core.memory import LIVE_CONTEXT_MARKER, Memory, MemoryKind, MemoryService
+from siro.core.memory import LIVE_CONTEXT_MARKER, Memory, MemoryKind, MemoryService, assemble_prompt
 from siro.core.memory_autonomy import (
     CONTEXT_MESSAGES,
     AutonomousMemory,
@@ -291,6 +291,49 @@ class IntegratedCompanion:
             return captured.definitions, captured.model_context()
         return self._model_tools(), None
 
+    @staticmethod
+    def _with_capabilities(prompt: str, capability_context: str) -> str:
+        content, live, tail = prompt.partition(LIVE_CONTEXT_MARKER)
+        gap = "\n" if live else ""
+        if content.endswith(_CAPABILITY_BLOCK_END + gap):
+            base, marker, _ = content.rpartition(_CAPABILITY_BLOCK_START)
+            if marker:
+                content = base
+        block = _CAPABILITY_BLOCK_START + capability_context + _CAPABILITY_BLOCK_END
+        return content + block + gap + live + tail
+
+    async def static_model_request(self, session_id: str) -> ModelRequest | None:
+        """Build only stable identity and capability text; never open a conversation."""
+        if not self._store or self._runtime_profile != "candidate":
+            return None
+        identity = await SQLiteIdentityRepository(self._store).get("siro")
+        if identity is None:
+            return None
+        prompt = assemble_prompt(
+            identity,
+            "",
+            (),
+            context_evidence="",
+            native_dialogue=True,
+            motion_cues=motion_cues_enabled(),
+        )
+        stable, marker, _ = prompt.partition(LIVE_CONTEXT_MARKER)
+        if not marker:
+            return None
+        tools, capabilities = self._model_capabilities()
+        system = stable + marker
+        if capabilities is not None:
+            system = self._with_capabilities(system, capabilities)
+        return ModelRequest(
+            "",
+            "static-prefix",
+            Privacy.LOCAL_ONLY,
+            max_output_tokens=1,
+            tools=tools,
+            messages=(ModelMessage("system", system), ModelMessage("user", "")),
+            conversation_id=session_id,
+        )
+
     def _checkpoint_callback(
         self, run_id: str, capability_context: str | None = None
     ) -> Callable[[], Awaitable[None]] | None:
@@ -306,14 +349,10 @@ class IntegratedCompanion:
                 # The catalog rarely changes, so it sits before the per-turn live context
                 # (clock, memories) when the prompt has one; the model's prompt cache then
                 # covers it. Legacy prompts keep it at the end.
-                content, live, tail = history[0].content.partition(LIVE_CONTEXT_MARKER)
-                gap = "\n" if live else ""
-                if content.endswith(_CAPABILITY_BLOCK_END + gap):
-                    base, marker, _ = content.rpartition(_CAPABILITY_BLOCK_START)
-                    if marker:
-                        content = base
-                block = _CAPABILITY_BLOCK_START + capability_context + _CAPABILITY_BLOCK_END
-                history[0] = replace(history[0], content=content + block + gap + live + tail)
+                history[0] = replace(
+                    history[0],
+                    content=self._with_capabilities(history[0].content, capability_context),
+                )
             await self._agent_runs.checkpoint(run_id, history)
 
         return ready
