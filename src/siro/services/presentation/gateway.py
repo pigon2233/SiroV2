@@ -36,7 +36,7 @@ from fastapi.staticfiles import StaticFiles
 from siro.adapters.body.assets import verified_vrm_model
 from siro.adapters.body.web import WebSocketBodyTransport
 from siro.adapters.vision import PixelScreenAnalyzer
-from siro.agenda import initiative
+from siro.agenda import followup, initiative
 from siro.agenda.core import Agenda
 from siro.agenda.core import enabled as agenda_enabled
 from siro.agenda.http import build_router as agenda_router_for
@@ -3105,7 +3105,26 @@ def _run_gateway(
         return [note for note in found if note is not None]
 
     thinker = None
-    if brain is not None and initiative.enabled():
+    initiative_model = os.environ.get(initiative.MODEL_FLAG, "").strip()
+    local_followup = initiative.enabled() and initiative_model.casefold() == followup.MODEL
+    if local_followup:
+        if (
+            runtime_profile == "candidate"
+            and session_restore_enabled
+            and backend == "pups:qwen4-35b-a3b-ptq1_s"
+            and controller_privacy is ModelPrivacy.LOCAL_ONLY
+            and os.environ.get("SIRO_PUPS_FOREGROUND_PRIORITY") == "1"
+        ):
+            # The budgeted local model, never chat_model (which may delegate to Claude).
+            thinker = initiative.Initiative(
+                data_dir,
+                ask=followup.local_ask(model),
+                local_source=controller.followup_source,
+                timezone=ProactivitySettings().timezone,
+            )
+        else:
+            logging.getLogger(__name__).warning("Local Pups initiative unavailable; staying silent")
+    elif brain is not None and initiative.enabled():
 
         async def initiative_dialogue() -> list[tuple[str, str]]:
             return await controller.recent_owner_dialogue()
@@ -3115,7 +3134,7 @@ def _run_gateway(
             ask=ThinkRunner(
                 brain.runner.root,
                 data_dir / "initiative",
-                model=os.environ.get(initiative.MODEL_FLAG) or "haiku",
+                model=initiative_model or "haiku",
             ).ask,
             last_chat=lambda: last_chat_at(shared_store),
             recent=initiative_dialogue,
@@ -3126,9 +3145,11 @@ def _run_gateway(
             data_dir,
             thinker=thinker,
             say=controller.say_agenda,
+            say_followup=controller.say_followup if local_followup else None,
             present=owner_around,
             busy=lambda: (
                 controller.foreground_active
+                or (local_followup and controller.unavailable_for_followup)
                 or not work_context.may_interrupt()
                 or (sensor_reactions is not None and sensor_reactions.quiet)
                 or (read_tasks is not None and read_tasks.busy)

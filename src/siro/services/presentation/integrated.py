@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 from siro.adapters.body.web import MinimalWebBodyAdapter
 from siro.adapters.models.claude_resident import resident_enabled
+from siro.agenda import followup
 from siro.agenda.core import clean_line as clean_agenda_line
 from siro.companion.runtime import CompanionRuntime
 from siro.config import ProactivitySettings
@@ -247,6 +248,7 @@ class IntegratedCompanion:
         self._touching = False
         self._last_session: str | None = None
         self._recent_shares: list[tuple[datetime, str, bool]] = []
+        self._local_question: tuple[str, str] | None = None
         self._pending_memories: dict[str, tuple[UserTextEvent, str, str, datetime]] = {}
         self._situation_lines = situation_lines
         # Set by the gateway once her notes service exists; reads her own recent attempts.
@@ -554,6 +556,35 @@ class IntegratedCompanion:
                 return
             self._touch_lines += 1
             await self._say_line(line, {"rate": 1.0, "pitch": 0.05, "energy": 0.55}, "sensor")
+        finally:
+            self._touching = False
+
+    @property
+    def unavailable_for_followup(self) -> bool:
+        return (
+            self._last_session not in (None, "browser")
+            or self.foreground_active
+            or self._touching
+            or self._planning
+            or self._presentation_lock.locked()
+            or datetime.now(UTC) < self._speaking_until
+        )
+
+    async def followup_source(self) -> followup.Source | None:
+        if self._agent_runs is None or self._last_session not in (None, "browser"):
+            return None
+        row = await self._agent_runs.followup_source("browser")
+        return followup.Source(*row) if row else None
+
+    async def say_followup(self, run_id: str, line: str) -> str | None:
+        if self.unavailable_for_followup:
+            return None
+        self._touching = True
+        try:
+            # One local continuation; don't put private words into shared/cloud context.
+            await self._say_line(line, {"rate": 1.0, "pitch": 0.05, "energy": 0.55}, "browser")
+            self._local_question = (run_id, line)
+            return line
         finally:
             self._touching = False
 
@@ -930,6 +961,16 @@ class IntegratedCompanion:
         )
         recent_messages = None
         runtime_status = None
+        followup_line = None
+        pending, self._local_question = self._local_question, None
+        if pending and session_id == "browser" and privacy is Privacy.LOCAL_ONLY:
+            source = await self.followup_source()
+            if (
+                source
+                and source.run_id == pending[0]
+                and datetime.now(UTC) - source.at <= timedelta(hours=6)
+            ):
+                followup_line = pending[1]
         if (
             direct_command is None
             and self._runtime_profile == "candidate"
@@ -1233,6 +1274,8 @@ class IntegratedCompanion:
                 for at, t, research in self._recent_shares
                 if datetime.now(UTC) - at < timedelta(days=1) and (research_asked or not research)
             ]
+            if followup_line:
+                shares.append(followup_line)
             if shares:
                 verified_preferences += (
                     "SIRO herself told the owner these things unprompted in this chat, so she "

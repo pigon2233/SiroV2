@@ -8,9 +8,11 @@ Off unless SIRO_INITIATIVE=1. See docs/proactive/PLAN.md.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, time, timedelta
 from difflib import SequenceMatcher
@@ -18,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from siro.agenda import followup
 from siro.agenda.store import new_item
 
 FLAG = "SIRO_INITIATIVE"
@@ -38,8 +41,17 @@ EXPIRES = timedelta(minutes=30)  # a thought is about this moment; stale ones ar
 LONG_SILENCE = timedelta(hours=6)
 KEEP_HISTORY = 20
 MAX_LINE = 90
-PAUSE_WORDS = ("先安靜", "安靜一點", "不要主動", "別主動", "不要一直講話")
-RESUME_WORDS = ("可以主動", "恢復主動", "你可以主動")
+PAUSE_WORDS = (
+    "先安靜",
+    "安靜一點",
+    "不要主動",
+    "別主動",
+    "不要一直講話",
+    "不可以主動",
+    "不能主動",
+    "不要恢復主動",
+)
+RESUME = re.compile(r"(?:請)?[你妳]?(?:現在)?(?:可以主動|恢復主動)(?:了)?[。！!～~]*")
 RESUME_AT = time(7, 0)
 
 Ask = Callable[[str], Awaitable[str | None]]
@@ -92,12 +104,16 @@ class Initiative:
         data: Path,
         *,
         ask: Ask,
-        last_chat: LastChat,
+        last_chat: LastChat | None = None,
         recent: Recent | None = None,
+        local_source: Callable[[], Awaitable[followup.Source | None]] | None = None,
         timezone: str = "Asia/Taipei",
     ) -> None:
         self._path = data / STATE_FILE
         self._ask, self._last_chat, self._recent = ask, last_chat, recent
+        self.local_source = local_source
+        self.owner_revision = 0
+        self._pending: asyncio.Future[str | None] | None = None
         self._zone = ZoneInfo(timezone)
 
     # ---- state ------------------------------------------------------------------------
@@ -138,7 +154,12 @@ class Initiative:
         return streak
 
     async def consider(
-        self, now: datetime, *, force: bool = False, miss: float = 0.0
+        self,
+        now: datetime,
+        *,
+        force: bool = False,
+        miss: float = 0.0,
+        allow_local: Callable[[], bool] | None = None,
     ) -> dict[str, Any] | None:
         """An agenda item when she decides to say something, else None.
 
@@ -154,18 +175,54 @@ class Initiative:
             return None
         if not force and self.since_last_line(now) < MIN_GAP_BETWEEN_LINES:
             return None
-        last = await self._last_chat()
+        revision = self.owner_revision
+        source = None
+        last: datetime | None
+        if self.local_source is not None:
+            source = await self.local_source()
+            if (
+                source is None
+                or source.run_id == state.get("considered_run")
+                or not OWNER_SILENT <= now - source.at <= LONG_SILENCE
+                or not 0 < len(source.text) <= followup.MAX_INPUT
+            ):
+                return None
+            state["considered_run"] = source.run_id
+            last = source.at
+        else:
+            assert self._last_chat is not None
+            last = await self._last_chat()
+        if revision != self.owner_revision:
+            return None
         if not force and last is not None and now - last < OWNER_SILENT:
+            return None
+        if source is not None and allow_local is not None and not allow_local():
             return None
         # Recorded before asking: a failing model must not be retried every tick.
         state["thought_at"] = now.isoformat(timespec="seconds")
         self._save(state)
-        thought = parse_thought(await self._ask(await self.prompt(now, last)))
-        if thought is None:
-            log.info("initiative: chose silence")
-            return None
-        line, why = thought
-        if self.is_repeat(line, state["history"]):
+        if source is not None:
+            self._pending = asyncio.ensure_future(self._ask(followup.prompt(source.text)))
+            try:
+                raw = await self._pending
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if revision == self.owner_revision or (task and task.cancelling()):
+                    raise
+                return None
+            finally:
+                self._pending = None
+            line = followup.question(raw, source.text)
+            if not line:
+                return None
+            why = "接續最近一次本機對話"
+        else:
+            thought = parse_thought(await self._ask(await self.prompt(now, last)))
+            if thought is None:
+                log.info("initiative: chose silence")
+                return None
+            line, why = thought
+        if revision != self.owner_revision or self.is_repeat(line, state["history"]):
             log.info("initiative: dropped a repeated line")
             return None
         item = new_item(
@@ -177,7 +234,10 @@ class Initiative:
             KIND,
             now,
         )
-        item["anytime"] = True  # may be said without evidence that the owner is nearby
+        if source is not None:
+            item["ref"] = {"run_id": source.run_id}
+        else:
+            item["anytime"] = True
         item["expires_at"] = (now + EXPIRES).isoformat()
         log.info("initiative: wants to speak")
         return item
@@ -195,6 +255,7 @@ class Initiative:
     @staticmethod
     def is_repeat(line: str, history: Sequence[Mapping[str, Any]]) -> bool:
         """The same or almost the same words as one of her recent lines."""
+
         def norm(text: str) -> str:
             return "".join(ch for ch in text if ch.isalnum())
 
@@ -230,7 +291,9 @@ class Initiative:
                 ]
         said = self.state()["history"][-5:]
         if said:
-            lines.append("你之前主動說過（不要重複同樣的話或同樣的主題；他沒回只代表他忙，不代表你不能說）：")
+            lines.append(
+                "你之前主動說過（不要重複同樣的話或同樣的主題；他沒回只代表他忙，不代表你不能說）："
+            )
             lines += [
                 f"- {h.get('line')}（{'他有回' if h.get('replied') else '他沒回'}）" for h in said
             ]
@@ -247,6 +310,9 @@ class Initiative:
 
     def said(self, line: str, now: datetime) -> None:
         state = self.state()
+        # This history can later be used by a cloud thinker. Keep timing only for local lines.
+        if self.local_source is not None:
+            line = ""
         state["history"].append(
             {"line": line, "at": now.isoformat(timespec="seconds"), "replied": False}
         )
@@ -254,6 +320,9 @@ class Initiative:
 
     def owner_said(self, text: str, now: datetime) -> str | None:
         """Notes a reply to her last line, and obeys「先安靜」/「可以主動了」."""
+        self.owner_revision += 1
+        if self._pending is not None:
+            self._pending.cancel()
         state = self.state()
         changed: str | None = None
         if any(word in text for word in PAUSE_WORDS):
@@ -263,7 +332,7 @@ class Initiative:
                 until += timedelta(days=1)
             state["paused_until"] = until.isoformat(timespec="seconds")
             changed = "paused"
-        elif any(word in text for word in RESUME_WORDS):
+        elif RESUME.fullmatch(text.strip()):
             state.pop("paused_until", None)
             changed = "resumed"
         if state["history"]:

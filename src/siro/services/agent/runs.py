@@ -565,6 +565,41 @@ class SQLiteAgentRunRepository:
 
         return await self._store.run_transaction(read)
 
+    async def followup_source(self, session_id: str) -> tuple[str, datetime, str] | None:
+        """Only the newest run may prompt a question; never search past a newer turn."""
+
+        def read(c: sqlite3.Connection) -> tuple[str, datetime, str] | None:
+            row = c.execute(
+                "SELECT r.run_id,r.created_at,r.goal,j.messages_json FROM agent_runs r "
+                "JOIN run_journal j ON j.run_id=r.run_id "
+                "WHERE r.rowid=(SELECT MAX(rowid) FROM agent_runs) AND r.session_id=? "
+                "AND r.state='completed' AND j.status='terminal' AND j.version=1 "
+                "AND j.runtime_profile='candidate' AND j.privacy='local_only' "
+                "AND NOT EXISTS (SELECT 1 FROM memory_revisions "
+                "WHERE revision>1 AND changed_at>=r.created_at)",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            # Require a plain dialogue pair at the end, not tool output or an unfinished turn.
+            messages = json.loads(row["messages_json"])
+            if not isinstance(messages, list) or len(messages) < 2:
+                return None
+            owner, reply = messages[-2:]
+            if (
+                not isinstance(owner, dict)
+                or owner.get("role") != "user"
+                or owner.get("content") != row["goal"]
+                or not isinstance(reply, dict)
+                or reply.get("role") != "assistant"
+                or reply.get("tool_calls")
+                or not reply.get("content")
+            ):
+                return None
+            return row["run_id"], datetime.fromisoformat(row["created_at"]), row["goal"]
+
+        return await self._store.run_transaction(read)
+
     async def recent_session_messages(
         self,
         session_id: str,

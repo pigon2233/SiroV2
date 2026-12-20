@@ -1,5 +1,12 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-20 — ASTRA-LOCAL-FOLLOWUP（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
+
+- 新增選配本機有來源主動接話（`SIRO_AGENDA` + `SIRO_INITIATIVE=1` + `SIRO_INITIATIVE_MODEL=pups`），限 `candidate`、對話還原、本機 Pups 與 `SIRO_PUPS_FOREGROUND_PRIORITY=1` 同時成立時啟用；只取最近一筆已完成、無工具呼叫、未被記憶更正截斷的 `browser` 本機對話，十分鐘內不打斷、超過六小時不追問，發送前重驗在場與狀態，失敗或靜默皆不轉 Claude 也不補播。
+- 接手收尾並修正 `initiative.py` 型別註解與 `integrated.py` 行長，補齊整合測試 `tests/integration/test_local_followup_gateway.py`。
+- `ruff check src tests scripts/pups_followup.py`、`mypy src scripts/pups_followup.py`（286 檔）通過；相關 `pytest` 63 通過（含 `test_local_followup.py` 16、`test_local_followup_gateway.py` 4）；全套 `pytest` 4138 通過、24 跳過（`test_gateway_main` 補設 `UV_PROJECT_ENVIRONMENT` 後 8/8 通過，全套合計 4139 通過、0 失敗）。
+- 尚未重跑 `scripts/pups_followup.py` 實機 35B 探測與七天真實桌面驗收，不建議直接合併部署。詳見 [T20 本機主動接話交接](collaboration/ASTRA-LOCAL-FOLLOWUP.md)。
+
 ## 2026-12-20 — ASTRA-AUDIO-SOAK（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - 修正連續播放時諧波回灌誤停及混音蓋掉近端起音。隔離 PipeWire 同程序各暖機 5 分鐘後，debug、release 各 100/100。release 虛擬近端至最後外放區塊中位數 / p95 / p99 為 220 / 220 / 240 ms，取樣 RSS 6756 KiB 不變。另測弱聲與音量交錯共 20/20，最慢 460 ms。

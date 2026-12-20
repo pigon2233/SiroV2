@@ -40,6 +40,7 @@ def read_miss() -> float:
     except (OSError, ValueError, KeyError, TypeError):
         return 0.0
 
+
 Say = Callable[[str, str | None], Awaitable[str | None]]
 Ask = Callable[[str], Awaitable[str | None]]
 
@@ -148,6 +149,7 @@ class Agenda:
         data: Path,
         *,
         say: Say | None = None,
+        say_followup: Callable[[str, str], Awaitable[str | None]] | None = None,
         ask: Ask | None = None,
         present: Callable[[], Awaitable[bool]] | None = None,
         busy: Callable[[], bool] | None = None,
@@ -159,12 +161,16 @@ class Agenda:
         thinker: initiative.Initiative | None = None,
         companion: CompanionRuntime | None = None,
         user_state_provider: Callable[[datetime], str] | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.data = data
         self._say, self._ask, self._present, self._busy = say, ask, present, busy
+        self._say_followup = say_followup
         self._reminders, self._goals, self._notes = reminders, goals, notes
         self._mark_told = mark_told
         self._thinker = thinker
+        self._local_source = thinker.local_source if thinker else None
+        self._clock = clock or (lambda: datetime.now().astimezone())
         self._companion = companion or CompanionRuntime.from_env()
         self._user_state_provider = user_state_provider
         self.settings = settings or settings_from_env()
@@ -197,6 +203,12 @@ class Agenda:
         for item in state["items"]:
             if item["status"] != "pending":
                 continue
+            if item["kind"] == initiative.KIND and (
+                self._thinker is None or self._local_source is not None
+            ):
+                # A cloud-era pending line must not play after disabling or switching modes.
+                item["status"] = "dropped"
+                continue
             expired = "expires_at" in item and now > datetime.fromisoformat(str(item["expires_at"]))
             if expired or now - datetime.fromisoformat(str(item["due_at"])) > STALE_AFTER:
                 item["status"] = "dropped"
@@ -227,21 +239,36 @@ class Agenda:
         line = clean_line(raw) or fallback_line(item)
         return {"item": item, "prompt": build_prompt(item), "raw": raw, "line": line}
 
-    async def _think(self, now: datetime) -> None:
+    async def _think(self, now: datetime) -> dict[str, Any] | None:
         """Let her decide whether she has something to say, only when she would be allowed to."""
         if self._thinker is None:
-            return
+            return None
         state = store.load(self.data)
         if any(i["status"] == "pending" and i["kind"] == initiative.KIND for i in state["items"]):
-            return
-        if self._companion.heartbeat_guard_active:
+            return None
+        local = self._local_source is not None
+        if local:
+            if self._say_followup is None or pick(state["items"], now) is not None:
+                return None
+            if not gate(
+                self.settings, now, state["spoken"], busy=bool(self._busy and self._busy())
+            ).should_speak:
+                return None
+            revision = self._thinker.owner_revision
+            if (
+                not self._present
+                or not await self._present()
+                or revision != self._thinker.owner_revision
+            ):
+                return None
+        if self._companion.heartbeat_guard_active and not local:
             budget = self._companion.check_llm_budget(
                 lane="background",
                 now=now,
                 is_proactive_or_background=True,
             )
             if not budget.allowed:
-                return
+                return None
         if self._companion.cooldown_gate_active or self._companion.rhythm_active:
             decision = self._companion.check_proactive_gate(
                 now=now,
@@ -249,48 +276,87 @@ class Agenda:
                 topic_created_at=now,
             )
             if not decision.allowed:
-                return
-        else:
+                return None
+        elif not local:
             busy = bool(self._busy and self._busy())
             if not gate(self.settings, now, state["spoken"], busy=busy).should_speak:
-                return
+                return None
         try:
-            item = await self._thinker.consider(now, miss=read_miss())
+            item = await self._thinker.consider(
+                now,
+                miss=0.0 if local else read_miss(),
+                allow_local=lambda: (
+                    not (self._busy and self._busy())
+                    and self._companion.check_llm_budget(
+                        lane="background", now=now, is_proactive_or_background=True
+                    ).allowed
+                ),
+            )
         except Exception:
-            log.exception("initiative failed")
-            return
+            if local:
+                log.warning("local initiative unavailable")
+            else:
+                log.exception("initiative failed")
+            return None
+        if local:
+            return item  # one delivery attempt; never queue or persist the private line
         if item is not None:
             state = store.load(self.data)
             store.add_new(state, [item])
             store.save(self.data, state)
+        return None
 
     async def tick(self, now: datetime | None = None, *, force: bool = False) -> dict[str, Any]:
         async with self._lock:
-            now = now or datetime.now().astimezone()
+            fixed = now
+            now = fixed or self._clock()
+            revision = self._thinker.owner_revision if self._thinker else 0
             self._companion.flush_ignored_if_expired(now)
             await self.produce(now)
-            if not force:
-                if self._thinker is not None and self._thinker.paused(now):
-                    return {"spoke": None, "reason": "paused"}
-                await self._think(now)
+            if self._thinker is not None and self._thinker.paused(now):
+                return {"spoke": None, "reason": "paused"}
+            proposal = None if force else await self._think(now)
+            now = fixed or self._clock()
             state = store.load(self.data)
-            item = pick(state["items"], now)
+            item = pick(state["items"], now) or proposal
             if item is None:
                 return {"spoke": None, "reason": "nothing_due"}
-            user_state = self._current_user_state(now)
-            topic_created_at = datetime.fromisoformat(
-                str(item.get("created_at") or item.get("due_at") or now.isoformat())
-            )
             if not force:
                 if self._present is not None and not await self._present():
                     item = pick([i for i in state["items"] if i.get("anytime")], now)
                     if item is None:
                         return {"spoke": None, "reason": "owner_not_around"}
-                if (
+                if item is proposal and self._local_source is not None:
+                    source = await self._local_source()
+                    now = fixed or self._clock()
+                    if (
+                        not source
+                        or source.run_id != item["ref"]["run_id"]
+                        or not initiative.OWNER_SILENT <= now - source.at <= initiative.LONG_SILENCE
+                        or now >= datetime.fromisoformat(item["expires_at"])
+                    ):
+                        return {"spoke": None, "reason": "stale"}
+            if self._thinker and (
+                revision != self._thinker.owner_revision or self._thinker.paused(now)
+            ):
+                return {"spoke": None, "reason": "owner_active"}
+            user_state = self._current_user_state(now)
+            topic_created_at = datetime.fromisoformat(
+                str(item.get("created_at") or item.get("due_at") or now.isoformat())
+            )
+            if not force:
+                use_companion = (
                     self._companion.cooldown_gate_active
                     or self._companion.rhythm_active
                     or self._companion.heartbeat_guard_active
-                ):
+                )
+                if item is proposal or not use_companion:
+                    choice = gate(
+                        self.settings, now, state["spoken"], busy=bool(self._busy and self._busy())
+                    )
+                    if not choice.should_speak:
+                        return {"spoke": None, "reason": choice.reason}
+                if use_companion:
                     decision = self._companion.check_proactive_gate(
                         now=now,
                         current_user_state=user_state,
@@ -298,18 +364,7 @@ class Agenda:
                     )
                     if not decision.allowed:
                         return {"spoke": None, "reason": decision.reason}
-                else:
-                    choice = gate(
-                        self.settings,
-                        now,
-                        state["spoken"],
-                        busy=bool(self._busy and self._busy()),
-                    )
-                    if not choice.should_speak:
-                        return {"spoke": None, "reason": choice.reason}
-            if self._say is None:
-                return {"spoke": None, "reason": "no_voice"}
-            if not force and self._companion.heartbeat_guard_active:
+            if not force and item is not proposal and self._companion.heartbeat_guard_active:
                 budget = self._companion.check_llm_budget(
                     lane="background",
                     now=now,
@@ -318,16 +373,27 @@ class Agenda:
                 if not budget.allowed:
                     return {"spoke": None, "reason": budget.reason}
             own = item["kind"] == initiative.KIND  # already worded by her; do not rephrase
-            line = await self._say("" if own else build_prompt(item), fallback_line(item))
+            if item is proposal:
+                assert self._say_followup is not None
+                line = await self._say_followup(
+                    item["ref"]["run_id"], item["text_facts"]["想說的話"]
+                )
+            elif self._say is not None:
+                line = await self._say("" if own else build_prompt(item), fallback_line(item))
+            else:
+                return {"spoke": None, "reason": "no_voice"}
             if line is None:
                 return {"spoke": None, "reason": "not_said", "item": item["id"]}
             state = store.load(self.data)  # feedback may have written meanwhile
+            if item is proposal:
+                item["text_facts"].pop("想說的話")
+                store.add_new(state, [item])
             for stored in state["items"]:
                 if stored["id"] == item["id"]:
                     stored["status"], stored["said_at"], stored["said"] = (
                         "said",
                         now.isoformat(),
-                        line,
+                        "" if item is proposal else line,
                     )
             state["spoken"].append(now.isoformat())
             if item["kind"] == "growth":
