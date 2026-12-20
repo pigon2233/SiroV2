@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-20 — ASTRA-PUPS-MEMORY（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
+
+- 修正提醒判斷搶先占用本機推論槽。選配 `SIRO_PUPS_FOREGROUND_PRIORITY=1`，實機輔助推論中斷後主工作 239 ms 開始，非語音回覆時間。
+- `SIRO_PUPS_COMPACT_MEMORY=1` 搭配既有本機上下文精簡。35B 隔離真實四輪確認記住、回憶、API 更正、刪除後不再提供舊值。前三輪少 830–1011 tokens，首字 44–47 秒，仍非即時。未測重啟。
+- ruff、mypy 287 檔、相關 pytest 188 通過；全套 4117 通過、26 跳過、0 失敗。隔離虛擬音訊 20/20。下一步測同一收音程序連續插話與資源。詳見[命令與限制](collaboration/ASTRA-PUPS-MEMORY.md)。
+
 ## 2026-12-20 — ASTRA-PUPS-BATCH（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - Qwen4 35B A3B PTQ1_S CPU 專家合批，需使用新建置的 CPU 庫。前八層交錯比較 64 份專家輸出逐值一致，專家耗時中位數加總 1.783 → 1.536 秒。六工具兩輪首字實測 19.18 / 19.61 秒，非即時。
