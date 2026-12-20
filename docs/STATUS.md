@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-20 — ASTRA-DUPLEX（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
+
+- Rust 殼 `SIRO_VOICE_DUPLEX=aec` 或 `headphones` 可並行收播、短句插話及本機辨識預覽。預設 `off`。修正過期事件、GSV 合成與本機推論取消；隔離 PipeWire 實測建立收播對，未量測真人回音與延遲。
+- candidate Pups 選配 `SIRO_PUPS_CLAUDE_ASSIST=1`，日常使用 Qwen4；明確點名或合格技術文字在本機上下文超限、60 秒無輸出時才委託單題。語音須明確點名，受雲端開關與額度限制。未連付費服務。
+- ruff、mypy 286 檔通過；相關 pytest 104 通過，全套 4089 通過、26 跳過。Rust 殼 20 通過、真人錄音 1 忽略，release 建置成功。下一步在核准的 `siro` 測試環境驗收真人插話及一次限額協作。詳見[命令、交付 SHA 與限制](collaboration/ASTRA-DUPLEX.md)。
+
 ## 2026-12-20 — ASTRA-PUPS-LATENCY（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - 加速 PTQ1_S CPU 預填、遞迴運算及詞嵌入查表；選配 `SIRO_PUPS_WARM_SESSION=browser`，限已開啟本機 Pups 及前綴快取的 candidate Gateway。只預先計算靜態提示，不讀對話記憶或執行工具。
