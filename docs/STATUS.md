@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-20 — ASTRA-PUPS-BATCH（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
+
+- Qwen4 35B A3B PTQ1_S CPU 專家合批，需使用新建置的 CPU 庫。前八層交錯比較 64 份專家輸出逐值一致，專家耗時中位數加總 1.783 → 1.536 秒。六工具兩輪首字實測 19.18 / 19.61 秒，非即時。
+- `SIRO_PUPS_KEEP_WARM=1` 選配保留啟動時的固定前綴（本次陣列約 188 MiB）。預熱 261 秒，第一輪後閒置 305 秒，第二輪仍還原 2850 tokens，19.04 秒首字。第四輪答對同段對話的船名，首字增至 27.14 秒。未驗證持久記憶。
+- 嚴格 C++ 建置、ruff、mypy 288 檔通過，相關 pytest 98 通過；全套 4101 通過、26 跳過、0 失敗。下一步測有記憶的長對話、GSV 併發與真人插話。詳見[重跑、時序、限制及提交](collaboration/ASTRA-PUPS-BATCH.md)。
+
 ## 2026-12-20 — ASTRA-RESPONSE（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - `SIRO_PUPS_COMPACT_CONTEXT=1` 選配本機對話去重，僅空記憶來源逐字核對成功時使用。六工具合成兩輪、兩次真 35B 程序，預熱後首字 20.43–22.83 秒（前次獨立程序 71.09 / 96.62 秒）。預熱 274–284 秒；冷機與長對話仍非即時。
