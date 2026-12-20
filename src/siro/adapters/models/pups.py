@@ -146,11 +146,13 @@ class PupsModel:
         threads: int,
         *,
         cache_prefix: bool = False,
+        compact_context: bool = False,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.library = library
         self.threads = threads
+        self._compact_context = compact_context
         self._weights: Weights | None = None
         self._format_lock = threading.Lock()
         self._busy = threading.Lock()
@@ -177,6 +179,7 @@ class PupsModel:
             path("SIRO_PUPS_CPU_LIBRARY"),
             threads,
             cache_prefix=env.get("SIRO_PUPS_PREFIX_CACHE") == "1",
+            compact_context=env.get("SIRO_PUPS_COMPACT_CONTEXT") == "1",
         )
 
     def _encode(self, request: ModelRequest) -> tuple[Tokenizer, list[int], int | None]:
@@ -224,6 +227,10 @@ class PupsModel:
             i >= 248044 for i in codec.encode(raw, add_special_tokens=False).ids
         ):
             raise ValueError("oversized prompt or control token in content")
+        if self._compact_context and request.messages:
+            from siro.adapters.models.pups_compact import compact_system
+
+            messages[0]["content"] = compact_system(request)
         rendered = self._template.render(
             messages=messages, tools=tools, enable_thinking=False, add_generation_prompt=True
         )

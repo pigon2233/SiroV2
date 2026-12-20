@@ -254,6 +254,7 @@ def main() -> int:
     parser.add_argument("--tokenizer", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--gateway", action="store_true", help="test two post-warmup 120s turns")
+    parser.add_argument("--compact-context", action="store_true", help="deduplicate local context")
     parser.add_argument(
         "--cache-prefix", action="store_true", help="also repeat the tool prompt with prefix reuse"
     )
@@ -266,6 +267,7 @@ def main() -> int:
             "SIRO_PUPS_TOKENIZER": str(args.tokenizer.resolve()),
             "SIRO_PUPS_THREADS": str(args.threads),
             "SIRO_PUPS_PREFIX_CACHE": "1" if args.cache_prefix or args.gateway else "0",
+            "SIRO_PUPS_COMPACT_CONTEXT": "1" if args.compact_context else "0",
         }
         if args.gateway:
             env.update(
