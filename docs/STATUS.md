@@ -3,7 +3,8 @@
 ## 2026-12-20 — ASTRA-PUPS-RUN（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - `SIRO_PUPS_ENABLED=1` 選配 Qwen4 35B A3B PTQ1_S CPU 本機對話；預設關閉，不替換背景 Claude 工作。40 層模型已實際輸出繁中及提出一次正確工具請求，未執行工具。
-- 初版 2048 tokens 不足以容納 SIRO 預設提示，已加 QSA 和 8192 預算。`ruff`、`mypy` 及 109 項回歸通過。完整長提示與全套測試結果待補；尚未達到即時對話。詳見 [實測與重跑](collaboration/ASTRA-PUPS-RUN.md)。
+- 已加 QSA、8192 預算及預設關閉的 `SIRO_PUPS_PREFIX_CACHE`。隔離 Gateway 延長測試逾時後兩輪皆完成；第一輪 779.39 秒首字，第二輪還原 2691 tokens 後仍需 153.50 秒，超出一般 120 秒預設。短工具提案 44.45 → 19.33 秒；實機取消無殘留輸出。下一步降低預填成本，暫不部署。
+- `ruff`、`mypy`（285 檔）、相關 pytest 113 項通過；最終獨立全套 4074 通過、26 跳過、0 失敗。Rust runtime、deploy、companion 合計 47 通過，未改 OS 殼。先前語音逾時、WebSocket 等待與其他限制詳見 [實測與重跑](collaboration/ASTRA-PUPS-RUN.md)。
 
 ## 2026-12-20 — ASTRA-PUPS-IO（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 

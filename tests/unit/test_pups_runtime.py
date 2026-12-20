@@ -4,7 +4,9 @@ import platform
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
@@ -13,6 +15,8 @@ from scripts.benchmark_pups_experts import unpack
 from siro.adapters.models.pups_runtime import (
     EOS,
     Kernel,
+    Session,
+    Weights,
     ngrams,
     ptq_rows,
     q8_rows,
@@ -72,6 +76,35 @@ def test_cpu_prefill_and_single_match_reference(cpu: Kernel, kind: int, width: i
     actual = cpu.mm(raw, kind, 13, x)
     np.testing.assert_allclose(actual, x @ ref.T, atol=1e-4, rtol=1e-5)
     np.testing.assert_array_equal(cpu.mm(raw, kind, 13, x[1:2]), actual[1:2])
+    # Exercise the 192-token kernel boundary and its final single-token batch.
+    large = rng.standard_normal((193, width), dtype="f4")
+    result = cpu.mm(raw, kind, 13, large)
+    expected = large.astype("f8") @ ref.astype("f8").T
+    # Scale float32 accumulation error by the input products.
+    magnitude = np.abs(large.astype("f8")) @ np.abs(ref.astype("f8")).T
+    assert np.all(np.abs(result - expected) <= 1e-6 * magnitude + 1e-7)
+
+
+def test_prefix_restores_only_initialized_rows_without_aliasing() -> None:
+    with ThreadPoolExecutor(1) as workers:
+        session = Session(cast(Weights, object()), workers, lambda: None)
+        session.tokens = [9, 8]
+        session.conv["x"] = np.ones((1, 3), dtype="f4")
+        session.states["x"] = np.ones((2, 2), dtype="f4")
+        session.kv["a"] = (np.ones((4, 2, 256), "f4"), np.ones((4, 2, 256), "f4"))
+        session.index["a"] = np.ones((4, 128), "f4")
+        saved = session.snapshot()
+        assert len(saved.kv["a"][0]) == len(saved.index["a"]) == 2
+        for _ in range(2):
+            session.tokens.append(1)
+            session.conv["x"].fill(0)
+            session.states["x"].fill(0)
+            session.kv["a"][0].fill(0)
+            session.index["a"].fill(0)
+            session.restore(saved)
+            assert session.tokens == [9, 8]
+            assert session.conv["x"].all() and session.states["x"].all()
+            assert session.kv["a"][0][:2].all() and session.index["a"][:2].all()
 
 
 def test_cpu_fails_closed_before_short_read(cpu: Kernel) -> None:

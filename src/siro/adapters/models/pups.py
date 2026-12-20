@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -16,14 +17,14 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 from siro.adapters.models.openai_compatible import ProviderOutputIncomplete, ProviderOutputTruncated
-from siro.ports.models import CancellationToken, ModelChunk, ModelRequest, ToolCall
+from siro.ports.models import CancellationToken, ModelChunk, ModelRequest, Privacy, ToolCall
 
 if TYPE_CHECKING:
-    from siro.adapters.models.pups_runtime import Weights
+    from siro.adapters.models.pups_runtime import Prefix, Weights
 
 TOKENIZER_SHA = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
 TEMPLATE_SHA = "f8d89c92915c77f00d2fd3cf886f88d949db3685d7f870a93bf4439f0116571c"
-_TOOL = re.compile(r"<tool_call>\s*<function=([\w.-]+)>\s*(.*?)</function>\s*</tool_call>", re.S)
+_TOOL = re.compile(r"<tool_call>\s*<function=([\w.+-]+)>\s*(.*?)</function>\s*</tool_call>", re.S)
 _ARG = re.compile(r"<parameter=([\w.-]+)>\n?([^<>]*?)\n?</parameter>\s*")
 
 
@@ -73,10 +74,72 @@ class _Stopped(Exception):
     pass
 
 
+def _system_length(ids: list[int], live_start: int | None = None) -> int:
+    """Validate consecutive system messages, then cap reuse before the dynamic tail."""
+    n = 0
+    while ids[n : n + 3] == [248045, 8678, 198]:  # im_start, system, newline
+        try:
+            end = ids.index(248046, n + 3)
+        except ValueError:
+            return 0
+        if ids[end + 1 : end + 3] != [198, 248045] or 248045 in ids[n + 3 : end]:
+            return 0
+        n = end + 2
+        # Without SIRO's boundary only reuse the template-generated tools/settings.
+        if live_start is None:
+            break
+    return min(n, 3072, live_start if live_start is not None else n)
+
+
+class _PrefixCache:
+    """Check out one entry during inference. Only successful turns return it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+        self._entry: tuple[str, Privacy, float, Prefix] | None = None
+
+    def _expire(self) -> None:
+        with self._lock:
+            if threading.current_thread() is self._timer:
+                self._entry = self._timer = None
+
+    def take(self, owner: str | None, privacy: Privacy, ids: list[int]) -> Prefix | None:
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+            entry = self._entry
+            self._entry = self._timer = None
+        if entry and owner:
+            key, scope, deadline, prefix = entry
+            if (
+                (key, scope) == (owner, privacy)
+                and time.monotonic() < deadline
+                and prefix.tokens == tuple(ids)
+            ):
+                return prefix
+        return None
+
+    def put(self, owner: str, privacy: Privacy, prefix: Prefix) -> None:
+        with self._lock:
+            self._entry = (owner, privacy, time.monotonic() + 300, prefix)
+            self._timer = threading.Timer(300, self._expire)
+            self._timer.daemon = True
+            self._timer.start()
+
+
 class PupsModel:
     name = "pups:qwen4-35b-a3b-ptq1_s"
 
-    def __init__(self, model: Path, tokenizer: Path, library: Path, threads: int) -> None:
+    def __init__(
+        self,
+        model: Path,
+        tokenizer: Path,
+        library: Path,
+        threads: int,
+        *,
+        cache_prefix: bool = False,
+    ) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.library = library
@@ -85,6 +148,7 @@ class PupsModel:
         self._format_lock = threading.Lock()
         self._busy = threading.Lock()
         self._codec: Tokenizer | None = None
+        self._cache = _PrefixCache() if cache_prefix else None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> PupsModel:
@@ -102,9 +166,10 @@ class PupsModel:
             path("SIRO_PUPS_TOKENIZER"),
             path("SIRO_PUPS_CPU_LIBRARY"),
             threads,
+            cache_prefix=env.get("SIRO_PUPS_PREFIX_CACHE") == "1",
         )
 
-    def _encode(self, request: ModelRequest) -> tuple[Tokenizer, list[int]]:
+    def _encode(self, request: ModelRequest) -> tuple[Tokenizer, list[int], int | None]:
         with self._format_lock:
             if self._codec is None:
                 with self.model.open("rb") as source:
@@ -117,6 +182,8 @@ class PupsModel:
                     raise ValueError("unexpected Pups tokenizer")
                 self._template = ImmutableSandboxedEnvironment().from_string(template.decode())
                 self._codec = Tokenizer.from_buffer(data)
+                self._codec.no_truncation()
+                self._codec.no_padding()
             codec = self._codec
         messages = [
             {
@@ -150,7 +217,19 @@ class PupsModel:
         rendered = self._template.render(
             messages=messages, tools=tools, enable_thinking=False, add_generation_prompt=True
         )
-        return codec, list(codec.encode(rendered, add_special_tokens=False).ids)
+        encoded = codec.encode(rendered, add_special_tokens=False)
+        marker = "[SIRO_LIVE_CONTEXT]\n"  # siro.core.memory.LIVE_CONTEXT_MARKER
+        live_start = None
+        if (
+            self._cache
+            and request.messages
+            and request.messages[0].role == "system"
+            and marker in request.messages[0].content
+            and (pos := rendered.find(marker)) >= 0
+        ):
+            # Exclude even a token that straddles the marker boundary.
+            live_start = encoded.char_to_token(pos)
+        return codec, list(encoded.ids), live_start
 
     def count(self, request: ModelRequest) -> int:
         return len(self._encode(request)[1]) + request.max_output_tokens
@@ -173,7 +252,7 @@ class PupsModel:
                 raise _Stopped
 
         check()
-        codec, ids = self._encode(request)
+        codec, ids, live_start = self._encode(request)
         if len(ids) + request.max_output_tokens > CONTEXT:
             raise ValueError("Pups context limit exceeded")
         check()
@@ -188,6 +267,20 @@ class PupsModel:
         with ThreadPoolExecutor(max_workers=6) as readers:
             session = Session(self._weights, readers, check)
             prompt_len = len(ids)
+            prefix = None
+            owner = request.conversation_id
+            if self._cache:
+                n = _system_length(ids, live_start) if owner else 0
+                prefix = self._cache.take(owner, request.privacy, ids[:n])
+                if prefix:
+                    session.restore(prefix)
+                    ids = ids[n:]
+                elif n >= 128:  # tiny prefixes do not justify an extra model pass
+                    for start in range(0, n, PREFILL):
+                        session.forward(ids[start : min(start + PREFILL, n)], logits=False)
+                    check()
+                    prefix = session.snapshot()
+                    ids = ids[n:]
             while len(ids) > PREFILL:
                 session.forward(ids[:PREFILL], logits=False)
                 ids = ids[PREFILL:]
@@ -221,6 +314,9 @@ class PupsModel:
                 send(ModelChunk("tool_request", tool_call=call))
             elif not emitted.strip() or emitted != codec.decode(output, skip_special_tokens=False):
                 raise ProviderOutputIncomplete("empty or incomplete Pups response")
+            check()
+            if self._cache and owner and prefix:
+                self._cache.put(owner, request.privacy, prefix)
             send(ModelChunk("usage", usage_tokens=prompt_len + len(output) + 1))
 
     async def stream(

@@ -13,6 +13,7 @@ import os
 import struct
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, cast
 
@@ -120,6 +121,8 @@ class Kernel:
     def __init__(self, path: Path, threads: int) -> None:
         if not 1 <= threads <= 8:
             raise ValueError("expected 1..8 workers")
+        if not {"avx2", "fma", "f16c"} <= set(Path("/proc/cpuinfo").read_text().split()):
+            raise ValueError("Pups requires AVX2, FMA and F16C")
         self.threads = threads
         self.fn = ct.CDLL(str(path.resolve())).pups_mm
         self.fn.argtypes = [
@@ -223,6 +226,17 @@ class Weights:
         return ptq_rows(rows).reshape(len(ids), 2048)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class Prefix:
+    """Owned copies only; never retain a request, worker, or unused context rows."""
+
+    tokens: tuple[int, ...]
+    conv: dict[str, FloatArray]
+    states: dict[str, FloatArray]
+    kv: dict[str, tuple[FloatArray, FloatArray]]
+    index: dict[str, FloatArray]
+
+
 class Session:
     def __init__(
         self, weights: Weights, workers: ThreadPoolExecutor, checkpoint: Callable[[], None]
@@ -235,6 +249,28 @@ class Session:
         self.states: dict[str, FloatArray] = {}
         self.kv: dict[str, tuple[FloatArray, FloatArray]] = {}
         self.index: dict[str, FloatArray] = {}
+
+    def snapshot(self) -> Prefix:
+        n = len(self.tokens)
+        return Prefix(
+            tuple(self.tokens),
+            {p: x.copy() for p, x in self.conv.items()},
+            {p: x.copy() for p, x in self.states.items()},
+            {p: (k[:n].copy(), v[:n].copy()) for p, (k, v) in self.kv.items()},
+            {p: x[:n].copy() for p, x in self.index.items()},
+        )
+
+    def restore(self, prefix: Prefix) -> None:
+        def expand(x: FloatArray) -> FloatArray:
+            out = np.empty((CONTEXT, *x.shape[1:]), dtype="f4")
+            out[: len(x)] = x
+            return out
+
+        self.tokens = list(prefix.tokens)
+        self.conv = {p: x.copy() for p, x in prefix.conv.items()}
+        self.states = {p: x.copy() for p, x in prefix.states.items()}
+        self.kv = {p: (expand(k), expand(v)) for p, (k, v) in prefix.kv.items()}
+        self.index = {p: expand(x) for p, x in prefix.index.items()}
 
     def convolve(self, name: str, x: FloatArray, dilation: int = 1) -> FloatArray:
         taps = self.w.vector(name + ".weight")
@@ -294,6 +330,8 @@ class Session:
             state = self.states[p] = np.zeros((32, 128, 128), dtype="f4")
         result = np.empty_like(v)
         for j in range(len(x)):
+            if j % 32 == 0:
+                self.checkpoint()
             state *= decay[j, :, None, None]
             keys = np.tile(k[j], (2, 1))
             delta = (v[j] - np.einsum("ij,ijk->ik", keys, state)) * beta[j, :, None]

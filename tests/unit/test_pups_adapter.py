@@ -3,16 +3,19 @@
 import asyncio
 import os
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 import pytest
 import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from siro.adapters.models.pups import PupsModel, parse_tool
+from siro.adapters.models.pups import PupsModel, _PrefixCache, _Stopped, _system_length, parse_tool
+from siro.adapters.models.pups_runtime import END, FloatArray, Prefix, Session, Weights
 from siro.adapters.models.router import choose_conversation_model
 from siro.ports.models import CancellationToken, ModelChunk, ModelRequest, Privacy, ToolDefinition
 
@@ -40,6 +43,8 @@ def test_opt_in_is_local_even_when_cloud_is_configured(tmp_path: Path) -> None:
     }
     choice = choose_conversation_model(env, data_dir=tmp_path)
     assert isinstance(choice.model, PupsModel)
+    assert choice.model._cache is None
+    assert PupsModel.from_env({**env, "SIRO_PUPS_PREFIX_CACHE": "1"})._cache is not None
     assert choice.privacy is Privacy.LOCAL_ONLY
     assert choice.cloud_model is None and not choice.routed
     del env["SIRO_PUPS_CPU_LIBRARY"]
@@ -51,6 +56,95 @@ def test_tool_output_is_a_proposal_only() -> None:
     call = parse_tool(CALL, ModelRequest("read", "test", tools=(NOTE,)))
     assert call.name == "read_note"
     assert call.arguments == {"id": "T-17"}
+    browser = ToolDefinition("browser.navigate+read", "Test", NOTE.input_schema)
+    assert (
+        parse_tool(
+            CALL.replace("read_note", browser.name), ModelRequest("read", "test", tools=(browser,))
+        ).name
+        == browser.name
+    )
+
+
+def test_prefix_boundary_excludes_user_history_and_later_system_text() -> None:
+    system = [248045, 8678, 198, 123, END, 198]
+    user = [248045, 846, 198, 456, END, 198]
+    assert _system_length(system * 2 + user + system) == 6
+    assert _system_length(system * 2 + user + system, 10) == 10
+    assert _system_length(system * 2 + user + system, 20) == 12
+    assert _system_length(user + system) == 0
+    assert _system_length(system[:-2] + user) == 0
+    assert _system_length(system) == 0
+    assert _system_length(system * 600 + user, 3200) == 3072
+
+
+def test_prefix_scope_expiry_and_single_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = _PrefixCache()
+    saved = Prefix((1, 2), {}, {}, {}, {})
+    local = Privacy.LOCAL_ONLY
+    for owner, privacy, tokens in (
+        ("a", local, [1, 3]),
+        ("a", Privacy.CLOUD_ALLOWED, [1, 2]),
+        ("b", local, [1, 2]),
+        (None, local, [1, 2]),
+    ):
+        cache.put("a", local, saved)
+        assert cache.take(owner, privacy, tokens) is None
+        assert cache.take("a", local, [1, 2]) is None
+    now = time.monotonic()
+    cache.put("a", local, saved)
+    monkeypatch.setattr(time, "monotonic", lambda: now + 301)
+    assert cache.take("a", local, [1, 2]) is None
+
+
+def test_cache_reuses_exact_system_not_previous_turn_or_cancelled_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = PupsModel(tmp_path, tmp_path, tmp_path, 1, cache_prefix=True)
+    model._weights = cast(Weights, object())
+    system = [248045, 8678, 198] + [17] * 130 + [END, 198]
+    user = [248045, 846, 198, 101, END, 198]
+    batches = []
+    stop = threading.Event()
+
+    class Codec:
+        def decode(self, ids: list[int], *, skip_special_tokens: bool) -> str:
+            return "ok"
+
+    def forward(session: Session, ids: list[int], *, logits: bool = True) -> FloatArray:
+        batches.append(ids.copy())
+        session.tokens.extend(ids)
+        if logits:
+            assert session.tokens == system + user + ([1] if ids == [1] else [])
+        result = np.zeros(END + 1, "f4")
+        result[END if ids == [1] else 1] = 1
+        return result
+
+    monkeypatch.setattr(model, "_encode", lambda request: (Codec(), system + user, len(system)))
+    monkeypatch.setattr(Session, "forward", forward)
+    req = ModelRequest("test", "id", conversation_id="owner")
+    sent: list[ModelChunk] = []
+    model._infer(req, stop, sent.append)
+    assert batches == [system, user, [1]]
+    batches.clear()
+    user[3] += 1
+    model._infer(req, stop, sent.append)
+    assert batches == [user, [1]]
+    assert sent[-1].usage_tokens == len(system) + len(user) + 2
+    batches.clear()
+    with pytest.raises(_Stopped):
+        model._infer(req, stop, lambda chunk: stop.set())
+    stop.clear()
+    batches.clear()
+    model._infer(req, stop, sent.append)
+    assert batches == [system, user, [1]]
+    assert model._cache and model._cache.take(None, req.privacy, []) is None
+    system[3:4] = [17] * 3400
+    model._infer(req, stop, sent.append)
+    batches.clear()
+    system[-3] += 1
+    model._infer(req, stop, sent.append)
+    assert batches == [system[3072:] + user, [1]]
+    assert model._cache.take(None, req.privacy, []) is None
 
 
 @pytest.mark.parametrize("size", [5148, 8192, 8193])
