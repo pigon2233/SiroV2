@@ -163,6 +163,9 @@ NATS 2、動捕 3、VRM 渲染器 14、外部模型及語音 5、Windows PowerSh
 
 ### 交接
 
+`feat/astra-opt` 本機實作：第一階段 `c1db893e3a38ecc7bbd2dab674c97f2465ad2c02`，
+第二階段 `40a1c74d80d6b990115f909443fe633168540ba2`。後續此筆僅補交接 SHA。
+
 PARTIAL，LOCAL_ONLY / NOT PUSHED。`SIRO_PUPS_ENABLED` 和 `SIRO_PUPS_PREFIX_CACHE`
 預設皆關，回退只需維持關閉。未將 GGUF、分詞器或建置產物加入 Git。
 下一步先針對靜態工具描述、動態輸入及 CPU 預填做分段剖析，在保留權限、
