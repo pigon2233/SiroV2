@@ -27,7 +27,7 @@ void q8(const uint8_t *p, float *row, int cols) {
 // For each quartet, four ternary digits index one of 81 signed vectors.
 // Precompute all step-adjusted vectors, including the all-zero case.
 struct Quartets {
-    float values[4][256][4]{};
+    float values[1024][4]{};
     Quartets() {
         constexpr float levels[] = {-0.4787151814f, -0.1083579659f, 0.3102559745f, 0.8389428258f};
         for (int key = 0; key < 256; ++key) {
@@ -37,7 +37,7 @@ struct Quartets {
             for (int code = 0; code < 4; ++code) {
                 float gain = 1 + levels[code] / std::sqrt(float(std::max(used, 1)));
                 for (int j = 0; j < 4; ++j)
-                    values[code][key][j] = gain * (((key >> (2*j)) & 3) - 1);
+                    values[code*256 + key][j] = gain * (((key >> (2*j)) & 3) - 1);
             }
         }
     }
@@ -69,12 +69,15 @@ void ternary(const uint8_t *p, float *row, int cols) {
             auto q = _mm256_load_si256(reinterpret_cast<const __m256i *>(trits + 4*g));
             auto pairs = _mm256_maddubs_epi16(q, _mm256_set1_epi16(0x0401));
             auto keys = _mm256_madd_epi16(pairs, _mm256_set1_epi32(0x00100001));
-            alignas(32) int key[8];
-            _mm256_store_si256(reinterpret_cast<__m256i *>(key), keys);
             int codes = p[28 + g/4] | (p[29 + g/4] << 8);
+            auto steps = _mm256_srlv_epi32(_mm256_set1_epi32(codes << 8),
+                                          _mm256_setr_epi32(0,2,4,6,8,10,12,14));
+            auto index = _mm256_or_si256(keys, _mm256_and_si256(steps, _mm256_set1_epi32(768)));
+            alignas(32) int key[8];
+            _mm256_store_si256(reinterpret_cast<__m256i *>(key), index);
             #pragma GCC unroll 8
             for (int r = 0; r < 8; ++r) {
-                auto value = _mm_load_ps(lut.values[(codes >> (2*r)) & 3][key[r]]);
+                auto value = _mm_load_ps(lut.values[key[r]]);
                 _mm_store_ps(row + j + 4*(g+r), _mm_mul_ps(value, scale));
             }
         }
@@ -122,6 +125,34 @@ void tile(const float *x, const float *a, const float *b, const float *c,
         out[k*rows+2] = reduce(w[k]);
     }
 }
+
+// One to three output rows, shared by regular and grouped projections.
+inline void project_rows(const uint8_t *data, int kind, int stride, int rows, int cols,
+                         const float *x, int batch, float *out, int i, int count) {
+    alignas(64) float scratch[3][8192];
+    const float *row[3];
+    for (int r = 0; r < count; ++r) {
+        const auto *p = data + int64_t(i+r) * stride;
+        if (kind == 8) q8(p, scratch[r], cols);
+        if (kind == 146) ternary(p, scratch[r], cols);
+        row[r] = kind == 0 ? reinterpret_cast<const float *>(p) : scratch[r];
+    }
+    int k = 0;
+    if (count == 3) {
+        for (; k + 4 <= batch; k += 4)
+            tile(x + k*cols, row[0], row[1], row[2], cols, out + k*rows + i, rows);
+    }
+    for (int r = 0; r < count; ++r) {
+        int t = k;
+        for (; t + 4 <= batch; t += 4)
+            dots<4>(x + t*cols, row[r], cols, out + t*rows + i+r, rows);
+        switch (batch-t) {
+            case 3: dots<3>(x+t*cols, row[r], cols, out+t*rows+i+r, rows); break;
+            case 2: dots<2>(x+t*cols, row[r], cols, out+t*rows+i+r, rows); break;
+            case 1: dots<1>(x+t*cols, row[r], cols, out+t*rows+i+r, rows); break;
+        }
+    }
+}
 } // namespace
 
 extern "C" int pups_mm(const uint8_t *data, int64_t bytes, int kind, int rows, int cols,
@@ -140,27 +171,36 @@ extern "C" int pups_mm(const uint8_t *data, int64_t bytes, int kind, int rows, i
     const int block = batch >= 8 ? 3 : 1;
     #pragma omp parallel for schedule(static) num_threads(threads)
     for (int i = 0; i < rows; i += block) {
-        alignas(64) float scratch[3][8192];
-        const float *row[3];
-        int count = std::min(block, rows-i);
-        for (int r = 0; r < count; ++r) {
-            const auto *p = data + int64_t(i+r) * stride;
-            if (kind == 8) q8(p, scratch[r], cols);
-            if (kind == 146) ternary(p, scratch[r], cols);
-            row[r] = kind == 0 ? reinterpret_cast<const float *>(p) : scratch[r];
-        }
-        int k = 0;
-        if (count == 3) {
-            for (; k + 4 <= batch; k += 4)
-                tile(x + k*cols, row[0], row[1], row[2], cols, out + k*rows + i, rows);
-        }
-        for (int r = 0; r < count; ++r) {
-            int t = k;
-            for (; t + 4 <= batch; t += 4)
-                dots<4>(x + t*cols, row[r], cols, out + t*rows + i+r, rows);
-            for (; t < batch; ++t)
-                dots<1>(x + t*cols, row[r], cols, out + t*rows + i+r, rows);
-        }
+        project_rows(data, kind, stride, rows, cols, x, batch, out, i, std::min(block, rows-i));
+    }
+    return 0;
+}
+
+// Each entry points to one validated PTQ1_S 512x2048 (or 2048x512) matrix.
+// Keep the same dot-product order but wake one team per group, not per expert.
+extern "C" int pups_expert_mm(const uint8_t *const *data, const int *ends, int groups,
+                              int cols, const float *x, int batch, float *out, int threads) {
+    if (groups < 1 || groups > 32 || (cols != 512 && cols != 2048) ||
+        threads < 1 || threads > 8 || batch < 1 || batch > 1536) return -1;
+    int last = 0;
+    for (int g = 0; g < groups; ++g) {
+        if (!data[g] || ends[g] <= last || ends[g] > batch) return -1;
+        last = ends[g];
+    }
+    if (last != batch) return -1;
+    const int rows = cols == 512 ? 2048 : 512;
+    constexpr int strip = 96;
+    const int strips = (rows + strip - 1) / strip;
+    #pragma omp parallel for schedule(dynamic,1) num_threads(threads)
+    for (int job = 0; job < groups * strips; ++job) {
+        const int g = job / strips, start = (job % strips) * strip;
+        const int stop = std::min(rows, start + strip);
+        const int first = g ? ends[g-1] : 0;
+        const int n = ends[g] - first;
+        const int block = n >= 4 ? 3 : 1;
+        for (int i = start; i < stop; i += block)
+            project_rows(data[g], 146, cols / 128 * 36, rows, cols, x + first*cols, n,
+                         out + first*rows, i, std::min(block, stop-i));
     }
     return 0;
 }

@@ -14,6 +14,7 @@ import pytest
 from scripts.benchmark_pups_experts import unpack
 from siro.adapters.models.pups_runtime import (
     EOS,
+    MATRIX,
     FloatArray,
     Kernel,
     Session,
@@ -152,6 +153,77 @@ def test_cpu_fails_closed_before_short_read(cpu: Kernel) -> None:
         cpu.mm(np.zeros(143, dtype=np.uint8), 146, 1, x)
     with pytest.raises(ValueError, match="dimensions"):
         cpu.mm(np.zeros(144, dtype=np.uint8), 143, 1, x)
+
+
+@pytest.mark.parametrize("width", [512, 2048])
+def test_grouped_experts_match_separate_projections(cpu: Kernel, width: int) -> None:
+    rng = np.random.default_rng(823)
+    counts = [1, 3, 4, 8, 17, 193]
+    matrices = rng.integers(0, 256, (len(counts), MATRIX), dtype="u1")
+    matrices.reshape(-1, 36)[:, 26:28] = [0, 32]
+    x = rng.standard_normal((sum(counts), width), dtype="f4")
+    assert cpu._expert_mm is not None
+    actual = cpu.expert_mm(list(matrices), counts, x)
+    parts = np.split(x, np.cumsum(counts)[:-1])
+    expected = np.concatenate(
+        [cpu.mm(w, 146, 2048 * 512 // width, part) for w, part in zip(matrices, parts, strict=True)]
+    )
+    np.testing.assert_array_equal(actual, expected)
+    with pytest.raises(ValueError):
+        cpu.expert_mm([matrices[0, :-1]], [1], x[:1])
+    with pytest.raises(ValueError):
+        cpu.expert_mm([matrices[0]], [2], x[:1])
+    with pytest.raises(ValueError):
+        cpu.expert_mm([matrices[0]], [1], x[:1, :128])
+
+
+def test_routed_batch_is_identical_to_legacy_including_accumulation(
+    cpu: Kernel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = np.random.default_rng(129)
+    count = 36
+    packed = rng.integers(0, 256, (count + 2, MATRIX), dtype="u1")
+    packed.reshape(-1, 36)[:, 26:28] = [0, 32]
+    path = tmp_path / "experts"
+    path.write_bytes(packed.tobytes())
+    weights = object.__new__(Weights)
+    weights.kernel = cpu
+    weights.signs = rng.choice([-1, 1], 2560).astype("f4")
+    weights.tensors = {
+        f"ffn_{name}_exps.weight": (i * MATRIX, 146, ())
+        for i, name in enumerate(("gate", "up", "down"))
+    }
+    logits = rng.standard_normal((72, count), dtype="f4")
+    x = rng.standard_normal((72, 2048), dtype="f4")
+    monkeypatch.setattr(weights, "project", lambda name, a: logits if name == "ffn_gate_inp" else a)
+    monkeypatch.setattr(weights, "vector", lambda name: np.zeros(2048, dtype="f4"))
+    with path.open("rb") as source, ThreadPoolExecutor(3) as workers:
+        weights.fd = source.fileno()
+        session = Session(weights, workers, lambda: None)
+        actual = session.experts("", x)
+        calls = 0
+        original = cpu.expert_mm
+
+        def stop_after_gate(
+            matrices: list[np.ndarray], counts: list[int], selected: FloatArray
+        ) -> FloatArray:
+            nonlocal calls
+            calls += 1
+            return original(matrices, counts, selected)
+
+        def checkpoint() -> None:
+            if calls:
+                raise InterruptedError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(cpu, "expert_mm", stop_after_gate)
+            interrupted = Session(weights, workers, checkpoint)
+            with pytest.raises(InterruptedError):
+                interrupted.experts("", x)
+            assert calls == 1
+        monkeypatch.setattr(cpu, "_expert_mm", None)
+        expected = session.experts("", x)
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_vector_sigmoid_stable_at_extreme_logits() -> None:

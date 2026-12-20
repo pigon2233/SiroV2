@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 
 from scripts.probe_qwen4_pups import MIB, proc_value
 from siro.adapters.models.pups_runtime import PREFILL, FloatArray, Kernel, Session, Weights
@@ -27,6 +28,15 @@ def main() -> None:
     elapsed: defaultdict[str, float] = defaultdict(float)
 
     class TimedKernel(Kernel):
+        def expert_mm(
+            self, matrices: list[NDArray[np.uint8]], counts: list[int], x: FloatArray
+        ) -> FloatArray:
+            start = time.perf_counter()
+            result = super().expert_mm(matrices, counts, x)
+            if self._expert_mm is not None:
+                elapsed["mm_146"] += time.perf_counter() - start
+            return result
+
         def mm(self, data: np.ndarray, kind: int, n: int, x: FloatArray) -> FloatArray:
             start = time.perf_counter()
             result = super().mm(data, kind, n, x)

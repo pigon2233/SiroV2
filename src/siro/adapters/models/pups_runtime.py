@@ -144,6 +144,19 @@ class Kernel:
             ct.c_int,
         ]
         self.fn.restype = ct.c_int
+        self._expert_mm = getattr(lib, "pups_expert_mm", None)
+        if self._expert_mm:
+            self._expert_mm.argtypes = [
+                ct.POINTER(ct.c_void_p),
+                ct.POINTER(ct.c_int),
+                ct.c_int,
+                ct.c_int,
+                ct.c_void_p,
+                ct.c_int,
+                ct.c_void_p,
+                ct.c_int,
+            ]
+            self._expert_mm.restype = ct.c_int
         self._rotate = getattr(lib, "pups_rotate", None)
         self._delta = getattr(lib, "pups_delta", None)
         if self._rotate:
@@ -162,6 +175,40 @@ class Kernel:
         y = np.array(x, dtype="f4", copy=True, order="C")
         signs = np.ascontiguousarray(signs, dtype="f4")
         self._rotate(y.ctypes.data, signs.ctypes.data, n, width, self.threads)
+        return y
+
+    def expert_mm(
+        self, matrices: list[NDArray[np.uint8]], counts: list[int], x: FloatArray
+    ) -> FloatArray:
+        """Project contiguous runs of tokens with different, equally sized expert weights."""
+        batch, width = x.shape
+        if (
+            width not in (512, 2048)
+            or not 1 <= batch <= PREFILL
+            or not 1 <= len(counts) <= 32
+            or len(counts) != len(matrices)
+            or min(counts) < 1
+            or sum(counts) != batch
+            or any(
+                w.dtype != np.uint8 or not w.flags.c_contiguous or w.nbytes != MATRIX
+                for w in matrices
+            )
+        ):
+            raise ValueError("invalid expert group")
+        rows = 2048 * 512 // width
+        if self._expert_mm is None:
+            if len(counts) != 1:
+                raise ValueError("legacy CPU library requires one expert")
+            return self.mm(matrices[0], 146, rows, x)
+        x = np.ascontiguousarray(x, dtype="f4")
+        y = np.empty((batch, rows), dtype="f4")
+        # Keep the NumPy owners live until every native worker has joined.
+        pointers = (ct.c_void_p * len(matrices))(*(w.ctypes.data for w in matrices))
+        ends = (ct.c_int * len(counts))(*np.cumsum(counts).tolist())
+        if self._expert_mm(
+            pointers, ends, len(counts), width, x.ctypes.data, batch, y.ctypes.data, self.threads
+        ):
+            raise ValueError("invalid grouped CPU projection")
         return y
 
     def delta(
@@ -492,7 +539,7 @@ class Session:
             self.checkpoint()
             return np.frombuffer(os.pread(self.w.fd, MATRIX, offset), dtype="u1")
 
-        unique = np.unique(top)
+        unique, sizes = np.unique(top, return_counts=True)
         jobs = [
             self.workers.submit(fetch, base + int(i) * MATRIX) for i in unique for base in offsets
         ]
@@ -501,16 +548,42 @@ class Session:
         )
         scale = sigmoid(np.einsum("ij,j->i", x, self.w.vector(p + "ffn_gate_inp_shexp.weight")))
         output = self.w.project(p + "ffn_down_shexp", shared) * scale[:, None]
-        for i, expert in enumerate(unique):
+        # Stable sorting keeps tokens within each expert in their original order.
+        # A token may occur in several groups; accumulate by ascending expert ID
+        # rather than using advanced assignment with duplicate indices.
+        order = np.argsort(top.ravel(), kind="stable")
+        rows, ranks = np.divmod(order, top.shape[1])
+        limit = 32 if self.w.kernel._expert_mm is not None else 1
+        i = start = 0
+        while i < len(unique):
             self.checkpoint()
-            rows, ranks = np.nonzero(top == expert)
-            selected = rotated[rows]
-            gate, up, down = (job.result() for job in jobs[3 * i : 3 * i + 3])
-            hidden = silu(self.w.kernel.mm(gate, 146, 512, selected)) * self.w.kernel.mm(
-                up, 146, 512, selected
+            end = i + 1
+            total = int(sizes[i])
+            while end < min(i + limit, len(unique)) and total + sizes[end] <= 512:
+                total += int(sizes[end])
+                end += 1
+            counts = sizes[i:end].tolist()
+            selected = rotated[rows[start : start + total]]
+
+            gate, up, down = (
+                [job.result() for job in jobs[3 * i + j : 3 * end : 3]] for j in range(3)
             )
-            branch = self.w.kernel.mm(down, 146, 2048, self.w.kernel.rotate(hidden, signs[:512]))
-            output[rows] += probs[rows, ranks, None] * branch
+            self.checkpoint()
+            hidden = silu(self.w.kernel.expert_mm(gate, counts, selected))
+            self.checkpoint()
+            hidden *= self.w.kernel.expert_mm(up, counts, selected)
+            self.checkpoint()
+            branch = self.w.kernel.expert_mm(
+                down, counts, self.w.kernel.rotate(hidden, signs[:512])
+            )
+            pos = 0
+            for count in counts:
+                indices = rows[start : start + count]
+                scores = probs[indices, ranks[start : start + count], None]
+                output[indices] += scores * branch[pos : pos + count]
+                start += count
+                pos += count
+            i = end
         return output
 
     def forward(self, ids: list[int], *, logits: bool = True) -> FloatArray:

@@ -127,7 +127,7 @@ async def check_cancel(model: PupsModel) -> bool:
     return ok
 
 
-def check_gateway() -> bool:
+def check_gateway(*, follow_up: bool = False) -> bool:
     """Isolated real Gateway probe. Never dispatch proposals or listen on a port."""
     import uvicorn
     from fastapi import FastAPI
@@ -143,6 +143,18 @@ def check_gateway() -> bool:
     hits: list[int] = []
     passed = 0
     first: float | None = None
+    answer: list[str] = []
+    prompts = [
+        "妳好，請只用繁體中文回答一句簡短的問候，不用工具。",  # noqa: RUF001
+        "再用繁體中文說一句簡短的晚安，不用工具。",  # noqa: RUF001
+    ]
+    if follow_up:
+        prompts.extend(
+            [
+                "假設故事裡的船名是「藍松果」。只回答「收到」，不用工具。",  # noqa: RUF001
+                "剛才故事裡的船叫什麼名字？只回答船名，不用工具。",  # noqa: RUF001
+            ]
+        )
 
     async def warm(model: PupsModel, request: ModelRequest) -> None:
         try:
@@ -174,8 +186,10 @@ def check_gateway() -> bool:
             nonlocal first
             if chunk.tool_call is not None:
                 raise RuntimeError("probe forbids tool execution")
-            if chunk.kind == "text" and first is None:
-                first = time.monotonic() - started
+            if chunk.kind == "text" and chunk.text:
+                if first is None:
+                    first = time.monotonic() - started
+                answer.append(chunk.text)
             send(chunk)
 
         print(
@@ -196,11 +210,9 @@ def check_gateway() -> bool:
                 raise TimeoutError("warmup did not complete")
             if failed.is_set():
                 return
-            for prompt in (
-                "妳好，請只用繁體中文回答一句簡短的問候，不用工具。",  # noqa: RUF001
-                "再用繁體中文說一句簡短的晚安，不用工具。",  # noqa: RUF001
-            ):
+            for turn, prompt in enumerate(prompts, 1):
                 first = None
+                answer.clear()
                 started = time.monotonic()
                 token = client.post(
                     "/v1/session", headers={"origin": "http://127.0.0.1:8000"}
@@ -219,17 +231,21 @@ def check_gateway() -> bool:
                     and first is not None
                     and total < 120
                     and len(hits) == passed + 1
+                    and (turn != 4 or "藍松果" in "".join(answer))
                 )
                 print(
                     json.dumps(
                         {
                             "pass": ok,
+                            "turn": turn,
+                            "synthetic_answer": "".join(answer),
                             "first_s": first,
                             "total_s": total,
                             "restored": hits,
                             "error": result.get("error"),
                             "peak_rss_mib": proc_value(Path("/proc/self/status"), "VmHWM") / 1024,
-                        }
+                        },
+                        ensure_ascii=False,
                     ),
                     flush=True,
                 )
@@ -244,7 +260,7 @@ def check_gateway() -> bool:
         patch.object(Session, "restore", reuse),
     ):
         serve()
-    return passed == 2
+    return passed == len(prompts)
 
 
 def main() -> int:
@@ -254,11 +270,14 @@ def main() -> int:
     parser.add_argument("--tokenizer", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--gateway", action="store_true", help="test two post-warmup 120s turns")
+    parser.add_argument("--follow-up", action="store_true", help="add two synthetic history turns")
     parser.add_argument("--compact-context", action="store_true", help="deduplicate local context")
     parser.add_argument(
         "--cache-prefix", action="store_true", help="also repeat the tool prompt with prefix reuse"
     )
     args = parser.parse_args()
+    if args.follow_up and not args.gateway:
+        parser.error("--follow-up requires --gateway")
     with tempfile.TemporaryDirectory() as tmp:
         env = {
             "SIRO_PUPS_ENABLED": "1",
@@ -286,7 +305,7 @@ def main() -> int:
                 SIRO_MODEL_MAX_OUTPUT_TOKENS="80",
             )
             with patch.dict(os.environ, env, clear=True):
-                return 0 if check_gateway() else 1
+                return 0 if check_gateway(follow_up=args.follow_up) else 1
         choice = choose_conversation_model(env, data_dir=Path(tmp))
         if not isinstance(choice.model, PupsModel):
             raise RuntimeError("wrong provider")
