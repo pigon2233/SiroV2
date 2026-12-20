@@ -79,3 +79,15 @@ cargo test --release --locked -j 1 synthetic_duplex_soak -- --ignored --nocaptur
   release 暖機 75 次 / 302.05 s，計分 100/100，中位數 220、p95 220、p99 240 ms，
   最慢 400 ms，RSS 三者均 6756 KiB。計分各輪均 5 FD（含列舉本身）、3 執行緒，
   未觀察到純播放誤停或近端保留不足；不推論長期無洩漏或真實誤判率為零。
+
+## 本機交接
+
+實作 `8c45cd53596030e097eddbf0301edf340714b2a5`，LOCAL_ONLY / NOT PUSHED。
+提交後有 `git-lfs` 不在 PATH 的 hook 警告，僅提交 Rust 與 Markdown，未改 LFS 或設定。
+本段未變動 Python、Rust 陪伴核心、Shell、契約、部署、正式帳號或任何預設開關。
+`SIRO_VOICE_DUPLEX=off` 回到原預設半雙工；若需連待機改動一併撤回，於獨立分支
+反向套用該實作並重跑測試。尚未合併、打標籤或部署。
+
+下一階段需另驗真人開口與外放、真實 GSV 和 35B 同時運作、近似同音高的弱聲、
+不同環境及更長時間的插話。分開量測 A08/A09、真值到起音事件、取消到最後輸出；
+本次虛擬合成單一間隔不能取代這些驗收。T16 仍為 PARTIAL。

@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-20 — ASTRA-AUDIO-SOAK（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
+
+- 修正連續播放時諧波回灌誤停及混音蓋掉近端起音。隔離 PipeWire 同程序各暖機 5 分鐘後，debug、release 各 100/100。release 虛擬近端至最後外放區塊中位數 / p95 / p99 為 220 / 220 / 240 ms，取樣 RSS 6756 KiB 不變。另測弱聲與音量交錯共 20/20，最慢 460 ms。
+- Rust 殼 `cargo test --locked` 26 通過、5 忽略（4 項另跑通過，真人錄音未跑），release 建置成功。待機 VAD 單幀微基準中位數 4431 → 3119 ns，非整機 CPU 降幅。
+- 未完成真人外放、真 GSV 併發與分段 SLO。下一步分開量測實際起音、取消與輸出清空；[重現方式、失敗紀錄與限制](collaboration/ASTRA-AUDIO-SOAK.md)。
+
 ## 2026-12-20 — ASTRA-PUPS-MEMORY（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - 修正提醒判斷搶先占用本機推論槽。選配 `SIRO_PUPS_FOREGROUND_PRIORITY=1`，實機輔助推論中斷後主工作 239 ms 開始，非語音回覆時間。
