@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-20 — ASTRA-PUPS-IO（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
+
+- 35B PTQ1_S 已完整下載並通過 SHA-256。`scripts/benchmark_pups_experts.py` 不依賴 PrismML，僅實驗，未接正式服務。
+- 40 層真 router、合成相關輸入第二步：逐筆讀 826.65 ms → 四線 304.96 ms → 四線快取 194.44 ms。第 0 層路由專家計算 372.26 → 104.30 ms，輸出相同。不是生成速度。
+- `ruff check --no-cache src tests scripts/benchmark_pups_experts.py`、`mypy src`（280 檔）與新增兩檔型別檢查通過，相關 `pytest -v` 22 passed。下一步驗證完整單層；尚未產生文字。詳見 [實機紀錄及限制](collaboration/ASTRA-PUPS-IO.md)。
+
 ## 2026-12-20 — ASTRA-QWEN4-PUPS（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - `scripts/probe_qwen4_pups.py`：固定 Loyal AI 35B PTQ1_S 檔案大小與 SHA-256；選配獨立 CPU server 測繁中、工具選擇、整次延遲、峰值 RSS 和讀盤量。不變更正式路由。
