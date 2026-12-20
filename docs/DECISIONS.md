@@ -1,5 +1,16 @@
 # 決策紀錄
 
+## ASTRA-PUPS-RUN / 2026-12-20 / 選配本機 35B 對話
+
+`SIRO_PUPS_ENABLED=1` 明確選用單一 `LOCAL_ONLY` 對話模型，優先於既有路由，
+無雲端或其他模型後備；預設關閉。仍使用原 ModelRequest / ModelChunk，沒有 HTTP 欄位變更。
+模型、分詞器、模板均固定雜湊；CPU 動態庫須由操作者另行指定可信本機建置路徑。
+初測 candidate 只說「你好」已需 3612 輸入 + 1536 回覆。上下文上限改為 8192 tokens
+（含回覆額度），沿用模型原有 QSA 每步 2048 個完整組內 token 加不完整尾組；超限明示失敗，
+不靜默截斷。每次請求重建狀態、同時只允許一次推論，取消停止後續運算。
+工具只能提出請求，不能越過 Policy / Runtime。這個設定不改動獨立的 Claude 背景工作、
+語音或設備服務。詳見 [隔離實驗紀錄](collaboration/ASTRA-PUPS-RUN.md)。
+
 ## UI-MOTION-03 / 2026-11-10 / 回覆動作 cue 沿用 body.v1
 
 回覆裡的動作標記在進聊天、TTS、工作記憶與 turn 紀錄之前去掉。cue 只用既有的

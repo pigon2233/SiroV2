@@ -1,5 +1,10 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-20 — ASTRA-PUPS-RUN（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
+
+- `SIRO_PUPS_ENABLED=1` 選配 Qwen4 35B A3B PTQ1_S CPU 本機對話；預設關閉，不替換背景 Claude 工作。40 層模型已實際輸出繁中及提出一次正確工具請求，未執行工具。
+- 初版 2048 tokens 不足以容納 SIRO 預設提示，已加 QSA 和 8192 預算。`ruff`、`mypy` 及 109 項回歸通過。完整長提示與全套測試結果待補；尚未達到即時對話。詳見 [實測與重跑](collaboration/ASTRA-PUPS-RUN.md)。
+
 ## 2026-12-20 — ASTRA-PUPS-IO（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - 35B PTQ1_S 已完整下載並通過 SHA-256。`scripts/benchmark_pups_experts.py` 不依賴 PrismML，僅實驗，未接正式服務。

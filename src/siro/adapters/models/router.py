@@ -703,6 +703,11 @@ def choose_conversation_model(
     clock: Callable[[], datetime] | None = None,
 ) -> ModelChoice:
     """Select the conversation model. Router flag 0 preserves the historical priority."""
+    if _flag(env, "SIRO_PUPS_ENABLED", default="0"):
+        from siro.adapters.models.pups import PupsModel
+
+        local = PupsModel.from_env(env)
+        return ModelChoice(local, local.name, Privacy.LOCAL_ONLY, None, None, False)
     route = chat_route(env)
     if not router_enabled(env):
         return _legacy_choice(env)

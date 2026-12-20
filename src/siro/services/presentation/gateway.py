@@ -2072,7 +2072,27 @@ def _run_gateway(
         token_budget: TokenBudget | None = None
         if native_enabled == "1" and backend != "offline":
             token_budget = UnavailableTokenBudget()
-            if (
+            if backend == "pups:qwen4-35b-a3b-ptq1_s":
+                from siro.adapters.models.pups import PupsModel
+                from siro.adapters.models.pups_runtime import CONTEXT
+                from siro.services.agent.context import ContextBudgetExceeded
+
+                if not isinstance(selected_provider, PupsModel):
+                    raise ContextBudgetUnavailable("Pups provider unavailable")
+                count_pups = selected_provider.count
+                pups_window = int(os.environ.get("SIRO_CONTEXT_WINDOW_TOKENS", str(CONTEXT)))
+                if not 1 <= pups_window <= CONTEXT:
+                    raise ValueError(f"Pups context window must be between 1 and {CONTEXT}")
+
+                class PupsBudget:
+                    def validate(self, request: ModelRequest) -> int:
+                        size = count_pups(request)
+                        if size > pups_window:
+                            raise ContextBudgetExceeded("Pups context window exceeded")
+                        return size
+
+                token_budget = PupsBudget()
+            elif (
                 choice.cloud_model == "openai/gpt-oss-20b"
                 and urlsplit(
                     os.environ.get("SIRO_OPENAI_BASE_URL", "https://api.groq.com/openai")
