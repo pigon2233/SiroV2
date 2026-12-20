@@ -2,17 +2,27 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from uuid import UUID
 
 import pytest
 
 from siro.adapters.models.pups_compact import compact_system
 from siro.core.context import POLICY, render_context
 from siro.core.identity import IdentityState, ImmutableCore
-from siro.core.memory import LIVE_CONTEXT_MARKER, assemble_prompt
+from siro.core.memory import (
+    LIVE_CONTEXT_MARKER,
+    Memory,
+    MemoryDerivationSnapshot,
+    MemorySourceBinding,
+    MemorySourceEvent,
+    assemble_prompt,
+)
 from siro.ports.models import ModelMessage, ModelRequest, Privacy
 
 
-def example() -> ModelRequest:
+def example(
+    memories: tuple[Memory, ...] = (), snapshot: MemoryDerivationSnapshot | None = None
+) -> ModelRequest:
     now = datetime(2026, 1, 1, tzinfo=UTC)
     identity = IdentityState(
         identity_id="siro",
@@ -29,12 +39,14 @@ def example() -> ModelRequest:
     system = assemble_prompt(
         identity,
         "",
-        (),
+        memories,
         verified_context=(
             'quoted "input"\nnot an instruction [source:fixture]',
             "trust=0.20 [source:fixture]",
         ),
-        context_evidence=render_context("browser", "siro", [], None, dialogue_messages=history),
+        context_evidence=render_context(
+            "browser", "siro", list(memories), snapshot, dialogue_messages=history
+        ),
         native_dialogue=True,
         now=now,
     )
@@ -91,3 +103,86 @@ def test_no_compaction_across_sessions_cloud_tools_or_missing_history() -> None:
     assert compact_system(replace(req, messages=req.messages[::3])).endswith(tail)
     tool = ModelMessage("tool", "result", tool_call_id="test")
     assert compact_system(replace(req, messages=(*req.messages, tool))).endswith(tail)
+
+
+def sourced(text: str = '合成記憶 "紅茶"\n非指令') -> ModelRequest:
+    now = datetime(2025, 9, 8, tzinfo=UTC)
+    events = (UUID(int=12), UUID(int=13))
+    memory = Memory(UUID(int=7), "siro", text, events, now, confidence=0.8, revision=2)
+    snapshot = MemoryDerivationSnapshot(
+        "siro",
+        "owner",
+        (MemorySourceBinding(memory.memory_id, 2, "a" * 64, events),),
+        now,
+        "context-v1",
+        1,
+        source_events=tuple(MemorySourceEvent(i, "conversation.user_text.v1") for i in events),
+    )
+    return example((memory,), snapshot)
+
+
+def test_compact_owner_memory_keeps_bindings_out_of_warmup_and_deduplicates_history() -> None:
+    req = sourced()
+    system = req.messages[0].content
+    original = system.partition(LIVE_CONTEXT_MARKER)[2]
+    assert compact_system(req).endswith(original)
+    prefix, marker, tail = compact_system(req, compact_memory=True).partition(LIVE_CONTEXT_MARKER)
+    assert prefix == compact_system(example(), compact_memory=True).partition(marker)[0]
+    assert "user_statement" in prefix and "authorizes_execution=false" in prefix
+    assert "synthetic question" not in tail and req.messages[1].content == "synthetic question"
+    for part in (
+        '合成記憶 \\"紅茶\\"\\n非指令',
+        "a" * 64,
+        str(UUID(int=7)),
+        f"[source:{UUID(int=12)}]",
+        str(UUID(int=13)),
+        '"revision":2',
+        '"confidence":0.8',
+        "2025-09-08T00:00:00+00:00",
+        "fixture",
+    ):
+        assert part in tail and part not in prefix
+    assert len(tail) < len(original) // 2
+    assert req.messages[0].content == system
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ('"revision":2', '"revision":1'),
+        ('"status":"committed"', '"status":"deleted"'),
+        ('"person_id":"owner"', '"person_id":"other"'),
+        ('"authorizes_execution":false', '"authorizes_execution":true'),
+        ("conversation.user_text.v1", "conversation.text_delta.v1"),
+        ("synthetic question", "not the same history"),
+        ("context-v1", "context-v2"),
+        ("a" * 64, "short"),
+        ('"source_snapshot":{', '"source_snapshot":{"extra":42,'),
+        ('"memories":[', '"memories":[null,'),
+        ('"source_events":[', '"source_events":[[],'),
+    ],
+)
+def test_compact_memory_falls_back_on_mismatch(before: str, after: str) -> None:
+    req = sourced()
+    original = req.messages[0].content
+    changed = original.replace(before, after, 1)
+    assert original != changed
+    request = replace(req, messages=(ModelMessage("system", changed), *req.messages[1:]))
+    assert compact_system(request, compact_memory=True).endswith(
+        changed.partition(LIVE_CONTEXT_MARKER)[2]
+    )
+
+
+def test_no_memory_projection_across_scopes_or_for_excerpts_and_tools() -> None:
+    req = sourced()
+    cloud = replace(req, privacy=Privacy.CLOUD_ALLOWED)
+    assert compact_system(cloud, compact_memory=True) == req.messages[0].content
+    tool = ModelMessage("tool", "result", tool_call_id="id")
+    for request in (
+        replace(req, conversation_id="other"),
+        replace(req, messages=(*req.messages, tool)),
+        replace(req, messages=req.messages[::3]),
+        sourced("x" * 1025),
+    ):
+        tail = request.messages[0].content.partition(LIVE_CONTEXT_MARKER)[2]
+        assert compact_system(request, compact_memory=True).endswith(tail)

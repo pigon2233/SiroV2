@@ -517,7 +517,7 @@ class IntegratedCompanion:
 
         while True:
             async with self._presentation_lock:
-                if not self.foreground_active:
+                if not self.foreground_active and not self._planning:
                     await emit({"type": "assistant_started", "session_id": session_id})
                     await emit({"type": "assistant_delta", "session_id": session_id, "text": line})
                     await emit(
@@ -610,11 +610,11 @@ class IntegratedCompanion:
         if speak:
             await self._speak(SpeechIntent(str(uuid4()), spoken, str(uuid4())))
 
-    async def _reminder_from_intent(self, session_id: str, text: str) -> None:
+    async def _reminder_from_intent(self, text: str) -> None:
         """Ask the model once whether the owner's message holds an event worth a reminder."""
         try:
             for _ in range(240):  # wait for the reply; never compete with it for the model
-                if session_id not in self._active_sessions:
+                if not self.foreground_active:
                     break
                 await asyncio.sleep(0.5)
             else:
@@ -891,15 +891,13 @@ class IntegratedCompanion:
                 self._run_ids[session_id], session_id, TurnState.CANCELLED, "superseded"
             )
         direct_command = _local_status_command(text) or _emotion_command(text)
+        check_reminder = False
         if direct_command is None and self.reminders is not None:
             reminder_reply = self.reminders.handle(text)
             if reminder_reply is not None:
                 direct_command = ("happy", reminder_reply)
-            elif may_hold_event(text):
-                # She decides from the conversation: checked after this reply is finished.
-                task = asyncio.create_task(self._reminder_from_intent(session_id, text))
-                self._background.add(task)
-                task.add_done_callback(self._background.discard)
+            else:
+                check_reminder = may_hold_event(text)
         plan_goal = _plan_goal(text) if direct_command is None else None
         if (
             plan_goal is None
@@ -952,6 +950,14 @@ class IntegratedCompanion:
         async def emit(message: dict[str, object], *, urgent: bool = False) -> None:
             await self._broadcast_stream(stream_id, message, urgent=urgent)
 
+        def schedule_reminder() -> None:
+            # Starting the classifier during preparation races foreground registration
+            # and can take the only CPU slot before the actual reply.
+            if check_reminder:
+                task = asyncio.create_task(self._reminder_from_intent(text))
+                self._background.add(task)
+                task.add_done_callback(self._background.discard)
+
         async with self._presentation_lock:
             self._active_sessions.add(session_id)
             await emit({"type": "assistant_started", "session_id": session_id})
@@ -975,6 +981,7 @@ class IntegratedCompanion:
             )
             await self._speak(SpeechIntent(str(uuid4()), reply, generation_id))
             self._active_sessions.discard(session_id)
+            schedule_reminder()
             return
 
         assert self._affect_repository is not None
@@ -1382,6 +1389,8 @@ class IntegratedCompanion:
                 await delta("".join(buffered_chunks))
             if agent_run.run_id in self._terminated:
                 return
+            if result.state is TurnState.COMPLETED:
+                schedule_reminder()
             if result.state is TurnState.COMPLETED and result.tool_calls:
                 await self._propose_tool_calls(session_id, result.tool_calls)
                 return

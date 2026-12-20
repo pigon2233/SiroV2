@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -80,6 +81,13 @@ def parse_tool(text: str, request: ModelRequest) -> ToolCall:
 
 class _Stopped(Exception):
     pass
+
+
+@dataclass(slots=True)
+class _Inference:
+    cancellation: CancellationToken
+    stop: threading.Event
+    interrupt: Callable[[], None] | None
 
 
 def _system_length(ids: list[int], live_start: int | None = None) -> int:
@@ -168,20 +176,24 @@ class PupsModel:
         *,
         cache_prefix: bool = False,
         compact_context: bool = False,
+        compact_memory: bool = False,
         keep_warm: bool = False,
+        foreground_priority: bool = False,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.library = library
         self.threads = threads
         self._compact_context = compact_context
+        self._compact_memory = compact_memory and compact_context
         self._keep_warm = keep_warm and cache_prefix
+        self._foreground_priority = foreground_priority
         self._weights: Weights | None = None
         self._format_lock = threading.Lock()
         self._busy = threading.Lock()
         self._warming: asyncio.Event | None = None
         self._warm_owner: str | None = None
-        self._active: tuple[CancellationToken, threading.Event] | None = None
+        self._active: _Inference | None = None
         self._codec: Tokenizer | None = None
         self._cache = _PrefixCache() if cache_prefix else None
 
@@ -203,7 +215,9 @@ class PupsModel:
             threads,
             cache_prefix=env.get("SIRO_PUPS_PREFIX_CACHE") == "1",
             compact_context=env.get("SIRO_PUPS_COMPACT_CONTEXT") == "1",
+            compact_memory=env.get("SIRO_PUPS_COMPACT_MEMORY") == "1",
             keep_warm=env.get("SIRO_PUPS_KEEP_WARM") == "1",
+            foreground_priority=env.get("SIRO_PUPS_FOREGROUND_PRIORITY") == "1",
         )
 
     def _encode(self, request: ModelRequest) -> tuple[Tokenizer, list[int], int | None]:
@@ -254,7 +268,7 @@ class PupsModel:
         if self._compact_context and request.messages:
             from siro.adapters.models.pups_compact import compact_system
 
-            messages[0]["content"] = compact_system(request)
+            messages[0]["content"] = compact_system(request, compact_memory=self._compact_memory)
         rendered = self._template.render(
             messages=messages, tools=tools, enable_thinking=False, add_generation_prompt=True
         )
@@ -463,37 +477,55 @@ class PupsModel:
             stop.set()
             queue.put_nowait(None)
 
+        interrupted = False
+
+        def interrupt() -> None:
+            nonlocal interrupted
+            interrupted = True
+            stop.set()
+            queue.put_nowait(None)
+
         # A barge-in may arrive after cancellation but before the CPU worker's
         # next checkpoint. Only wait for that worker, never queue behind live work.
         previous = self._active
         deadline = loop.time() + 1.0
         while not self._busy.acquire(blocking=False):
-            if (
-                previous is None
-                or self._active is not previous
-                or not (previous[0].cancelled or previous[1].is_set())
-                or loop.time() >= deadline
-            ):
+            if previous is None or self._active is not previous or loop.time() >= deadline:
                 raise RuntimeError("Pups model busy")
+            if not (previous.cancellation.cancelled or previous.stop.is_set()):
+                if not (request.conversation_id and request.messages and previous.interrupt):
+                    raise RuntimeError("Pups model busy")
+                previous.interrupt()
             await asyncio.sleep(0.01)
             if cancellation.cancelled:
                 return
-        self._active = (cancellation, stop)
+        auxiliary = (
+            self._foreground_priority
+            and request.privacy is Privacy.LOCAL_ONLY
+            and not request.conversation_id
+            and not request.messages
+            and not request.tools
+        )
+        active = self._active = _Inference(cancellation, stop, interrupt if auxiliary else None)
         try:
             loop.run_in_executor(None, worker)
         except BaseException:
+            self._active = None
             self._busy.release()
             raise
         watcher = asyncio.create_task(watch())
         try:
             while not cancellation.cancelled:
                 item = await queue.get()
+                if interrupted:
+                    raise RuntimeError("Pups auxiliary inference preempted")
                 if item is None or cancellation.cancelled:
                     break
                 if isinstance(item, Exception):
                     raise item
                 yield item
         finally:
+            active.interrupt = None
             stop.set()
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)

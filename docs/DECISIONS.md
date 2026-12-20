@@ -1,5 +1,20 @@
 # 決策紀錄
 
+## ASTRA-PUPS-MEMORY / 2026-12-20 / T07 帶來源的本機輸入
+
+`SIRO_PUPS_COMPACT_MEMORY=1` 另需既有 `SIRO_PUPS_COMPACT_CONTEXT=1`，預設關。
+只針對本機、同 session、owner 已提交且未節錄的使用者陳述；以來源綁定重建
+完整 `render_context` 與原生歷史投影，須逐字相符。把固定的 scope、事件角色及
+非授權語意放在共用說明，變動文字、引用、來源 hash、時間、版本等仍在 live 分界後。
+未知格式、工具續輪、跨隱私或不一致一律保留完整動態輸入。比對只確認序列化形狀，
+真實來源有效性仍由 Core 在 dispatch 前檢查；原始 ModelRequest、持久資料、TTL、
+更正與刪除流程不變。模型輸入的精簡表示不能作為寫入或執行授權。
+
+行程意圖判斷只在正常回答完成後排入背景，不得在登記前景之前競爭同一模型。
+`SIRO_PUPS_FOREGROUND_PRIORITY=1`（預設關）允許有 session 與原生訊息的主對話
+中斷無 session、無工具、無原生訊息的本機輔助推論。被中斷的呼叫以錯誤結束，
+不可將部分輸出當成完整判斷。最多等既有 1 秒釋放期限；不打斷另一段主對話。
+
 ## ASTRA-PUPS-BATCH / 2026-12-20 / T07 專家合批
 
 本機 Pups CPU 庫選配 `pups_expert_mm`，舊庫無符號時仍走原投影。僅合併同層、

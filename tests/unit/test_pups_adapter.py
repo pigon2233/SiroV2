@@ -354,6 +354,61 @@ def test_candidate_gateway_counts_local_request_before_dispatch(
         assert len(caches) == 1 and caches[0]._entry is None
 
 
+def test_gateway_reminder_waits_for_reply_and_yields_to_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from siro.services.presentation.gateway import main
+
+    for key in tuple(os.environ):
+        if key.startswith("SIRO_") or key == "GROQ_API_KEY":
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("SIRO_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SIRO_RUNTIME_PROFILE", "candidate")
+    monkeypatch.setenv("SIRO_CLAUDE_ENABLED", "0")
+    monkeypatch.setenv("SIRO_PUPS_ENABLED", "1")
+    monkeypatch.setenv("SIRO_AUTO_MEMORY", "0")
+    monkeypatch.setenv("SIRO_PUPS_FOREGROUND_PRIORITY", "1")
+    for key in ("SIRO_PUPS_MODEL", "SIRO_PUPS_TOKENIZER", "SIRO_PUPS_CPU_LIBRARY"):
+        monkeypatch.setenv(key, str(tmp_path / "unused"))
+    order = []
+    reminder = threading.Event()
+
+    def infer(
+        self: PupsModel,
+        request: ModelRequest,
+        stop: threading.Event,
+        send: Callable[[ModelChunk], None],
+    ) -> None:
+        if not request.conversation_id:
+            assert "行程助理" in request.prompt
+            order.append("reminder")
+            reminder.set()
+            assert stop.wait(3)
+            order.append("stopped")
+        else:
+            order.append("reply")
+            send(ModelChunk("text", "ok"))
+
+    def run(app: FastAPI, **kwargs: object) -> None:
+        with TestClient(app) as client:
+            token = client.post("/v1/session", headers={"origin": "http://127.0.0.1:8000"}).json()
+            headers = {"authorization": f"Bearer {token['token']}"}
+            for prompt in ("請記住：我的天文社代號是紫杉七號。", "你好"):  # noqa: RUF001
+                response = client.post(
+                    "/v1/conversations/A/turns", headers=headers, json={"text": prompt}
+                )
+                assert response.status_code == 200
+                result = client.get("/v1/agent-runs/A", headers=headers).json()
+                assert result["state"] == "completed" and result["error"] is None
+                assert reminder.wait(2)
+
+    monkeypatch.setattr(PupsModel, "count", lambda self, request: 4000)
+    monkeypatch.setattr(PupsModel, "_infer", infer)
+    monkeypatch.setattr(uvicorn, "run", run)
+    main()
+    assert order == ["reply", "reminder", "stopped", "reply"]
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -369,6 +424,60 @@ def test_candidate_gateway_counts_local_request_before_dispatch(
 def test_untrusted_or_incomplete_calls_are_rejected(text: str) -> None:
     with pytest.raises(ValueError):
         parse_tool(text, ModelRequest("read", "test", tools=(NOTE,)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("priority", [False, True])
+async def test_foreground_preempts_only_plain_auxiliary_work(
+    priority: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = PupsModel(tmp_path, tmp_path, tmp_path, 1, foreground_priority=priority)
+    live = ModelRequest(
+        "hello", "live", conversation_id="A", messages=(ModelMessage("user", "hi"),)
+    )
+    started = threading.Event()
+    released = threading.Event()
+    observed = []
+
+    def infer(
+        request: ModelRequest, stop: threading.Event, send: Callable[[ModelChunk], None]
+    ) -> None:
+        if request.generation_id == "live":
+            assert released.is_set()
+            send(ModelChunk("text", "new"))
+            return
+        started.set()
+        assert stop.wait(2)
+        send(ModelChunk("text", "stale"))
+        released.set()
+
+    async def collect(request: ModelRequest, token: CancellationToken) -> None:
+        async for chunk in model.stream(request, token):
+            observed.append(chunk)
+
+    monkeypatch.setattr(model, "_infer", infer)
+    for old in (
+        ModelRequest("other", "old", conversation_id="B"),
+        ModelRequest("tool", "old", tools=(NOTE,)),
+        ModelRequest("background", "old"),
+    ):
+        started.clear()
+        released.clear()
+        token = CancellationToken()
+        task = asyncio.create_task(collect(old, token))
+        assert await asyncio.to_thread(started.wait, 1)
+        if priority and not old.conversation_id and not old.tools:
+            await collect(live, CancellationToken())
+            with pytest.raises(RuntimeError, match="preempted"):
+                await asyncio.wait_for(task, 1)
+            assert [c.text for c in observed if c.kind == "text"] == ["new"]
+        else:
+            with pytest.raises(RuntimeError, match="busy"):
+                await collect(live, CancellationToken())
+            assert not released.is_set()
+            token.cancel()
+            await asyncio.wait_for(task, 1)
+        assert await asyncio.to_thread(released.wait, 1)
 
 
 @pytest.mark.asyncio
