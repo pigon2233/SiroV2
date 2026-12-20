@@ -17,13 +17,21 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 from siro.adapters.models.openai_compatible import ProviderOutputIncomplete, ProviderOutputTruncated
-from siro.ports.models import CancellationToken, ModelChunk, ModelRequest, Privacy, ToolCall
+from siro.ports.models import (
+    CancellationToken,
+    ModelChunk,
+    ModelMessage,
+    ModelRequest,
+    Privacy,
+    ToolCall,
+)
 
 if TYPE_CHECKING:
     from siro.adapters.models.pups_runtime import Prefix, Weights
 
 TOKENIZER_SHA = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
 TEMPLATE_SHA = "f8d89c92915c77f00d2fd3cf886f88d949db3685d7f870a93bf4439f0116571c"
+_LIVE_MARKER = "[SIRO_LIVE_CONTEXT]\n"  # siro.core.memory.LIVE_CONTEXT_MARKER
 _TOOL = re.compile(r"<tool_call>\s*<function=([\w.+-]+)>\s*(.*?)</function>\s*</tool_call>", re.S)
 _ARG = re.compile(r"<parameter=([\w.-]+)>\n?([^<>]*?)\n?</parameter>\s*")
 
@@ -125,10 +133,23 @@ class _PrefixCache:
                 return prefix
         return None
 
-    def put(self, owner: str, privacy: Privacy, prefix: Prefix) -> None:
+    def clear(self) -> None:
         with self._lock:
             if self._timer:
                 self._timer.cancel()
+            self._entry = self._timer = None
+
+    def put(self, owner: str, privacy: Privacy, prefix: Prefix, *, static: bool = False) -> None:
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+            elif self._entry and self._entry[3] is prefix:
+                # A successful foreground hit returns the immutable startup snapshot.
+                return
+            if static:
+                self._entry = (owner, privacy, float("inf"), prefix)
+                self._timer = None
+                return
             self._entry = (owner, privacy, time.monotonic() + 300, prefix)
             self._timer = threading.Timer(300, self._expire)
             self._timer.daemon = True
@@ -147,12 +168,14 @@ class PupsModel:
         *,
         cache_prefix: bool = False,
         compact_context: bool = False,
+        keep_warm: bool = False,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.library = library
         self.threads = threads
         self._compact_context = compact_context
+        self._keep_warm = keep_warm and cache_prefix
         self._weights: Weights | None = None
         self._format_lock = threading.Lock()
         self._busy = threading.Lock()
@@ -180,6 +203,7 @@ class PupsModel:
             threads,
             cache_prefix=env.get("SIRO_PUPS_PREFIX_CACHE") == "1",
             compact_context=env.get("SIRO_PUPS_COMPACT_CONTEXT") == "1",
+            keep_warm=env.get("SIRO_PUPS_KEEP_WARM") == "1",
         )
 
     def _encode(self, request: ModelRequest) -> tuple[Tokenizer, list[int], int | None]:
@@ -235,14 +259,13 @@ class PupsModel:
             messages=messages, tools=tools, enable_thinking=False, add_generation_prompt=True
         )
         encoded = codec.encode(rendered, add_special_tokens=False)
-        marker = "[SIRO_LIVE_CONTEXT]\n"  # siro.core.memory.LIVE_CONTEXT_MARKER
         live_start = None
         if (
             self._cache
             and request.messages
             and request.messages[0].role == "system"
-            and marker in request.messages[0].content
-            and (pos := rendered.find(marker.rstrip())) >= 0
+            and _LIVE_MARKER in request.messages[0].content
+            and (pos := rendered.find(_LIVE_MARKER.rstrip())) >= 0
         ):
             # Exclude even a token that straddles the marker boundary.
             live_start = encoded.char_to_token(pos)
@@ -251,10 +274,25 @@ class PupsModel:
     def count(self, request: ModelRequest) -> int:
         return len(self._encode(request)[1]) + request.max_output_tokens
 
+    def clear_prefix(self) -> None:
+        if self._cache:
+            self._cache.clear()
+        self._warm_owner = None
+
     async def warmup(self, request: ModelRequest) -> None:
         """A single startup prefill, with no logits, message history, or tool dispatch."""
         if not self._cache or not request.conversation_id or request.privacy != Privacy.LOCAL_ONLY:
             raise ValueError("Pups warmup requires scoped local caching")
+        if self._keep_warm and (
+            request.generation_id != "static-prefix"
+            or request.prompt
+            or len(request.messages) != 2
+            or request.messages[0].role != "system"
+            or not request.messages[0].content.endswith(_LIVE_MARKER)
+            or request.messages[0].content.count(_LIVE_MARKER) != 1
+            or request.messages[1] != ModelMessage("user")
+        ):
+            raise ValueError("expected static startup request")
         if not self._busy.acquire(blocking=False):
             return
         ready = self._warming = asyncio.Event()
@@ -266,6 +304,7 @@ class PupsModel:
             except asyncio.CancelledError:
                 stop.set()
                 await asyncio.gather(job, return_exceptions=True)
+                self.clear_prefix()
                 raise
         finally:
             self._busy.release()
@@ -321,7 +360,10 @@ class PupsModel:
                 cache = None
             if cache:
                 n = _system_length(ids, live_start) if owner else 0
-                prefix = cache.take(owner, request.privacy, ids[:n], borrow=bool(self._warm_owner))
+                if send is not None or not self._keep_warm:
+                    prefix = cache.take(
+                        owner, request.privacy, ids[:n], borrow=bool(self._warm_owner)
+                    )
                 if prefix:
                     session.restore(prefix)
                     ids = ids[n:]
@@ -334,7 +376,7 @@ class PupsModel:
             if send is None:
                 check()
                 if cache and owner and prefix:
-                    cache.put(owner, request.privacy, prefix)
+                    cache.put(owner, request.privacy, prefix, static=self._keep_warm)
                     self._warm_owner = owner
                 return
             while len(ids) > PREFILL:

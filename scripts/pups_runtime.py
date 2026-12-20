@@ -127,7 +127,7 @@ async def check_cancel(model: PupsModel) -> bool:
     return ok
 
 
-def check_gateway(*, follow_up: bool = False) -> bool:
+def check_gateway(*, follow_up: bool = False, idle_resume: bool = False) -> bool:
     """Isolated real Gateway probe. Never dispatch proposals or listen on a port."""
     import uvicorn
     from fastapi import FastAPI
@@ -167,6 +167,12 @@ def check_gateway(*, follow_up: bool = False) -> bool:
             ready.set()
 
     def reuse(session: Session, prefix: Prefix) -> None:
+        if not hits:
+            arrays = [*prefix.conv.values(), *prefix.states.values(), *prefix.index.values()]
+            for key, value in prefix.kv.values():
+                arrays.extend((key, value))
+            size = sum(a.nbytes for a in arrays) / MIB
+            print(json.dumps({"prefix_arrays_mib": size}), flush=True)
         hits.append(len(prefix.tokens))
         restore(session, prefix)
 
@@ -186,7 +192,8 @@ def check_gateway(*, follow_up: bool = False) -> bool:
             nonlocal first
             if chunk.tool_call is not None:
                 raise RuntimeError("probe forbids tool execution")
-            if chunk.kind == "text" and chunk.text:
+            # Idle maintenance can also call the model; it isn't the user's reply.
+            if request.conversation_id == "browser" and chunk.kind == "text" and chunk.text:
                 if first is None:
                     first = time.monotonic() - started
                 answer.append(chunk.text)
@@ -195,6 +202,7 @@ def check_gateway(*, follow_up: bool = False) -> bool:
         print(
             json.dumps(
                 {
+                    "foreground": request.conversation_id == "browser",
                     "tokens": model.count(request) - request.max_output_tokens,
                     "tools": len(request.tools),
                 }
@@ -211,6 +219,9 @@ def check_gateway(*, follow_up: bool = False) -> bool:
             if failed.is_set():
                 return
             for turn, prompt in enumerate(prompts, 1):
+                if idle_resume and turn == 2:
+                    print(json.dumps({"idle_before_turn_2_s": 305}), flush=True)
+                    time.sleep(305)
                 first = None
                 answer.clear()
                 started = time.monotonic()
@@ -271,13 +282,16 @@ def main() -> int:
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--gateway", action="store_true", help="test two post-warmup 120s turns")
     parser.add_argument("--follow-up", action="store_true", help="add two synthetic history turns")
+    parser.add_argument(
+        "--idle-resume", action="store_true", help="keep startup prefix and idle 305s after turn 1"
+    )
     parser.add_argument("--compact-context", action="store_true", help="deduplicate local context")
     parser.add_argument(
         "--cache-prefix", action="store_true", help="also repeat the tool prompt with prefix reuse"
     )
     args = parser.parse_args()
-    if args.follow_up and not args.gateway:
-        parser.error("--follow-up requires --gateway")
+    if (args.follow_up or args.idle_resume) and not args.gateway:
+        parser.error("--follow-up and --idle-resume require --gateway")
     with tempfile.TemporaryDirectory() as tmp:
         env = {
             "SIRO_PUPS_ENABLED": "1",
@@ -297,6 +311,7 @@ def main() -> int:
                 OMP_WAIT_POLICY="PASSIVE",
                 SIRO_DATA_DIR=tmp,
                 SIRO_PUPS_WARM_SESSION="browser",
+                SIRO_PUPS_KEEP_WARM="1" if args.idle_resume else "0",
                 SIRO_RUNTIME_PROFILE="candidate",
                 SIRO_TTS_WARM="0",
                 SIRO_CLAUDE_ENABLED="0",
@@ -305,7 +320,8 @@ def main() -> int:
                 SIRO_MODEL_MAX_OUTPUT_TOKENS="80",
             )
             with patch.dict(os.environ, env, clear=True):
-                return 0 if check_gateway(follow_up=args.follow_up) else 1
+                passed = check_gateway(follow_up=args.follow_up, idle_resume=args.idle_resume)
+                return 0 if passed else 1
         choice = choose_conversation_model(env, data_dir=Path(tmp))
         if not isinstance(choice.model, PupsModel):
             raise RuntimeError("wrong provider")

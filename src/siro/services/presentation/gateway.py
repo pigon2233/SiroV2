@@ -3216,8 +3216,12 @@ def _run_gateway(
 
     async def stop_controller() -> None:
         if warm_task is not None:
+            from siro.adapters.models.pups import PupsModel
+
             warm_task.cancel()
             await asyncio.gather(warm_task, return_exceptions=True)
+            if isinstance(selected_provider, PupsModel):
+                selected_provider.clear_prefix()
         gesture_controller.stop()
         if esp32_mqtt is not None:
             await esp32_mqtt.close()

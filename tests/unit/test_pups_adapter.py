@@ -17,7 +17,14 @@ from fastapi.testclient import TestClient
 from siro.adapters.models.pups import PupsModel, _PrefixCache, _Stopped, _system_length, parse_tool
 from siro.adapters.models.pups_runtime import END, FloatArray, Prefix, Session, Weights
 from siro.adapters.models.router import choose_conversation_model
-from siro.ports.models import CancellationToken, ModelChunk, ModelRequest, Privacy, ToolDefinition
+from siro.ports.models import (
+    CancellationToken,
+    ModelChunk,
+    ModelMessage,
+    ModelRequest,
+    Privacy,
+    ToolDefinition,
+)
 
 NOTE = ToolDefinition(
     "read_note",
@@ -44,6 +51,8 @@ def test_opt_in_is_local_even_when_cloud_is_configured(tmp_path: Path) -> None:
     choice = choose_conversation_model(env, data_dir=tmp_path)
     assert isinstance(choice.model, PupsModel)
     assert choice.model._cache is None
+    assert not choice.model._keep_warm
+    assert PupsModel.from_env({**env, "SIRO_PUPS_KEEP_WARM": "1"})._cache is None
     assert PupsModel.from_env({**env, "SIRO_PUPS_PREFIX_CACHE": "1"})._cache is not None
     assert choice.privacy is Privacy.LOCAL_ONLY
     assert choice.cloud_model is None and not choice.routed
@@ -159,6 +168,70 @@ def test_cache_reuses_exact_system_not_previous_turn_or_cancelled_state(
 
 
 @pytest.mark.asyncio
+async def test_only_static_warmup_survives_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    model = PupsModel(tmp_path, tmp_path, tmp_path, 1, cache_prefix=True, keep_warm=True)
+    model._weights = cast(Weights, object())
+    system = [248045, 8678, 198] + [17] * 130
+    tail = [55, END, 198, 248045, 846, 198, 101, END, 198]
+    batches = []
+
+    class Codec:
+        def decode(self, ids: list[int], *, skip_special_tokens: bool) -> str:
+            return "ok"
+
+    def forward(session: Session, ids: list[int], *, logits: bool = True) -> FloatArray:
+        batches.append(ids.copy())
+        session.tokens.extend(ids)
+        result = np.zeros(END + 1, "f4")
+        result[END if ids == [1] else 1] = 1
+        return result
+
+    monkeypatch.setattr(model, "_encode", lambda request: (Codec(), system + tail, len(system)))
+    monkeypatch.setattr(Session, "forward", forward)
+    fixed = ModelMessage("system", "identity\n[SIRO_LIVE_CONTEXT]\n")
+    warm = ModelRequest(
+        "", "static-prefix", messages=(fixed, ModelMessage("user")), conversation_id="A"
+    )
+    for messages in (
+        (fixed, ModelMessage("user", "history")),
+        (ModelMessage("system", fixed.content + "memory"), ModelMessage("user")),
+    ):
+        with pytest.raises(ValueError, match="static"):
+            await model.warmup(replace(warm, messages=messages))
+    await model.warmup(warm)
+    assert batches == [system]
+    cache = model._cache
+    assert cache and cache._timer is None
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now + 301)
+    for owner, privacy in (("B", Privacy.LOCAL_ONLY), ("A", Privacy.CLOUD_ALLOWED)):
+        assert cache.take(owner, privacy, system, borrow=True) is None
+    assert cache.take("A", warm.privacy, [*system, 55], borrow=True) is None
+    req = ModelRequest("new", "turn", conversation_id="A")
+    stop = threading.Event()
+    with pytest.raises(_Stopped):
+        model._infer(req, stop, lambda chunk: stop.set())
+    stop.clear()
+    tail[0] += 1
+    batches.clear()
+    model._infer(req, stop, lambda chunk: None)
+    assert batches == [tail, [1]]
+    assert cache._timer is None
+    system[3] += 1
+    batches.clear()
+    model._infer(req, stop, lambda chunk: None)
+    assert batches == [system, tail, [1]]
+    monkeypatch.setattr(time, "monotonic", lambda: now + 602)
+    assert cache.take("A", warm.privacy, system, borrow=True) is None
+    model.clear_prefix()
+    assert cache._entry is None and cache._timer is None
+
+
+@pytest.mark.asyncio
 async def test_warmup_never_decodes_and_shutdown_releases_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -221,13 +294,18 @@ def test_candidate_gateway_counts_local_request_before_dispatch(
     if size == 5148:
         monkeypatch.setenv("SIRO_PUPS_PREFIX_CACHE", "1")
         monkeypatch.setenv("SIRO_PUPS_WARM_SESSION", "A")
+        monkeypatch.setenv("SIRO_PUPS_KEEP_WARM", "1")
     for key in ("SIRO_PUPS_MODEL", "SIRO_PUPS_TOKENIZER", "SIRO_PUPS_CPU_LIBRARY"):
         monkeypatch.setenv(key, str(tmp_path / "unused"))
     dispatched = []
     warm: list[ModelRequest] = []
+    caches: list[_PrefixCache] = []
     ready = threading.Event()
 
     async def warmup(self: PupsModel, request: ModelRequest) -> None:
+        assert self._keep_warm and self._cache is not None
+        self._cache.put("A", request.privacy, Prefix((1,), {}, {}, {}, {}), static=True)
+        caches.append(self._cache)
         warm.append(request)
         ready.set()
         await asyncio.Event().wait()
@@ -272,6 +350,8 @@ def test_candidate_gateway_counts_local_request_before_dispatch(
     monkeypatch.setattr(uvicorn, "run", run)
     main()
     assert dispatched == ([] if size > 8192 else [Privacy.LOCAL_ONLY])
+    if size == 5148:
+        assert len(caches) == 1 and caches[0]._entry is None
 
 
 @pytest.mark.parametrize(

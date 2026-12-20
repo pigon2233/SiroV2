@@ -7,6 +7,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from statistics import median
 
 import numpy as np
 from numpy.typing import NDArray
@@ -15,10 +16,32 @@ from scripts.probe_qwen4_pups import MIB, proc_value
 from siro.adapters.models.pups_runtime import PREFILL, FloatArray, Kernel, Session, Weights
 
 
+def compare_experts(
+    session: Session, layer: str, inputs: FloatArray, expected: FloatArray, reference: Kernel
+) -> tuple[float, float]:
+    """Use the same verified weights and routing inputs; exclude the first (cold) call."""
+    current = session.w.kernel
+    samples: tuple[list[float], list[float]] = ([], [])
+    try:
+        for order in ((0, 1), (1, 0), (1, 0), (0, 1)):
+            for index in order:
+                session.w.kernel = (reference, current)[index]
+                start = time.perf_counter()
+                output = session.experts(layer, inputs)
+                samples[index].append(time.perf_counter() - start)
+                np.testing.assert_array_equal(output, expected)
+    finally:
+        session.w.kernel = current
+    return median(samples[0]), median(samples[1])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--library", type=Path, required=True)
+    parser.add_argument(
+        "--compare-experts", type=Path, help="alternate with a trusted reference library per layer"
+    )
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--tokens", type=int, default=768)
     parser.add_argument("--layers", type=int, default=4)
@@ -33,17 +56,19 @@ def main() -> None:
         ) -> FloatArray:
             start = time.perf_counter()
             result = super().expert_mm(matrices, counts, x)
-            if self._expert_mm is not None:
+            if self._expert_mm is not None and not comparing:
                 elapsed["mm_146"] += time.perf_counter() - start
             return result
 
         def mm(self, data: np.ndarray, kind: int, n: int, x: FloatArray) -> FloatArray:
             start = time.perf_counter()
             result = super().mm(data, kind, n, x)
-            if len(x) <= 192:
+            if len(x) <= 192 and not comparing:
                 elapsed[f"mm_{kind}"] += time.perf_counter() - start
             return result
 
+    comparing = False
+    reference = TimedKernel(args.compare_experts, args.threads) if args.compare_experts else None
     ids = np.random.default_rng(2026).integers(100, 40000, size=args.tokens).tolist()
     started = time.perf_counter()
     with args.model.open("rb") as file, ThreadPoolExecutor(6) as readers:
@@ -74,10 +99,16 @@ def main() -> None:
                     y = session.recurrent(p, z)
                     label = "recurrent"
                 elapsed[label] += time.perf_counter() - t
+                if part == "ffn" and reference:
+                    comparing = True
+                    old, new = compare_experts(session, p, z, y, reference)
+                    comparing = False
+                    elapsed["reference_expert_medians"] += old
+                    elapsed["current_expert_medians"] += new
                 x += (y[:, None, :] * inject[:, :, None]).reshape(x.shape)
             if not np.isfinite(x).all():
                 raise ValueError("non-finite output")
-            elapsed["wall"] = time.perf_counter() - start
+            elapsed["wall_with_comparison" if reference else "wall"] = time.perf_counter() - start
             print(
                 json.dumps(
                     {
