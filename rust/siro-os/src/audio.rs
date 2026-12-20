@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 mod duplex;
-use duplex::EchoPair;
+#[cfg(test)]
+mod virtual_room;
 pub use duplex::Mode;
+use duplex::{EchoPair, EchoReference};
 pub enum Capture {
     Onset {
         overlap: bool,
@@ -83,6 +85,7 @@ struct EnvelopePlayback {
     started_at: Instant,
     fps: f32,
     samples: Vec<f32>,
+    reference: Option<Arc<EchoReference>>,
 }
 
 /// Hands-free VAD parameters ported from `src/siro/services/presentation/static/pet.js`.
@@ -404,7 +407,7 @@ impl NativeAudio {
             return;
         }
 
-        let env_samples = extract_wav_envelope(bytes, 30);
+        let (env_samples, reference) = extract_wav_envelope(bytes, 30, self.aec_ready());
         let mut player = self.player.lock().unwrap();
         if !matches!(pending.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             let _ = std::fs::remove_file(path);
@@ -434,6 +437,7 @@ impl NativeAudio {
                     started_at: Instant::now(),
                     fps: 30.0,
                     samples: env_samples,
+                    reference: reference.map(Arc::new),
                 });
             }
         } else {
@@ -453,6 +457,7 @@ impl NativeAudio {
             Ok(Some(_)) | Err(_) => {
                 let cleanup = path.clone();
                 guard.active = None;
+                *self.envelope.lock().unwrap() = None;
                 let _ = std::fs::remove_file(cleanup);
                 false
             }
@@ -460,20 +465,28 @@ impl NativeAudio {
         }
     }
 
+    fn residual_echo(&self, frame: &[u8]) -> bool {
+        let reference = self.envelope.lock().unwrap().as_ref().and_then(|env| {
+            Some((
+                env.started_at.elapsed(),
+                Arc::clone(env.reference.as_ref()?),
+            ))
+        });
+        reference.is_some_and(|(elapsed, wave)| wave.matches(elapsed, frame))
+    }
+
     pub fn current_mouth_level(&self) -> f32 {
         if self.player.lock().unwrap().paused.is_some() {
             return 0.0;
         }
-        let mut guard = self.envelope.lock().unwrap();
+        let guard = self.envelope.lock().unwrap();
         let Some(pb) = guard.as_ref() else {
             return 0.0;
         };
         let idx = (pb.started_at.elapsed().as_secs_f32() * pb.fps) as usize;
-        if idx >= pb.samples.len() {
-            *guard = None;
-            return 0.0;
-        }
-        pb.samples[idx]
+        // The output device may still be draining its buffer after the last
+        // animation frame. Only the playback owner releases the echo reference.
+        pb.samples.get(idx).copied().unwrap_or(0.0)
     }
 
     pub fn stop_playback(&self) {
@@ -575,7 +588,16 @@ impl NativeAudio {
                 if !current() || permitted().is_none() {
                     continue;
                 }
-                let mut cmd = Command::new("pw-record");
+                // pw-record buffers raw stdout in 4096-byte blocks (128 ms at
+                // 16 kHz mono S16), independently of the PipeWire graph quantum.
+                let mut cmd =
+                    if mode != Mode::Off && std::path::Path::new("/usr/bin/stdbuf").is_file() {
+                        let mut cmd = Command::new("/usr/bin/stdbuf");
+                        cmd.args(["-o0", "pw-record"]);
+                        cmd
+                    } else {
+                        Command::new("pw-record")
+                    };
                 if let Some(echo) = &pair {
                     cmd.args([
                         "--target",
@@ -652,6 +674,11 @@ impl NativeAudio {
                         detector.reset();
                         None
                     } else {
+                        if linked && playing && !was_speaking && audio.residual_echo(&frame) {
+                            // Keep the frame clock and pre-roll continuous without
+                            // feeding our own voice to the detector or transcriber.
+                            frame.fill(0);
+                        }
                         detector.push(&frame)
                     };
                     if !current() {
@@ -810,14 +837,15 @@ pub fn wrap_pcm_as_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
     wav
 }
 
-fn extract_wav_envelope(bytes: &[u8], fps: usize) -> Vec<f32> {
+fn extract_wav_envelope(bytes: &[u8], fps: usize, aec: bool) -> (Vec<f32>, Option<EchoReference>) {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let mut pos = 12usize;
     let mut channels: u16 = 1;
     let mut sample_rate: u32 = 24000;
     let mut bits_per_sample: u16 = 16;
+    let mut linear_pcm = false;
     let mut pcm_data: &[u8] = &[];
 
     while pos + 8 <= bytes.len() {
@@ -831,6 +859,7 @@ fn extract_wav_envelope(bytes: &[u8], fps: usize) -> Vec<f32> {
         let data_start = pos + 8;
         let data_end = (data_start + chunk_size).min(bytes.len());
         if chunk_id == b"fmt " && data_end - data_start >= 16 {
+            linear_pcm = bytes[data_start..data_start + 2] == [1, 0];
             channels = u16::from_le_bytes([bytes[data_start + 2], bytes[data_start + 3]]);
             sample_rate = u32::from_le_bytes([
                 bytes[data_start + 4],
@@ -847,7 +876,7 @@ fn extract_wav_envelope(bytes: &[u8], fps: usize) -> Vec<f32> {
     }
 
     if bits_per_sample != 16 || sample_rate == 0 || channels == 0 || pcm_data.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let frames_per_bin = ((sample_rate as usize) / fps.max(1)).max(1);
     let bytes_per_frame = (channels as usize) * 2;
@@ -875,7 +904,12 @@ fn extract_wav_envelope(bytes: &[u8], fps: usize) -> Vec<f32> {
         out.push((rms * 4.2).clamp(0.0, 1.0));
         f = end;
     }
-    out
+    let reference = if aec && linear_pcm {
+        EchoReference::from_pcm(pcm_data, sample_rate as usize, channels as usize)
+    } else {
+        None
+    };
+    (out, reference)
 }
 
 #[cfg(test)]

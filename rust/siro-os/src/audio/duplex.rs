@@ -115,9 +115,97 @@ impl Drop for EchoPair {
     }
 }
 
+/// WebRTC may pass some of the first syllables while its filter adapts.
+/// Compare only the current player's recent waveform, never record microphone history.
+pub struct EchoReference(Vec<f32>);
+
+impl EchoReference {
+    const RATE: usize = 4000;
+
+    pub fn from_pcm(pcm: &[u8], rate: usize, channels: usize) -> Option<Self> {
+        if !(8000..=96000).contains(&rate) || !(1..=2).contains(&channels) {
+            return None;
+        }
+        let width = channels * 2;
+        let count = pcm.len() / width * Self::RATE / rate;
+        if count == 0 || count > 120 * Self::RATE {
+            return None;
+        }
+        let samples = (0..count)
+            .map(|i| {
+                let start = i * rate / Self::RATE * width;
+                let end = (i + 1) * rate / Self::RATE * width;
+                mean(&pcm[start..end])
+            })
+            .collect();
+        Some(Self(samples))
+    }
+
+    pub fn matches(&self, elapsed: Duration, frame: &[u8]) -> bool {
+        // 30 ms at 16 kHz, averaged to 4 kHz. Allow for child startup, buffering
+        // and acoustic delay. Compute outside the player lock, only while playing.
+        let mut mic = [0.0; 120];
+        if frame.len() != mic.len() * 8 {
+            return false;
+        }
+        let mut energy = 0.0;
+        for (sample, bytes) in mic.iter_mut().zip(frame.chunks_exact(8)) {
+            *sample = mean(bytes);
+            energy += *sample * *sample;
+        }
+        if energy < 1e-6 {
+            return false;
+        }
+        let now = (elapsed.as_secs_f64() * Self::RATE as f64) as usize;
+        let start = now.saturating_sub(Self::RATE / 2);
+        let end = (now + mic.len()).min(self.0.len());
+        let Some(recent) = self.0.get(start..end) else {
+            return false;
+        };
+        // Normalized correlation ignores changes in speaker volume. Do not
+        // suppress mixed frames merely because the speaker is loud.
+        recent.windows(mic.len()).any(|window| {
+            let mut cross = 0.0;
+            let mut power = 0.0;
+            for (&a, &b) in mic.iter().zip(window) {
+                cross += a * b;
+                power += b * b;
+            }
+            cross * cross > 0.82 * 0.82 * energy * power
+        })
+    }
+}
+
+fn mean(bytes: &[u8]) -> f32 {
+    let sum: i32 = bytes
+        .chunks_exact(2)
+        .map(|p| i16::from_le_bytes([p[0], p[1]]) as i32)
+        .sum();
+    sum as f32 / (bytes.len() / 2) as f32 / 32768.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_echo_is_not_near_end_speech() {
+        let pcm = |rate: usize, far: f32, near: f32| -> Vec<u8> {
+            (0..rate * 30 / 1000)
+                .flat_map(|i| {
+                    let t = i as f32 * std::f32::consts::TAU / rate as f32;
+                    ((far * (410.0 * t).sin() + near * (760.0 * t).sin()) as i16).to_le_bytes()
+                })
+                .collect()
+        };
+        let reference = EchoReference::from_pcm(&pcm(32000, 7000.0, 0.0), 32000, 1).unwrap();
+        let delay = Duration::from_millis(210);
+        assert!(reference.matches(delay, &pcm(16000, 1100.0, 0.0)));
+        assert!(!reference.matches(delay, &pcm(16000, 1100.0, 1400.0)));
+        assert!(!reference.matches(delay, &pcm(16000, 0.0, 900.0)));
+        assert!(!reference.matches(Duration::from_secs(1), &pcm(16000, 1100.0, 0.0)));
+        assert!(EchoReference::from_pcm(&[0; 8], 0, 1).is_none());
+    }
 
     #[test]
     fn speaker_capture_requires_both_halves_from_one_client() {
