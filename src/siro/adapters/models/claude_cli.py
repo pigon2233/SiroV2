@@ -9,6 +9,7 @@ that service (adapters do not depend on services).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -224,23 +225,35 @@ async def _default_runner(
         start_new_session=True,
     )
 
-    async def stop() -> None:
-        await cancellation.wait()
+    def terminate_owned_group() -> None:
         if process.returncode is None:
             try:
                 os.killpg(process.pid, 15)
-            except (ProcessLookupError, PermissionError):
-                process.kill()
+            except (AttributeError, ProcessLookupError, PermissionError):
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+
+    async def stop() -> None:
+        await cancellation.wait()
+        terminate_owned_group()
 
     watcher = asyncio.create_task(stop())
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
-    except TimeoutError:
-        if process.returncode is None:
-            try:
-                os.killpg(process.pid, 15)
-            except (ProcessLookupError, PermissionError):
-                process.kill()
+    except (TimeoutError, asyncio.CancelledError):
+        # Parent-task cancellation can arrive before the token watcher gets a
+        # timeslice. Drain the pipes and reap this one-shot group before returning.
+        terminate_owned_group()
+        try:
+            await asyncio.wait_for(process.communicate(), 0.5)
+        except TimeoutError:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, 9)
+                except (AttributeError, ProcessLookupError, PermissionError):
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
+            await process.wait()
         raise
     finally:
         watcher.cancel()

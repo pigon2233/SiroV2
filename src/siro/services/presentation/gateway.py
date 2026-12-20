@@ -1957,9 +1957,15 @@ def _run_gateway(
     body_transport = WebSocketBodyTransport()
     cloud_key = os.environ.get("SIRO_OPENAI_API_KEY")
     routing = router_enabled(os.environ)
+    pups_assist = (
+        runtime_profile == "candidate"
+        and os.environ.get("SIRO_PUPS_ENABLED") == "1"
+        and os.environ.get("SIRO_PUPS_CLAUDE_ASSIST") == "1"
+    )
+    assist_enabled = pups_assist and os.environ.get("SIRO_CLAUDE_ENABLED", "1") == "1"
     claude_binary_path = None
     claude_child_env = None
-    if routing:
+    if routing or assist_enabled:
         from siro.services.tools.claude import claude_binary
         from siro.services.tools.execution import restricted_environment
 
@@ -1982,7 +1988,7 @@ def _run_gateway(
 
     resident_workspace: Path | None = None
     resident_permissions: tuple[str, ...] = ()
-    if resident_enabled(os.environ):
+    if resident_enabled(os.environ) and not pups_assist:
         # D85: the resident main brain works in the brain workspace (SOUL/USER/MEMORY.md).
         from siro.brain import runner as brain_runner
         from siro.brain import workspace as brain_workspace
@@ -2217,7 +2223,7 @@ def _run_gateway(
                 )
     state.routes["audio"] = (
         "local:faster-whisper-small"
-        if local_whisper
+        if local_whisper and fallback_speech_to_text is None
         else "groq:whisper-large-v3-turbo"
         if speech_to_text
         else "disabled"
@@ -2765,7 +2771,36 @@ def _run_gateway(
 
     chat_model = model
     controller_privacy = privacy
-    if brain is not None and brain_service.chat_route_claude():
+    assistant = None
+    if assist_enabled and claude_binary_path is not None and claude_binary_path.is_file():
+        from siro.adapters.models.claude_cli import ClaudeCliModel
+        from siro.adapters.models.pups_assist import PupsAssist
+        from siro.adapters.models.router import DEFAULT_BUDGET, ClaudeBudget
+        from siro.services.agent.context import ContextBudgetExceeded
+
+        daily = os.environ.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS")
+        assistant = PupsAssist(
+            model,
+            ClaudeCliModel(
+                model=claude_model(),
+                binary=claude_binary_path,
+                environment=claude_child_env,
+                timeout=float(os.environ.get("SIRO_CLAUDE_TIMEOUT_SECONDS", "50")),
+            ),
+            ClaudeBudget(
+                data_dir / "claude-budget.json",
+                limit=int(os.environ.get("SIRO_CLAUDE_BUDGET_CALLS", str(DEFAULT_BUDGET))),
+                daily_limit=int(daily) if daily else None,
+            ),
+            enabled=lambda: bool(state.kill_switches.get("cloud", False)),
+            recoverable=(ContextBudgetExceeded,),
+            on_status=publish_route,
+            on_notice=notify_route,
+        )
+        chat_model = assistant
+    elif pups_assist:
+        state.routes["model_notice"] = "Claude 協作未啟用或找不到 CLI，使用本機模型。"  # noqa: RUF001
+    elif brain is not None and brain_service.chat_route_claude():
         # Chat answers through Claude; prompts are built cloud-safe (memories not marked
         # cloud_allowed stay out), and gemma takes over on any failure.
         chat_model = brain.wrap_chat(
@@ -2788,7 +2823,9 @@ def _run_gateway(
         situation_lines=work_context.prompt_lines,
         auto_authorize=lambda: state.authorization_mode == "full" and state.kill_switches["tools"],
     )
-    if route_model is not None:
+    if assistant is not None:
+        controller.assist_privacy_for = assistant.turn_privacy
+    elif route_model is not None:
         controller.turn_privacy_for = route_model.turn_privacy
         controller.chat_turn_to_groq = route_model.chat_turn_to_groq
 

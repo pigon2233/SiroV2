@@ -216,6 +216,7 @@ class IntegratedCompanion:
         self._body = body
         self._privacy = privacy
         self.turn_privacy_for: Callable[[str], Privacy] | None = None
+        self.assist_privacy_for: Callable[[str, str], Privacy] | None = None
         # Set by the gateway when SIRO_CHAT_ROUTE=groq: is this turn chat bound for Groq?
         self.chat_turn_to_groq: Callable[[str], bool] | None = None
         self._run_privacy: dict[str, Privacy] = {}
@@ -924,7 +925,11 @@ class IntegratedCompanion:
             plan_goal = None
         if plan_goal is not None:
             direct_command = ("neutral", "")
-        privacy = await self._privacy_for_turn(text)
+        privacy = (
+            self.assist_privacy_for(text, input_mode)
+            if self.assist_privacy_for is not None and direct_command is None
+            else await self._privacy_for_turn(text)
+        )
         recent_messages = None
         runtime_status = None
         if (
@@ -1313,7 +1318,13 @@ class IntegratedCompanion:
             tools = await route_tools(text, tools, recent_user_texts(recent_messages))
             if (tool_hint := unavailable_hint(text, tools)) is not None:
                 verified_preferences += (tool_hint,)
-            decided = await self._decide_tool(session_id, text, tools, recent_messages, privacy)
+            # An opt-in for a single Claude question is not permission for an additional
+            # cloud classifier to see recent messages.
+            decided = (
+                None
+                if self.assist_privacy_for is not None and privacy is Privacy.CLOUD_ALLOWED
+                else await self._decide_tool(session_id, text, tools, recent_messages, privacy)
+            )
             buffer_for_filter = self._companion.anti_sycophancy_active
             buffered_chunks: list[str] = []
 
