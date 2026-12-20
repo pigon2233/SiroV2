@@ -141,7 +141,7 @@ impl EchoReference {
         Some(Self(samples))
     }
 
-    pub fn matches(&self, elapsed: Duration, frame: &[u8]) -> bool {
+    pub fn matches(&self, elapsed: Duration, frame: &[u8], candidate: bool) -> bool {
         // 30 ms at 16 kHz, averaged to 4 kHz. Allow for child startup, buffering
         // and acoustic delay. Compute outside the player lock, only while playing.
         let mut mic = [0.0; 120];
@@ -162,18 +162,76 @@ impl EchoReference {
         let Some(recent) = self.0.get(start..end) else {
             return false;
         };
-        // Normalized correlation ignores changes in speaker volume. Do not
-        // suppress mixed frames merely because the speaker is loud.
-        recent.windows(mic.len()).any(|window| {
-            let mut cross = 0.0;
-            let mut power = 0.0;
-            for (&a, &b) in mic.iter().zip(window) {
-                cross += a * b;
-                power += b * b;
+        // The canceller can change its gain every 10 ms. Fit one gain per
+        // block at the SAME delay; require the same explained energy across
+        // the whole frame as the original normalized correlation.
+        let echo = recent.windows(mic.len()).any(|window| {
+            let mut explained = 0.0;
+            for (input, output) in mic.chunks_exact(40).zip(window.chunks_exact(40)) {
+                let mut cross = 0.0;
+                let mut power = 0.0;
+                for (&a, &b) in input.iter().zip(output) {
+                    cross += a * b;
+                    power += b * b;
+                }
+                if power > 0.0 {
+                    explained += cross * cross / power;
+                }
             }
-            cross * cross > 0.82 * 0.82 * energy * power
-        })
+            explained > 0.82 * 0.82 * energy
+        }) || narrow_residual(&mic, energy, recent);
+        echo && !(candidate && independent_component(&mic, energy, recent))
     }
+}
+
+// The canceller can change the relative strength of the fundamental and
+// overtone. Test two orthogonal bins on the same grid, then a half-bin shift.
+fn narrow_residual(mic: &[f32; 120], energy: f32, recent: &[f32]) -> bool {
+    [5, 6].into_iter().any(|start| {
+        let mut first = (0.0, 0.0);
+        let mut second = (0.0, 0.0);
+        for k in (start..120).step_by(2) {
+            let coeff = 2.0 * (std::f32::consts::PI * k as f32 / 120.0).cos();
+            let power = tone_energy(mic, coeff);
+            if power > first.0 {
+                second = first;
+                first = (power, coeff);
+            } else if power > second.0 {
+                second = (power, coeff);
+            }
+        }
+        let required = 0.82 * 0.82 * energy;
+        first.0 + second.0 > required
+            && recent.windows(mic.len()).step_by(60).any(|window| {
+                let minimum = 0.05 * window.iter().map(|x| x * x).sum::<f32>();
+                let present =
+                    |(power, coeff): (f32, f32)| tone_energy(window, coeff) >= power.max(minimum);
+                present(first) && (first.0 > required || present(second))
+            })
+    })
+}
+
+// Don't erase an emerging voice just because playback got louder. Look for a
+// substantial component absent from *all* recent playback windows.
+fn independent_component(mic: &[f32; 120], energy: f32, recent: &[f32]) -> bool {
+    (3..60).any(|k| {
+        let coeff = 2.0 * (std::f32::consts::TAU * k as f32 / 120.0).cos();
+        let power = tone_energy(mic, coeff);
+        power >= 0.10 * energy
+            && recent
+                .windows(mic.len())
+                .step_by(60)
+                .all(|window| power > 4.0 * tone_energy(window, coeff))
+    })
+}
+
+// Goertzel power normalized to the frame's sum-of-squares units.
+fn tone_energy(frame: &[f32], coeff: f32) -> f32 {
+    let (mut a, mut b) = (0.0, 0.0);
+    for &sample in frame {
+        (a, b) = (sample + coeff * a - b, a);
+    }
+    (a * a + b * b - coeff * a * b) * (2.0 / frame.len() as f32)
 }
 
 fn mean(bytes: &[u8]) -> f32 {
@@ -200,11 +258,78 @@ mod tests {
         };
         let reference = EchoReference::from_pcm(&pcm(32000, 7000.0, 0.0), 32000, 1).unwrap();
         let delay = Duration::from_millis(210);
-        assert!(reference.matches(delay, &pcm(16000, 1100.0, 0.0)));
-        assert!(!reference.matches(delay, &pcm(16000, 1100.0, 1400.0)));
-        assert!(!reference.matches(delay, &pcm(16000, 0.0, 900.0)));
-        assert!(!reference.matches(Duration::from_secs(1), &pcm(16000, 1100.0, 0.0)));
+        assert!(reference.matches(delay, &pcm(16000, 1100.0, 0.0), true));
+        assert!(!reference.matches(delay, &pcm(16000, 1100.0, 1400.0), false));
+        assert!(!reference.matches(delay, &pcm(16000, 0.0, 900.0), false));
+        assert!(!reference.matches(Duration::from_secs(1), &pcm(16000, 1100.0, 0.0), false));
         assert!(EchoReference::from_pcm(&[0; 8], 0, 1).is_none());
+    }
+
+    #[test]
+    fn both_residual_components_must_share_a_playback_window() {
+        let pair = |a: f32, b: f32| -> [f32; 120] {
+            std::array::from_fn(|i| {
+                let t = i as f32 * std::f32::consts::TAU / 4000.0;
+                a * (300.0 * t).sin() + b * (700.0 * t).sin()
+            })
+        };
+        let input = pair(0.01, -0.01);
+        let energy = input.iter().map(|x| x * x).sum();
+        assert!(narrow_residual(&input, energy, &pair(0.06, 0.03)));
+        let separate = [pair(0.06, 0.0), [0.0; 120], pair(0.0, 0.03)].concat();
+        assert!(!narrow_residual(&input, energy, &separate));
+    }
+
+    #[test]
+    fn isolated_overtone_needs_a_recent_and_stronger_playback_component() {
+        let delay = Duration::from_millis(180);
+        for pitch in [200.0, 325.0, 570.0] {
+            let pcm = |base: f32, overtone: f32, other: f32| -> Vec<u8> {
+                (0..480)
+                    .flat_map(|i| {
+                        let t = i as f32 * std::f32::consts::TAU / 16000.0;
+                        let x = base * (pitch * t).sin()
+                            + overtone * (2.0 * pitch * t).sin()
+                            + other * (910.0 * t).sin();
+                        (x as i16).to_le_bytes()
+                    })
+                    .collect()
+            };
+            let playback = pcm(6000.0, 2000.0, 0.0);
+            let reference = EchoReference::from_pcm(&playback, 16000, 1).unwrap();
+            let residual = pcm(0.0, 300.0, 0.0);
+            assert!(reference.matches(delay, &residual, true));
+            assert!(!reference.matches(Duration::from_secs(1), &residual, false));
+            assert!(!reference.matches(delay, &pcm(0.0, 4000.0, 0.0), false));
+            assert!(!reference.matches(delay, &pcm(0.0, 300.0, 280.0), false));
+            let weak = EchoReference::from_pcm(&pcm(6000.0, 400.0, 0.0), 16000, 1).unwrap();
+            assert!(!weak.matches(delay, &residual, false));
+        }
+    }
+
+    #[test]
+    fn varying_cancellation_gain_preserves_independent_speech() {
+        let pcm = |gain: [f32; 3], voice: f32| -> Vec<u8> {
+            (0..480)
+                .flat_map(|i| {
+                    let t = i as f32 * std::f32::consts::TAU / 16000.0;
+                    let speaker = (300.0 * t).sin() + 0.3 * (600.0 * t).sin();
+                    let near = (500.0 * t).sin() + 0.5 * (1000.0 * t).sin();
+                    ((gain[i / 160] * speaker + voice * near) as i16).to_le_bytes()
+                })
+                .collect()
+        };
+        let reference = EchoReference::from_pcm(&pcm([6000.0; 3], 0.0), 16000, 1).unwrap();
+        let delay = Duration::from_millis(140);
+        let gain = [1600.0, 30.0, 120.0];
+        assert!(reference.matches(delay, &pcm(gain, 0.0), false));
+        assert!(!reference.matches(delay, &pcm(gain, 900.0), false));
+        assert!(!reference.matches(delay, &pcm([0.0; 3], 100.0), false));
+        let mixed = pcm([2000.0; 3], 900.0);
+        assert!(reference.matches(delay, &mixed, false));
+        assert!(!reference.matches(delay, &mixed, true));
+        let silent = EchoReference::from_pcm(&[0; 960], 16000, 1).unwrap();
+        assert!(!silent.matches(delay, &pcm(gain, 0.0), false));
     }
 
     #[test]

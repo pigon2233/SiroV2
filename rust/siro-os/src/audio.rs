@@ -221,7 +221,7 @@ struct UtteranceDetector {
     band: Vec<f32>,
     clipped: f32,
     levels: VecDeque<f32>,
-    preroll: VecDeque<Vec<u8>>,
+    preroll: VecDeque<u8>,
     captured: Vec<u8>,
     speaking: bool,
     loud_ms: f32,
@@ -240,7 +240,7 @@ impl UtteranceDetector {
             band: vec![0.0; VAD_FRAME_SAMPLES * 2],
             clipped: 0.0,
             levels: VecDeque::with_capacity(VAD_FLOOR_WINDOW + 1),
-            preroll: VecDeque::with_capacity(VAD_PREROLL_FRAMES + 1),
+            preroll: VecDeque::with_capacity(VAD_PREROLL_FRAMES * VAD_FRAME_BYTES),
             captured: Vec::new(),
             speaking: false,
             loud_ms: 0.0,
@@ -300,9 +300,43 @@ impl UtteranceDetector {
     }
 
     fn floor(&self) -> f32 {
-        let mut sorted: Vec<f32> = self.levels.iter().copied().collect();
-        sorted.sort_by(f32::total_cmp);
-        sorted.get(sorted.len() / 10).copied().unwrap_or(0.0)
+        let n = self.levels.len();
+        if n == 0 {
+            return 0.0;
+        }
+        // Only the tenth percentile is needed. Keep the sliding window in time order.
+        let mut scratch = [0.0; VAD_FLOOR_WINDOW];
+        let (a, b) = self.levels.as_slices();
+        scratch[..a.len()].copy_from_slice(a);
+        scratch[a.len()..n].copy_from_slice(b);
+        *scratch[..n]
+            .select_nth_unstable_by(n / 10, f32::total_cmp)
+            .1
+    }
+
+    fn push_preroll(&mut self, frame: &[u8]) {
+        debug_assert_eq!(frame.len(), VAD_FRAME_BYTES);
+        if self.preroll.len() == VAD_PREROLL_FRAMES * VAD_FRAME_BYTES {
+            self.preroll.drain(..VAD_FRAME_BYTES);
+        }
+        self.preroll.extend(frame);
+    }
+
+    /// A confirmed playback frame isn't room silence. Don't learn it as the
+    /// noise floor or let filter ringing bridge unrelated bursts of residual echo.
+    fn suppress_echo(&mut self) {
+        debug_assert!(!self.speaking);
+        self.loud_ms = 0.0;
+        self.mic_hot = false;
+        self.high_pass.z.fill(0.0);
+        self.low_pass.z.fill(0.0);
+        self.band.fill(0.0);
+        self.clipped *= 0.97;
+        if self.settle > 0 {
+            self.settle -= 1;
+        } else {
+            self.push_preroll(&[0; VAD_FRAME_BYTES]);
+        }
     }
 
     /// Feed one frame; returns the utterance's PCM once it has ended.
@@ -324,10 +358,7 @@ impl UtteranceDetector {
         self.mic_hot = level > start && self.is_voiced();
 
         if !self.speaking {
-            self.preroll.push_back(frame.to_vec());
-            if self.preroll.len() > VAD_PREROLL_FRAMES {
-                self.preroll.pop_front();
-            }
+            self.push_preroll(frame);
             if self.levels.len() < VAD_FLOOR_MIN_HISTORY {
                 return None;
             }
@@ -340,7 +371,7 @@ impl UtteranceDetector {
                 self.speaking = true;
                 self.quiet_ms = 0.0;
                 self.spoken_ms = self.loud_ms;
-                self.captured = self.preroll.drain(..).flatten().collect();
+                self.captured.extend(self.preroll.drain(..));
             }
             return None;
         }
@@ -465,14 +496,14 @@ impl NativeAudio {
         }
     }
 
-    fn residual_echo(&self, frame: &[u8]) -> bool {
+    fn residual_echo(&self, frame: &[u8], candidate: bool) -> bool {
         let reference = self.envelope.lock().unwrap().as_ref().and_then(|env| {
             Some((
                 env.started_at.elapsed(),
                 Arc::clone(env.reference.as_ref()?),
             ))
         });
-        reference.is_some_and(|(elapsed, wave)| wave.matches(elapsed, frame))
+        reference.is_some_and(|(elapsed, wave)| wave.matches(elapsed, frame, candidate))
     }
 
     pub fn current_mouth_level(&self) -> f32 {
@@ -673,12 +704,14 @@ impl NativeAudio {
                     let finished = if busy || Instant::now() < hold_until {
                         detector.reset();
                         None
+                    } else if linked
+                        && playing
+                        && !was_speaking
+                        && audio.residual_echo(&frame, detector.loud_ms >= 2.0 * VAD_FRAME_MS)
+                    {
+                        detector.suppress_echo();
+                        None
                     } else {
-                        if linked && playing && !was_speaking && audio.residual_echo(&frame) {
-                            // Keep the frame clock and pre-roll continuous without
-                            // feeding our own voice to the detector or transcriber.
-                            frame.fill(0);
-                        }
                         detector.push(&frame)
                     };
                     if !current() {
@@ -1021,6 +1054,85 @@ mod tests {
             assert!(!audio.is_playing());
             assert_eq!(audio.current_mouth_level(), 0.0);
         }
+    }
+
+    #[test]
+    fn confirmed_echo_breaks_false_onset_without_masking_a_quiet_interruption() {
+        let mut d = UtteranceDetector::new();
+        run(&mut d, 0..100, 0.0004, 0.0, 0.0);
+        let room = d.levels.clone();
+        for _ in 0..50 {
+            d.suppress_echo();
+        }
+        assert_eq!(d.levels, room);
+
+        // Two 90 ms bursts straddling a confirmed playback frame cannot
+        // combine into a 150 ms onset, even if the filter was still ringing.
+        for i in [100, 104] {
+            run(&mut d, i..i + 3, 0.0004, 0.04, 0.0);
+            assert!(d.mic_hot && !d.speaking);
+            d.suppress_echo();
+            assert!(!d.mic_hot);
+            assert_eq!(d.loud_ms, 0.0);
+        }
+        run(&mut d, 108..113, 0.0004, 0.002, 0.0);
+        assert!(d.speaking);
+        let onset = d.captured.len() - 5 * VAD_FRAME_BYTES;
+        assert_eq!(
+            &d.captured[onset - VAD_FRAME_BYTES..onset],
+            &[0; VAD_FRAME_BYTES]
+        );
+        assert_eq!(
+            &d.captured[onset..onset + VAD_FRAME_BYTES],
+            frame(108, 0.0004, 0.002, 0.0)
+        );
+    }
+
+    #[test]
+    fn floor_and_pre_roll_match_sorted_history_after_wrap() {
+        let mut detector = UtteranceDetector::new();
+        assert_eq!(detector.floor(), 0.0);
+        for i in 0..(VAD_FLOOR_WINDOW * 3) {
+            detector.push(&frame(i, 0.004, 0.0, 0.0));
+            let mut levels: Vec<_> = detector.levels.iter().copied().collect();
+            levels.sort_by(f32::total_cmp);
+            assert_eq!(
+                detector.floor(),
+                levels.get(levels.len() / 10).copied().unwrap_or(0.0)
+            );
+        }
+        let mut i = VAD_FLOOR_WINDOW * 3;
+        let start = i;
+        while !detector.speaking {
+            assert!(i < start + 10);
+            detector.push(&frame(i, 0.004, 0.025, 0.0));
+            i += 1;
+        }
+        let expected: Vec<_> = (i - VAD_PREROLL_FRAMES..i)
+            .flat_map(|j| frame(j, 0.004, if j < start { 0.0 } else { 0.025 }, 0.0))
+            .collect();
+        assert_eq!(detector.captured, expected);
+    }
+
+    #[test]
+    #[ignore = "release-mode microbenchmark; synthetic idle PCM, no audio devices"]
+    fn synthetic_idle_vad_cost() {
+        let frames: Vec<_> = (0..257).map(|i| frame(i, 0.004, 0.0, 0.0)).collect();
+        let mut detector = UtteranceDetector::new();
+        let mut timings = Vec::new();
+        for run in 0..8 {
+            let start = Instant::now();
+            for input in frames.iter().cycle().take(20_000) {
+                assert!(detector.push(std::hint::black_box(input)).is_none());
+            }
+            let elapsed = start.elapsed().as_nanos() / 20_000;
+            assert!(!detector.speaking);
+            if run != 0 {
+                timings.push(elapsed);
+            }
+        }
+        timings.sort_unstable();
+        eprintln!("idle VAD ns/frame: {timings:?}, median={}", timings[3]);
     }
 
     #[test]

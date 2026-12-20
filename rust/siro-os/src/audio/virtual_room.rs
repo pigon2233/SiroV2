@@ -6,10 +6,32 @@ use std::thread;
 #[test]
 #[ignore = "requires bwrap, PipeWire with WebRTC, WirePlumber and dbus-run-session"]
 fn synthetic_barge_in() {
+    isolated("synthetic_barge_in", Scenario::Single);
+}
+
+#[test]
+#[ignore = "isolated PipeWire: soft voice and staggered volume envelopes"]
+fn synthetic_mixed_levels() {
+    isolated("synthetic_mixed_levels", Scenario::Mixed);
+}
+
+#[test]
+#[ignore = "isolated PipeWire: 5 minute warmup plus 100 interruptions in one capture session"]
+fn synthetic_duplex_soak() {
+    isolated("synthetic_duplex_soak", Scenario::Soak);
+}
+
+enum Scenario {
+    Single,
+    Mixed,
+    Soak,
+}
+
+fn isolated(test: &str, scenario: Scenario) {
     if std::env::current_exe().unwrap() == std::path::Path::new("/siro-audio-test") {
         assert!(!std::path::Path::new("/dev/snd").exists());
         assert_eq!(std::env::var("PIPEWIRE_RUNTIME_DIR").unwrap(), "/tmp");
-        room();
+        room(scenario);
         return;
     }
     let status = Command::new("bwrap")
@@ -37,12 +59,16 @@ fn synthetic_barge_in() {
         .args(["/siro-audio-test", "--chdir", "/tmp", "--"])
         .args([
             "timeout",
-            "25",
+            match scenario {
+                Scenario::Single => "25",
+                Scenario::Mixed => "75",
+                Scenario::Soak => "1200",
+            },
             "dbus-run-session",
             "--",
             "/siro-audio-test",
         ])
-        .args(["--ignored", "synthetic_barge_in", "--nocapture"])
+        .args(["--ignored", test, "--nocapture"])
         .status()
         .unwrap();
     assert!(status.success(), "isolated audio test failed: {status}");
@@ -66,13 +92,14 @@ fn wait_for(name: &str, ready: impl Fn() -> bool) {
 }
 
 // Keep changing the pitch and amplitude so a stationary tone is not the echo test.
-fn signal(hz: f32, seconds: f32) -> Vec<u8> {
+fn signal(hz: f32, seconds: f32, gain: f32, shift: f32) -> Vec<u8> {
     let pcm: Vec<u8> = (0..(VAD_RATE as f32 * seconds) as usize)
         .flat_map(|i| {
             let t = i as f32 / VAD_RATE as f32;
             let phase = std::f32::consts::TAU * hz * t + 4.0 * (14.0 * t).sin();
-            let x = (phase.sin() + 0.4 * (phase * 2.0).sin()) * (0.6 + 0.4 * (21.0 * t).sin());
-            ((x * 4200.0) as i16).to_le_bytes()
+            let x =
+                (phase.sin() + 0.4 * (phase * 2.0).sin()) * (0.6 + 0.4 * (21.0 * t + shift).sin());
+            ((x * gain) as i16).to_le_bytes()
         })
         .collect();
     wrap_pcm_as_wav(&pcm, VAD_RATE, 1)
@@ -92,7 +119,7 @@ fn tone(block: &[u8], hz: f32) -> f32 {
     re.hypot(im) / 320.0
 }
 
-fn room() {
+fn room(scenario: Scenario) {
     let _server = Daemon(Command::new("pipewire").spawn().unwrap());
     wait_for("private PipeWire", || {
         std::path::Path::new("/tmp/pipewire-0").exists()
@@ -153,8 +180,66 @@ fn room() {
     );
     wait_for("paired WebRTC capture", || audio.aec_ready());
     thread::sleep(Duration::from_millis(1250)); // detector startup + initial noise history
+    let standard = || trial(&audio, &rx, 4200.0, 0.0);
+    match scenario {
+        Scenario::Single => {
+            standard();
+        }
+        Scenario::Mixed => {
+            for _ in 0..5 {
+                trial(&audio, &rx, 2200.0, 0.0);
+                trial(&audio, &rx, 4200.0, -1.5);
+            }
+        }
+        Scenario::Soak => {
+            let started = Instant::now();
+            let mut warmups = 0;
+            while started.elapsed() < Duration::from_secs(300) {
+                standard();
+                warmups += 1;
+                eprintln!("warmup {warmups}: {:?}", started.elapsed());
+            }
+            let (fds, threads, rss) = resources();
+            let mut peak = rss;
+            let mut latency = Vec::with_capacity(100);
+            for i in 1..=100 {
+                latency.push(standard());
+                let (open, running, current) = resources();
+                peak = peak.max(current);
+                eprintln!("trial {i}: fds={open} threads={running} rss_kib={current}");
+                assert_eq!((open, running), (fds, threads), "capture resources changed");
+            }
+            latency.sort_unstable();
+            eprintln!(
+                "100 trials: median={} p95={} p99={} ms; RSS KiB start={rss} peak={peak} end={}",
+                (latency[49] + latency[50]) / 2,
+                latency[94],
+                latency[98],
+                resources().2,
+            );
+        }
+    }
+    audio.stop_auto_vad();
+}
+
+// Only the Rust test process, sampled after dropping the temporary player and observers.
+fn resources() -> (usize, usize, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let rss = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .unwrap();
+    (
+        std::fs::read_dir("/proc/self/fd").unwrap().count(),
+        std::fs::read_dir("/proc/self/task").unwrap().count(),
+        rss.split_whitespace().next().unwrap().parse().unwrap(),
+    )
+}
+
+fn trial(audio: &NativeAudio, rx: &mpsc::Receiver<Capture>, gain: f32, shift: f32) -> i32 {
+    assert!(audio.aec_ready(), "capture lost the paired sink");
     let mut pending = audio.reserve_speech();
-    audio.play_bytes(&signal(245.0, 8.0), &mut pending);
+    audio.play_bytes(&signal(245.0, 8.0, 4200.0, 0.0), &mut pending);
     // Positive control: the raw mic must actually hear the speaker during this test.
     let mut raw = Daemon(
         Command::new("pw-record")
@@ -184,7 +269,7 @@ fn room() {
         Err(_) => assert!(audio.is_playing(), "player exited before near-end speech"),
     }
 
-    std::fs::write("/tmp/near.wav", signal(413.0, 0.65)).unwrap();
+    std::fs::write("/tmp/near.wav", signal(413.0, 0.65, gain, shift)).unwrap();
     let start = Instant::now();
     let mut voice = Daemon(
         Command::new("pw-play")
@@ -241,5 +326,11 @@ fn room() {
     );
     drop(clip);
     assert!(audio.player.lock().unwrap().active.is_none());
-    audio.stop_auto_vad();
+    assert!(
+        std::fs::read_dir(private_audio_dir())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    (far as i32 - near as i32) * 20
 }
