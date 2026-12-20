@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-20 — ASTRA-PUPS-LATENCY（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
+
+- 加速 PTQ1_S CPU 預填、遞迴運算及詞嵌入查表；選配 `SIRO_PUPS_WARM_SESSION=browser`，限已開啟本機 Pups 及前綴快取的 candidate Gateway。只預先計算靜態提示，不讀對話記憶或執行工具。
+- 實機 35B、六工具合成情境、保留 120 秒期限。兩次獨立預熱約 256、260 秒；暖機後兩輪各為 76.14 / 95.74 秒及 78.46 / 101.11 秒。冷啟動到首輪完成仍需約 332–338 秒。閒置 5 分鐘失效及長對話仍有逾時風險，未達即時陪伴要求，不建議部署。
+- C++ 嚴格編譯、ruff、mypy（286 檔）、相關 pytest 120 通過，全套 4081 通過、26 跳過、0 失敗。下一步驗證閒置後恢復及長對話的重算成本。詳見[實機量測、命令與限制](collaboration/ASTRA-PUPS-LATENCY.md)。
+
 ## 2026-12-20 — ASTRA-PUPS-RUN（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - `SIRO_PUPS_ENABLED=1` 選配 Qwen4 35B A3B PTQ1_S CPU 本機對話；預設關閉，不替換背景 Claude 工作。40 層模型已實際輸出繁中及提出一次正確工具請求，未執行工具。
