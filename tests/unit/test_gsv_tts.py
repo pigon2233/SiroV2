@@ -5,14 +5,19 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import sys
 import wave
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from starlette.types import Message, Scope
 
 from siro.services.audio.gsv_tts import GsvLocalTTS, _to_worker_arg, gsv_from_env
 from siro.services.audio.melo_tts import FallbackTTS
+from siro.services.presentation.gateway_hub import GatewayState
+from siro.services.presentation.routes_audio import register_audio_routes
 
 FAKE_WORKER = r"""
 import base64, io, json, sys, wave
@@ -122,6 +127,76 @@ def test_worker_that_dies_is_restarted(tmp_path: Path) -> None:
             await tts.render("你好。")
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_disconnect_reaps_only_the_active_gsv_worker(tmp_path: Path) -> None:
+    tts = make_tts(
+        tmp_path,
+        FAKE_WORKER.replace(
+            'if req["text"].startswith("壞"):',
+            'if req["text"].startswith("舊"):\n'
+            '        print("in-flight", file=sys.stderr, flush=True)\n'
+            "        sys.stdin.readline()\n"
+            '    if req["text"].startswith("壞"):',
+        ),
+    )
+    state = GatewayState()
+    state.routes["tts"] = "local:gsv-v2proplus:siro-v3+fallback:local:synthetic"
+    app = FastAPI()
+    register_audio_routes(
+        app,
+        gateway_state=state,
+        require_origin=lambda _: None,
+        require_token=lambda _: None,
+        speech_to_text=None,
+        fallback_speech_to_text=None,
+        text_to_speech=FallbackTTS(tts),
+    )
+    scope: Scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/audio/speech",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    sent = False
+    disconnected = asyncio.Event()
+
+    async def receive() -> Message:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": json.dumps({"text": "舊語音"}).encode()}
+        if disconnected.is_set():
+            return {"type": "http.disconnect"}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        pytest.fail(f"unexpected response {message['type']}")
+
+    task = asyncio.create_task(app(scope, receive, send))
+    try:
+        async with asyncio.timeout(5):
+            while "in-flight" not in tts._stderr_tail:
+                await asyncio.sleep(0.005)
+            worker = tts._process
+            queued = asyncio.create_task(tts.render("排隊"))
+            await asyncio.sleep(0)
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+            assert worker is not None and worker.returncode is None
+            disconnected.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert worker.returncode is not None and tts._process is None
+            assert (await tts.render("新語音")).startswith(b"RIFF")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await tts.close()
 
 
 def test_settings_are_validated(tmp_path: Path) -> None:

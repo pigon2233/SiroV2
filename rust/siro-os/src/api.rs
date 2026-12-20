@@ -1,4 +1,4 @@
-use crate::audio::NativeAudio;
+use crate::audio::{Capture, Mode, NativeAudio};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -174,6 +174,11 @@ pub struct ShellState {
     pub is_streaming: bool,
     /// Counts sent turns, so a finished older request cannot end a newer one.
     pub turn_seq: u64,
+    pub duplex: Mode,
+    active_turn: Option<String>,
+    stream_id: Option<String>,
+    mic_epoch: u64,
+    local_stt: bool,
     pub voice_enabled: bool,
     pub auto_stt_enabled: bool,
     pub microphone_allowed: bool,
@@ -210,9 +215,14 @@ impl Default for ShellState {
             streaming_reply: String::new(),
             is_streaming: false,
             turn_seq: 0,
+            duplex: Mode::configured(),
+            active_turn: None,
+            stream_id: None,
+            mic_epoch: 0,
+            local_stt: false,
             voice_enabled: true,
             auto_stt_enabled: true,
-            microphone_allowed: true,
+            microphone_allowed: false,
             is_recording: false,
             stt_status: String::new(),
             gesture_enabled: false,
@@ -235,9 +245,19 @@ impl ShellState {
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     SendChat(String),
-    AnswerQuestion { id: String, action: String, text: String },
-    OsCommand { action: String, target: String },
-    SystemAction { action: String, value: String },
+    AnswerQuestion {
+        id: String,
+        action: String,
+        text: String,
+    },
+    OsCommand {
+        action: String,
+        target: String,
+    },
+    SystemAction {
+        action: String,
+        value: String,
+    },
     StopBackground,
     DismissProjection(String),
     ToggleVoice,
@@ -324,10 +344,7 @@ impl SessionToken {
 
 type TokenHolder = Arc<Mutex<Option<SessionToken>>>;
 
-async fn bootstrap_token(
-    client: &reqwest::Client,
-    base_url: &str,
-) -> Result<SessionToken, String> {
+async fn bootstrap_token(client: &reqwest::Client, base_url: &str) -> Result<SessionToken, String> {
     let resp = client
         .post(format!("{base_url}/v1/session"))
         .header("Origin", base_url)
@@ -383,6 +400,7 @@ async fn synthesize_and_play(
     audio: NativeAudio,
     state: Arc<Mutex<ShellState>>,
     ctx: egui::Context,
+    mut pending: tokio::sync::oneshot::Receiver<()>,
 ) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -399,22 +417,31 @@ async fn synthesize_and_play(
                 return;
             }
         };
-        let resp = client
+        let request = client
             .post(format!("{base_url}/v1/audio/speech"))
             .timeout(Duration::from_secs(90))
             .header("Origin", &base_url)
             .bearer_auth(&token)
             .json(&SpeechPayload { text: trimmed })
-            .send()
-            .await;
+            .send();
+        let resp = tokio::select! {
+            biased;
+            _ = &mut pending => return,
+            response = request => response,
+        };
         match resp {
             Ok(r) if r.status().as_u16() == 401 && attempt == 0 => {
                 invalidate_token(&token_holder);
                 continue;
             }
             Ok(r) if r.status().is_success() => {
-                if let Ok(bytes) = r.bytes().await {
-                    audio.play_bytes(&bytes);
+                let bytes = tokio::select! {
+                    biased;
+                    _ = &mut pending => return,
+                    bytes = r.bytes() => bytes,
+                };
+                if let Ok(bytes) = bytes {
+                    audio.play_bytes(&bytes, &mut pending);
                 }
                 return;
             }
@@ -437,17 +464,174 @@ async fn synthesize_and_play(
     }
 }
 
+#[derive(Clone)]
+struct SpeechStart {
+    seq: u64,
+    epoch: u64,
+    turn: Option<String>,
+    overlap: bool,
+    manual: bool,
+    preview: bool,
+    clip: Option<Arc<crate::audio::PausedClip>>,
+}
+
+impl SpeechStart {
+    fn new(s: &ShellState, overlap: bool, manual: bool) -> Self {
+        Self {
+            seq: s.turn_seq,
+            epoch: s.mic_epoch,
+            turn: s.active_turn.clone(),
+            overlap,
+            manual,
+            preview: false,
+            clip: None,
+        }
+    }
+
+    fn current(&self, s: &ShellState) -> bool {
+        s.connected
+            && s.microphone_allowed
+            && (!self.preview || s.local_stt)
+            && (self.manual || s.auto_stt_enabled)
+            && self.epoch == s.mic_epoch
+            && self.seq == s.turn_seq
+            && (s.active_turn.is_none() || self.turn == s.active_turn)
+    }
+}
+
+fn listen(
+    audio: &NativeAudio,
+    state: &Arc<Mutex<ShellState>>,
+    ctx: &egui::Context,
+    tx: mpsc::Sender<(SpeechStart, Vec<u8>)>,
+) {
+    let mode = state.lock().unwrap().duplex;
+    let gate = Arc::clone(state);
+    let st = Arc::clone(state);
+    let cx = ctx.clone();
+    let mut started: Option<SpeechStart> = None;
+    audio.start_auto_vad(
+        mode,
+        move || {
+            let s = gate.lock().unwrap();
+            (s.auto_stt_enabled && s.microphone_allowed && s.connected).then_some(s.is_streaming)
+        },
+        move |event| {
+            let mut s = st.lock().unwrap();
+            match event {
+                Capture::Onset { overlap, clip } => {
+                    let mut start = SpeechStart::new(&s, overlap, false);
+                    start.clip = clip;
+                    started = Some(start);
+                }
+                Capture::Discard => started = None,
+                Capture::Preview(wav) => {
+                    if s.local_stt
+                        && tx.capacity() > 1
+                        && let Some(mut start) = started.clone()
+                    {
+                        start.preview = true;
+                        let _ = tx.try_send((start, wav));
+                    }
+                }
+                Capture::Final(wav) => {
+                    if let Some(start) = started.take()
+                        && tx.try_send((start, wav)).is_err()
+                    {
+                        s.stt_status = "辨識忙碌，這句未送出".into();
+                        s.bump();
+                    }
+                }
+            }
+            cx.request_repaint();
+        },
+    );
+}
+
+#[derive(Debug, PartialEq)]
+enum SpeechIntent {
+    Ignore,
+    Acknowledge,
+    Stop,
+    Send,
+}
+
+fn speech_intent(text: &str, overlap: bool) -> SpeechIntent {
+    let words = text.trim_matches(|c: char| c.is_whitespace() || "。！？，、.!?,".contains(c));
+    if words.is_empty() {
+        return SpeechIntent::Ignore;
+    }
+    if overlap {
+        if matches!(
+            words,
+            "嗯" | "嗯嗯" | "喔" | "哦" | "好" | "對" | "了解" | "繼續"
+        ) {
+            return SpeechIntent::Acknowledge;
+        }
+        if matches!(
+            words,
+            "停" | "先停" | "停止" | "停一下" | "等一下" | "先不要說了" | "不要再說了"
+        ) || words.eq_ignore_ascii_case("stop")
+        {
+            return SpeechIntent::Stop;
+        }
+    }
+    SpeechIntent::Send
+}
+
+async fn cancel_speech_turn(
+    client: &reqwest::Client,
+    base: &str,
+    holder: &TokenHolder,
+    id: &str,
+) -> bool {
+    if id.is_empty() || id == "active" || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return false;
+    }
+    for attempt in 0..2 {
+        let Ok(token) = get_valid_token(client, base, holder).await else {
+            return false;
+        };
+        let Ok(resp) = client
+            .post(format!("{base}/v1/turns/{id}/cancel"))
+            .timeout(Duration::from_secs(3))
+            .header("Origin", base)
+            .bearer_auth(token)
+            .json(&serde_json::json!({"reason":"speech interruption"}))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if resp.status().as_u16() == 401 && attempt == 0 {
+            invalidate_token(holder);
+            continue;
+        }
+        return resp.status().is_success();
+    }
+    false
+}
+
 async fn transcribe_and_send(
     client: &reqwest::Client,
     base_url: &str,
     token_holder: &TokenHolder,
     state: &Arc<Mutex<ShellState>>,
     ctx: &egui::Context,
+    mut start: SpeechStart,
     wav: Vec<u8>,
 ) {
     {
         let mut s = state.lock().unwrap();
-        s.stt_status = "辨識語音中…".to_string();
+        if !start.current(&s) {
+            return;
+        }
+        s.stt_status = if start.preview {
+            "正在聽你說話…"
+        } else {
+            "辨識語音中…"
+        }
+        .into();
         s.bump();
     }
     ctx.request_repaint();
@@ -463,6 +647,9 @@ async fn transcribe_and_send(
                 return;
             }
         };
+        if !start.current(&state.lock().unwrap()) {
+            return;
+        }
         let resp = client
             .post(format!("{base_url}/v1/audio/transcriptions?language=zh"))
             .header("Origin", base_url)
@@ -471,6 +658,9 @@ async fn transcribe_and_send(
             .body(wav.clone())
             .send()
             .await;
+        if !start.current(&state.lock().unwrap()) {
+            return;
+        }
         match resp {
             Ok(r) if r.status().as_u16() == 401 && attempt == 0 => {
                 invalidate_token(token_holder);
@@ -484,27 +674,107 @@ async fn transcribe_and_send(
                         .unwrap_or("")
                         .trim()
                         .to_string();
-                    {
+                    let (duplex, running) = {
                         let mut s = state.lock().unwrap();
+                        if !start.current(&s) {
+                            return;
+                        }
+                        if start.preview {
+                            s.stt_status =
+                                format!("聽到：{}…", heard.chars().take(60).collect::<String>());
+                            s.bump();
+                            ctx.request_repaint();
+                            return;
+                        }
                         s.stt_status.clear();
                         s.bump();
+                        (s.duplex != Mode::Off, s.is_streaming)
+                    };
+                    let intent = speech_intent(&heard, duplex && start.overlap);
+                    if intent == SpeechIntent::Ignore || val["final"] != true {
+                        break;
                     }
-                    if !heard.is_empty() {
-                        // A second sentence caught while the first was being transcribed must
-                        // not cancel the reply already under way.
+                    if intent == SpeechIntent::Acknowledge {
+                        if let Some(clip) = &start.clip
+                            && start.current(&state.lock().unwrap())
+                        {
+                            clip.acknowledge();
+                        }
+                        break;
+                    }
+                    start.clip.take();
+                    // Do not preempt a live task for unrelated room chatter.
+                    if duplex
+                        && running
+                        && !start.manual
+                        && intent == SpeechIntent::Send
+                        && ![
+                            "siro",
+                            "希洛",
+                            "西羅",
+                            "等一下",
+                            "等等",
+                            "不是",
+                            "不對",
+                            "先停",
+                            "改成",
+                            "改一下",
+                            "補充",
+                            "還有",
+                            "另外",
+                            "請",
+                            "幫我",
+                            "我想",
+                            "我要",
+                            "你",
+                            "妳",
+                        ]
+                        .iter()
+                        .any(|word| heard.to_lowercase().starts_with(word))
+                    {
+                        break;
+                    }
+                    if duplex && running && start.overlap {
+                        let ok = match start.turn.as_deref() {
+                            Some(id) => {
+                                cancel_speech_turn(client, base_url, token_holder, id).await
+                            }
+                            None => false,
+                        };
+                        let mut s = state.lock().unwrap();
+                        if !start.current(&s) {
+                            return;
+                        }
+                        if !ok {
+                            s.stt_status = "無法確認上一輪已停止，這句未送出".into();
+                            s.bump();
+                            break;
+                        }
+                        s.stream_id = None;
+                        s.active_turn = None;
+                        s.is_streaming = false;
+                        s.streaming_reply.clear();
+                        s.bump();
+                    } else if !duplex {
                         while state.lock().unwrap().is_streaming {
                             tokio::time::sleep(Duration::from_millis(200)).await;
+                            if !start.current(&state.lock().unwrap()) {
+                                return;
+                            }
                         }
-                        send_chat_turn(
-                            client,
-                            base_url,
-                            token_holder,
-                            state,
-                            ctx,
-                            heard,
-                            "speech",
-                        )
-                        .await;
+                    }
+                    if intent == SpeechIntent::Send {
+                        // Never tie the STT consumer to the long-running POST /turns.
+                        let (c, b, th, st, cx) = (
+                            client.clone(),
+                            base_url.to_owned(),
+                            token_holder.clone(),
+                            state.clone(),
+                            ctx.clone(),
+                        );
+                        tokio::spawn(async move {
+                            send_chat_turn(&c, &b, &th, &st, &cx, heard, Some(start)).await;
+                        });
                     }
                 }
                 break;
@@ -547,22 +817,8 @@ async fn run_backend(
         .expect("reqwest client");
 
     let token_holder: TokenHolder = Arc::new(Mutex::new(None));
-    let (vad_tx, mut vad_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-
-    // Start hands-free Auto VAD listener on boot (pauses automatically while SIRO is speaking/busy)
-    {
-        let st_busy = Arc::clone(&state);
-        let vad_tx_clone = vad_tx.clone();
-        audio.start_auto_vad(
-            move || {
-                let s = st_busy.lock().unwrap();
-                s.is_streaming || !s.auto_stt_enabled || !s.microphone_allowed || !s.connected
-            },
-            move |wav| {
-                let _ = vad_tx_clone.send(wav);
-            },
-        );
-    }
+    let (vad_tx, mut vad_rx) = mpsc::channel(2);
+    listen(&audio, &state, &ctx, vad_tx.clone());
 
     // Task 0: Auto VAD utterance consumer
     {
@@ -572,8 +828,21 @@ async fn run_backend(
         let st = Arc::clone(&state);
         let cx = ctx.clone();
         tokio::spawn(async move {
-            while let Some(wav) = vad_rx.recv().await {
-                transcribe_and_send(&c, &b, &th, &st, &cx, wav).await;
+            let mut next = vad_rx.recv().await;
+            while let Some((start, wav)) = next {
+                let preview = start.preview;
+                let job = transcribe_and_send(&c, &b, &th, &st, &cx, start, wav);
+                if preview {
+                    // A partial transcript must never delay the final or start a turn.
+                    tokio::select! {
+                        biased;
+                        item = vad_rx.recv() => { next = item; continue; }
+                        _ = job => {}
+                    }
+                } else {
+                    job.await;
+                }
+                next = vad_rx.recv().await;
             }
         });
     }
@@ -610,6 +879,8 @@ async fn run_backend(
                         {
                             let mut s = state_clone.lock().unwrap();
                             s.microphone_allowed = mic;
+                            s.local_stt = rt_val.pointer("/routes/audio").and_then(|v| v.as_str())
+                                == Some("local:faster-whisper-small");
                             s.bump();
                         }
                         tok_val
@@ -646,7 +917,11 @@ async fn run_backend(
                             "token": token,
                             "client": "siro-os-shell",
                         });
-                        if ws.send(Message::Text(auth.to_string().into())).await.is_ok() {
+                        if ws
+                            .send(Message::Text(auth.to_string().into()))
+                            .await
+                            .is_ok()
+                        {
                             {
                                 let mut s = state_clone.lock().unwrap();
                                 s.connected = true;
@@ -664,7 +939,14 @@ async fn run_backend(
                                     let action = handle_ws_event(&state_clone, &val);
                                     match action {
                                         WsAction::Speak(spoken_line) => {
-                                            if state_clone.lock().unwrap().voice_enabled {
+                                            let pending = {
+                                                let s = state_clone.lock().unwrap();
+                                                (s.voice_enabled
+                                                    && !audio_clone.is_vad_speaking()
+                                                    && !s.is_recording)
+                                                    .then(|| audio_clone.reserve_speech())
+                                            };
+                                            if let Some(pending) = pending {
                                                 let c = client_clone.clone();
                                                 let b = base_clone.clone();
                                                 let th = Arc::clone(&token_clone);
@@ -680,6 +962,7 @@ async fn run_backend(
                                                         a,
                                                         st,
                                                         cx,
+                                                        pending,
                                                     )
                                                     .await;
                                                 });
@@ -688,6 +971,10 @@ async fn run_backend(
                                         }
                                         WsAction::StopTts => {
                                             audio_clone.stop_playback();
+                                            ctx_clone.request_repaint();
+                                        }
+                                        WsAction::StopMic => {
+                                            let _ = audio_clone.stop_recording();
                                             ctx_clone.request_repaint();
                                         }
                                         WsAction::Repaint => ctx_clone.request_repaint(),
@@ -708,8 +995,16 @@ async fn run_backend(
                 {
                     let mut s = state_clone.lock().unwrap();
                     s.connected = false;
+                    s.microphone_allowed = false;
+                    s.mic_epoch = s.mic_epoch.wrapping_add(1);
+                    s.active_turn = None;
+                    s.stream_id = None;
+                    s.stt_status.clear();
+                    s.is_recording = false;
+                    audio_clone.stop_playback();
                     s.bump();
                 }
+                let _ = audio_clone.stop_recording();
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
@@ -729,7 +1024,9 @@ async fn run_backend(
                 let mut changed = false;
 
                 if let Ok(resp) = client_clone
-                    .get(format!("{base_clone}/v1/brain/workstation?after={after_seq}"))
+                    .get(format!(
+                        "{base_clone}/v1/brain/workstation?after={after_seq}"
+                    ))
                     .send()
                     .await
                     && let Ok(val) = resp.json::<serde_json::Value>().await
@@ -892,11 +1189,12 @@ async fn run_backend(
     while let Some(cmd) = rx.recv().await {
         match cmd {
             UiCommand::SendChat(text) => {
+                audio.stop_playback();
                 // In its own task: the buttons and the next message must work during a reply.
                 let (c, b, th) = (client.clone(), base_url.clone(), Arc::clone(&token_holder));
                 let (st, cx) = (Arc::clone(&state), ctx.clone());
                 tokio::spawn(async move {
-                    send_chat_turn(&c, &b, &th, &st, &cx, text, "text").await;
+                    send_chat_turn(&c, &b, &th, &st, &cx, text, None).await;
                 });
             }
             UiCommand::AnswerQuestion { id, action, text } => {
@@ -1002,7 +1300,10 @@ async fn run_backend(
                     .await
                     && let Ok(val) = resp.json::<serde_json::Value>().await
                 {
-                    let enabled_now = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let enabled_now = val
+                        .get("enabled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let err = val
                         .get("error")
                         .and_then(|v| v.as_str())
@@ -1024,27 +1325,19 @@ async fn run_backend(
             UiCommand::ToggleAutoStt => {
                 let mut s = state.lock().unwrap();
                 s.auto_stt_enabled = !s.auto_stt_enabled;
+                s.mic_epoch = s.mic_epoch.wrapping_add(1);
                 if !s.auto_stt_enabled {
                     audio.stop_auto_vad();
                     s.stt_status = "自動收音已暫停".to_string();
                 } else {
                     s.stt_status = "自動收音已開啟（直接說話即可）".to_string();
-                    let st_busy = Arc::clone(&state);
-                    let vad_tx_clone = vad_tx.clone();
-                    audio.start_auto_vad(
-                        move || {
-                            let st = st_busy.lock().unwrap();
-                            st.is_streaming
-                                || !st.auto_stt_enabled
-                                || !st.microphone_allowed
-                                || !st.connected
-                        },
-                        move |wav| {
-                            let _ = vad_tx_clone.send(wav);
-                        },
-                    );
                 }
+                let enable = s.auto_stt_enabled;
                 s.bump();
+                drop(s);
+                if enable {
+                    listen(&audio, &state, &ctx, vad_tx.clone());
+                }
                 ctx.request_repaint();
             }
             UiCommand::ToggleMic => {
@@ -1058,10 +1351,17 @@ async fn run_backend(
                     if let Ok(wav) = audio.stop_recording()
                         && !wav.is_empty()
                     {
-                        transcribe_and_send(&client, &base_url, &token_holder, &state, &ctx, wav)
-                            .await;
+                        let mut s = state.lock().unwrap();
+                        let start = SpeechStart::new(&s, s.is_streaming, true);
+                        if vad_tx.try_send((start, wav)).is_err() {
+                            s.stt_status = "辨識忙碌，這句未送出".into();
+                            s.bump();
+                        }
                     }
                 } else {
+                    if !state.lock().unwrap().microphone_allowed {
+                        continue;
+                    }
                     audio.stop_playback();
                     match audio.start_recording() {
                         Ok(()) => {
@@ -1081,6 +1381,8 @@ async fn run_backend(
             }
         }
     }
+    audio.stop_auto_vad();
+    audio.stop_playback();
 }
 
 /// The gateway answers `/turns` only once the whole reply is done (its own limit is 900 s).
@@ -1106,10 +1408,16 @@ async fn send_chat_turn(
     state: &Arc<Mutex<ShellState>>,
     ctx: &egui::Context,
     text: String,
-    input_mode: &str,
+    speech: Option<SpeechStart>,
 ) {
+    let input_mode = if speech.is_some() { "speech" } else { "text" };
     let seq = {
         let mut s = state.lock().unwrap();
+        if speech.as_ref().is_some_and(|start| !start.current(&s)) {
+            return;
+        }
+        s.active_turn = None;
+        s.stream_id = None;
         s.turn_seq += 1;
         s.chat.push_back(ChatMessage {
             role: "user".to_string(),
@@ -1175,6 +1483,7 @@ enum WsAction {
     None,
     Repaint,
     StopTts,
+    StopMic,
     Speak(String),
 }
 
@@ -1183,19 +1492,41 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> W
         return WsAction::None;
     };
     let mut s = state.lock().unwrap();
+    if val["session_id"]
+        .as_str()
+        .is_some_and(|id| id != CONVERSATION_SESSION_ID)
+    {
+        return WsAction::None;
+    }
+    let stream = val["stream_id"].as_str();
+    if matches!(ev_type, "assistant_delta" | "assistant_terminal")
+        && stream != s.stream_id.as_deref()
+    {
+        return WsAction::None;
+    }
     match ev_type {
         "turn_started" => {
+            s.route_notice.clear();
+            s.active_turn = val["turn_id"].as_str().map(str::to_owned);
+            s.stream_id = None;
             s.streaming_reply.clear();
             s.is_streaming = true;
             s.bump();
             WsAction::StopTts
         }
         "turn_cancelled" => {
+            if val["turn_id"].as_str() != s.active_turn.as_deref() {
+                return WsAction::None;
+            }
+            s.active_turn = None;
+            s.stream_id = None;
+            s.streaming_reply.clear();
             s.is_streaming = false;
             s.bump();
             WsAction::StopTts
         }
         "assistant_started" => {
+            s.stream_id = stream.map(str::to_owned);
             s.streaming_reply.clear();
             s.is_streaming = true;
             s.bump();
@@ -1211,6 +1542,7 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> W
             WsAction::None
         }
         "assistant_terminal" => {
+            s.stream_id = None;
             let term_state = val
                 .get("state")
                 .and_then(|v| v.as_str())
@@ -1222,6 +1554,7 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> W
                 return WsAction::StopTts;
             }
             s.is_streaming = false;
+            s.active_turn = None;
             if term_state != "completed" {
                 let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("");
                 let note = if term_state == "cancelled" {
@@ -1279,6 +1612,13 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> W
                 && let Some(en) = val.get("enabled").and_then(|v| v.as_bool())
             {
                 s.microphone_allowed = en;
+                if !en {
+                    s.mic_epoch = s.mic_epoch.wrapping_add(1);
+                    s.stt_status.clear();
+                    s.is_recording = false;
+                    s.bump();
+                    return WsAction::StopMic;
+                }
                 s.bump();
                 return WsAction::Repaint;
             }
@@ -1316,6 +1656,133 @@ fn handle_ws_event(state: &Arc<Mutex<ShellState>>, val: &serde_json::Value) -> W
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn preview_and_ack_never_open_a_turn_and_stop_targets_only_current_id() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let stt = "/v1/audio/transcriptions?language=zh";
+            for (path, body) in [
+                (stt, r#"{"text":"停一下","final":true}"#),
+                (stt, r#"{"text":"嗯嗯","final":true}"#),
+                (stt, r#"{"text":"停一下","final":true}"#),
+                ("/v1/turns/ab12/cancel", r#"{"state":"cancelling"}"#),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("POST {path} HTTP/1.1\r\n"));
+                let mut size = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                        size = n.trim().parse().unwrap();
+                    }
+                }
+                assert!(size > 0 && size < 1024);
+                stream.read_exact(&mut vec![0; size]).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let state = Arc::new(Mutex::new(ShellState {
+            connected: true,
+            microphone_allowed: true,
+            local_stt: true,
+            duplex: Mode::Headphones,
+            is_streaming: true,
+            active_turn: Some("ab12".into()),
+            ..Default::default()
+        }));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let token = Arc::new(Mutex::new(Some(SessionToken::from_ttl(
+            "synthetic".into(),
+            300.0,
+            Instant::now(),
+        ))));
+        let ctx = egui::Context::default();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for preview in [true, false, false] {
+                assert!(state.lock().unwrap().is_streaming);
+                let mut start = SpeechStart::new(&state.lock().unwrap(), true, false);
+                start.preview = preview;
+                transcribe_and_send(&client, &base, &token, &state, &ctx, start, vec![0; 64]).await;
+            }
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+        let s = state.lock().unwrap();
+        assert!(!s.is_streaming && s.chat.is_empty() && s.active_turn.is_none());
+    }
+
+    #[test]
+    fn barge_in_cannot_cancel_a_newer_turn_or_revive_old_speech() {
+        let state = Arc::new(Mutex::new(ShellState::default()));
+        let event = |v| handle_ws_event(&state, &v);
+        for n in 0..100 {
+            let id = format!("{n:x}");
+            event(serde_json::json!({"type":"turn_started","turn_id":id,"session_id":"browser"}));
+            event(serde_json::json!({"type":"assistant_started","stream_id":id}));
+            event(serde_json::json!({"type":"assistant_delta","stream_id":id,"text":"舊音"}));
+            event(serde_json::json!({"type":"turn_cancelled","turn_id":id}));
+            event(
+                serde_json::json!({"type":"turn_started","turn_id":"new","session_id":"browser"}),
+            );
+            event(serde_json::json!({"type":"assistant_started","stream_id":"new-stream"}));
+            for late in [
+                serde_json::json!({"type":"assistant_terminal","stream_id":id,"state":"completed"}),
+                serde_json::json!({"type":"assistant_delta","stream_id":id,"text":"過期"}),
+                serde_json::json!({"type":"turn_cancelled","turn_id":id}),
+                serde_json::json!({"type":"turn_started","session_id":"other","turn_id":"foreign"}),
+            ] {
+                assert!(matches!(event(late), WsAction::None));
+            }
+            let s = state.lock().unwrap();
+            assert!(s.is_streaming && s.streaming_reply.is_empty() && s.chat.is_empty());
+            assert_eq!(s.active_turn.as_deref(), Some("new"));
+        }
+    }
+
+    #[test]
+    fn disable_and_new_turn_fence_transcripts_and_backchannels() {
+        let mut s = ShellState {
+            connected: true,
+            microphone_allowed: true,
+            ..Default::default()
+        };
+        let start = SpeechStart::new(&s, true, false);
+        assert!(start.current(&s));
+        let mut preview = start.clone();
+        preview.preview = true;
+        assert!(!preview.current(&s));
+        s.local_stt = true;
+        assert!(preview.current(&s));
+        s.mic_epoch += 1;
+        assert!(!start.current(&s));
+        let manual = SpeechStart::new(&s, false, true);
+        s.turn_seq += 1;
+        assert!(!manual.current(&s));
+        assert_eq!(speech_intent("嗯嗯。", true), SpeechIntent::Acknowledge);
+        assert_eq!(speech_intent("停一下！", true), SpeechIntent::Stop);
+        assert_eq!(
+            speech_intent("停一下，我要改時間", true),
+            SpeechIntent::Send
+        );
+        assert_eq!(speech_intent("好", false), SpeechIntent::Send);
+    }
+
     #[test]
     fn superseded_reply_keeps_waiting_for_the_newer_turn() {
         let state = Arc::new(Mutex::new(ShellState::default()));
@@ -1338,7 +1805,6 @@ mod tests {
         finish_turn(&mut state.lock().unwrap(), 1, None);
         assert!(!state.lock().unwrap().is_streaming);
     }
-
 
     #[test]
     fn session_token_triggers_refresh_before_300s_expiry() {

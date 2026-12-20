@@ -148,13 +148,15 @@ class GsvLocalTTS:
         del pitch, energy
         spoken = prepare_spoken_text(text)
         async with self._lock:
-            process = await self._ensure_worker()
-            assert process.stdin is not None
-            process.stdin.write((json.dumps({"text": spoken, "speed": rate}) + "\n").encode())
-            await process.stdin.drain()
             try:
+                process = await self._ensure_worker()
+                assert process.stdin is not None
+                process.stdin.write((json.dumps({"text": spoken, "speed": rate}) + "\n").encode())
+                await process.stdin.drain()
                 reply = await self._read_json(process, self._render_timeout)
-            except Exception:
+            except (asyncio.CancelledError, Exception):
+                # Unnumbered JSON lines: an unread response must never become the
+                # next turn's speech. A waiter cancelled outside the lock owns nothing.
                 await self._kill()
                 raise
         if "audio" not in reply:
@@ -173,12 +175,13 @@ class GsvLocalTTS:
         process, self._process = self._process, None
         task, self._stderr_task = self._stderr_task, None
         if process is not None and process.returncode is None:
-            process.kill()
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
             with contextlib.suppress(Exception):
                 await process.wait()
         if task is not None and not task.done():
             task.cancel()
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
     async def close(self) -> None:
@@ -192,7 +195,7 @@ class GsvLocalTTS:
                 await self._kill()
         if task is not None and not task.done():
             task.cancel()
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._process = None
 

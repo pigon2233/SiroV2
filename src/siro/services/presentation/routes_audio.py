@@ -179,7 +179,9 @@ def register_audio_routes(
             raise HTTPException(status_code=503, detail="speech synthesis is unavailable")
         started = time.monotonic()
         try:
-            if isinstance(text_to_speech, QwenReferenceTTS) and text_to_speech.lifecycle_enabled:
+            if gateway_state.routes.get("tts", "").startswith("local:gsv-") or (
+                isinstance(text_to_speech, QwenReferenceTTS) and text_to_speech.lifecycle_enabled
+            ):
                 audio = await render_owned_speech(body, request)
             else:
                 audio = await text_to_speech.render(

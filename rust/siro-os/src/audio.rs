@@ -5,6 +5,79 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+
+mod duplex;
+use duplex::EchoPair;
+pub use duplex::Mode;
+pub enum Capture {
+    Onset {
+        overlap: bool,
+        clip: Option<Arc<PausedClip>>,
+    },
+    Discard,
+    Preview(Vec<u8>),
+    Final(Vec<u8>),
+}
+
+#[derive(Default)]
+struct Playback {
+    active: Option<(Child, PathBuf)>,
+    pending: Option<oneshot::Sender<()>>,
+    paused: Option<Instant>,
+    sink: Option<String>,
+}
+
+impl Playback {
+    fn stop(&mut self) {
+        self.pending.take();
+        self.paused = None;
+        if let Some((mut child, path)) = self.active.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn signal(&mut self, signal: &str) -> bool {
+        self.active.as_mut().is_some_and(|(child, _)| {
+            matches!(child.try_wait(), Ok(None))
+                && Command::new("kill")
+                    .args([signal, &child.id().to_string()])
+                    .status()
+                    .is_ok_and(|status| status.success())
+        })
+    }
+}
+
+/// Only an affirmative backchannel may resume the same paused player. Dropping
+/// a transcript (timeout, mute, full queue, new turn) must discard that clip.
+pub struct PausedClip {
+    owner: NativeAudio,
+    since: Instant,
+}
+
+impl PausedClip {
+    pub fn acknowledge(&self) {
+        let mut player = self.owner.player.lock().unwrap();
+        if player.paused == Some(self.since) && player.signal("-CONT") {
+            player.paused = None;
+            if let Some(env) = self.owner.envelope.lock().unwrap().as_mut() {
+                env.started_at += self.since.elapsed();
+            }
+        }
+    }
+}
+
+impl Drop for PausedClip {
+    fn drop(&mut self) {
+        let mut player = self.owner.player.lock().unwrap();
+        if player.paused == Some(self.since) {
+            player.stop();
+            *self.owner.envelope.lock().unwrap() = None;
+        }
+    }
+}
 
 struct EnvelopePlayback {
     started_at: Instant,
@@ -152,6 +225,7 @@ struct UtteranceDetector {
     quiet_ms: f32,
     spoken_ms: f32,
     mic_hot: bool,
+    min_voiced_ms: f32,
 }
 
 impl UtteranceDetector {
@@ -170,6 +244,7 @@ impl UtteranceDetector {
             quiet_ms: 0.0,
             spoken_ms: 0.0,
             mic_hot: false,
+            min_voiced_ms: VAD_MIN_VOICED_MS,
         }
     }
 
@@ -277,7 +352,7 @@ impl UtteranceDetector {
         if self.quiet_ms < VAD_END_SILENCE_MS && self.spoken_ms < VAD_MAX_MS {
             return None;
         }
-        let valid = self.spoken_ms - self.quiet_ms >= VAD_MIN_VOICED_MS;
+        let valid = self.spoken_ms - self.quiet_ms >= self.min_voiced_ms;
         let pcm = std::mem::take(&mut self.captured);
         self.reset();
         valid.then_some(pcm)
@@ -291,7 +366,7 @@ impl UtteranceDetector {
 #[derive(Clone, Default)]
 pub struct NativeAudio {
     recorder: Arc<Mutex<Option<(Child, PathBuf)>>>,
-    player: Arc<Mutex<Option<(Child, PathBuf)>>>,
+    player: Arc<Mutex<Playback>>,
     envelope: Arc<Mutex<Option<EnvelopePlayback>>>,
     /// Bumped by every start/stop; a listener thread lives only while its number is current.
     auto_generation: Arc<AtomicU64>,
@@ -300,12 +375,26 @@ pub struct NativeAudio {
 }
 
 impl NativeAudio {
-    pub fn play_bytes(&self, bytes: &[u8]) {
+    /// Dropping the sender aborts a pending HTTP render. The second check and
+    /// player installation share the stop lock, including the process spawn.
+    pub fn reserve_speech(&self) -> oneshot::Receiver<()> {
+        let mut player = self.player.lock().unwrap();
+        player.stop();
+        *self.envelope.lock().unwrap() = None;
+        let (tx, rx) = oneshot::channel();
+        player.pending = Some(tx);
+        rx
+    }
+
+    pub fn play_bytes(&self, bytes: &[u8], pending: &mut oneshot::Receiver<()>) {
         if bytes.is_empty() {
             return;
         }
-        self.stop_playback();
-        let ext = if bytes.starts_with(b"RIFF") { "wav" } else { "mp3" };
+        let ext = if bytes.starts_with(b"RIFF") {
+            "wav"
+        } else {
+            "mp3"
+        };
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -316,14 +405,30 @@ impl NativeAudio {
         }
 
         let env_samples = extract_wav_envelope(bytes, 30);
-        if let Ok(child) = Command::new("pw-play")
+        let mut player = self.player.lock().unwrap();
+        if !matches!(pending.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        player.pending.take();
+        let mut cmd = if Mode::configured() == Mode::Off {
+            Command::new("pw-play")
+        } else {
+            let mut cmd = Command::new("setpriv");
+            cmd.args(["--pdeathsig", "KILL", "--", "pw-play", "--latency=20ms"]);
+            cmd
+        };
+        if let Some(sink) = &player.sink {
+            cmd.args(["--target", sink, "-P", "{ node.dont-fallback = true }"]);
+        }
+        if let Ok(child) = cmd
             .arg(&path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
         {
-            *self.player.lock().unwrap() = Some((child, path));
+            player.active = Some((child, path));
             if !env_samples.is_empty() {
                 *self.envelope.lock().unwrap() = Some(EnvelopePlayback {
                     started_at: Instant::now(),
@@ -338,13 +443,16 @@ impl NativeAudio {
 
     pub fn is_playing(&self) -> bool {
         let mut guard = self.player.lock().unwrap();
-        let Some((child, path)) = guard.as_mut() else {
+        if guard.paused.is_some() {
+            return false;
+        }
+        let Some((child, path)) = guard.active.as_mut() else {
             return false;
         };
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => {
                 let cleanup = path.clone();
-                *guard = None;
+                guard.active = None;
                 let _ = std::fs::remove_file(cleanup);
                 false
             }
@@ -353,6 +461,9 @@ impl NativeAudio {
     }
 
     pub fn current_mouth_level(&self) -> f32 {
+        if self.player.lock().unwrap().paused.is_some() {
+            return 0.0;
+        }
         let mut guard = self.envelope.lock().unwrap();
         let Some(pb) = guard.as_ref() else {
             return 0.0;
@@ -366,12 +477,29 @@ impl NativeAudio {
     }
 
     pub fn stop_playback(&self) {
-        if let Some((mut child, path)) = self.player.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(path);
-        }
+        let mut player = self.player.lock().unwrap();
+        player.stop();
         *self.envelope.lock().unwrap() = None;
+    }
+
+    fn interrupt(&self) -> Option<Arc<PausedClip>> {
+        let mut player = self.player.lock().unwrap();
+        player.pending.take();
+        if player.paused.is_none() && player.signal("-STOP") {
+            let since = Instant::now();
+            player.paused = Some(since);
+            return Some(Arc::new(PausedClip {
+                owner: self.clone(),
+                since,
+            }));
+        }
+        player.stop();
+        *self.envelope.lock().unwrap() = None;
+        None
+    }
+
+    pub fn aec_ready(&self) -> bool {
+        self.player.lock().unwrap().sink.is_some()
     }
 
     pub fn start_recording(&self) -> Result<(), String> {
@@ -416,12 +544,15 @@ impl NativeAudio {
     }
 
     /// Starts background hands-free VAD listener streaming raw s16le PCM from `pw-record`.
-    /// Calls `on_utterance(wav_bytes)` whenever a complete utterance is detected.
-    pub fn start_auto_vad<F, B>(&self, is_busy: B, on_utterance: F)
+    /// `None` means capture is forbidden; `Some(true)` means a turn is running.
+    /// Notify at speech onset before waiting for the utterance endpoint.
+    pub fn start_auto_vad<F, B>(&self, mode: Mode, permitted: B, mut notify: F)
     where
-        F: Fn(Vec<u8>) + Send + 'static,
-        B: Fn() -> bool + Send + 'static,
+        F: FnMut(Capture) + Send + 'static,
+        B: Fn() -> Option<bool> + Send + 'static,
     {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
         let mine = self.auto_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let generation = Arc::clone(&self.auto_generation);
         let vad_speaking_flag = Arc::clone(&self.vad_speaking);
@@ -431,20 +562,47 @@ impl NativeAudio {
         std::thread::spawn(move || {
             let current = || generation.load(Ordering::SeqCst) == mine;
             while current() {
+                if permitted().is_none() {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let target = prepare_mic_target();
+                let mut pair = if mode == Mode::Aec {
+                    target.as_deref().and_then(|mic| EchoPair::open(mic, mine))
+                } else {
+                    None
+                };
+                if !current() || permitted().is_none() {
+                    continue;
+                }
                 let mut cmd = Command::new("pw-record");
-                if let Some(target) = prepare_mic_target() {
+                if let Some(echo) = &pair {
+                    cmd.args([
+                        "--target",
+                        &echo.source,
+                        "-P",
+                        "{ node.dont-fallback = true }",
+                    ]);
+                } else if let Some(target) = target {
                     cmd.arg("--target").arg(target);
                 }
+                if mode != Mode::Off {
+                    cmd.arg("--latency=20ms");
+                }
+                // A disappeared target may stop delivering frames without closing the pipe.
+                let Ok((mut stdout, output)) = UnixStream::pair() else {
+                    break;
+                };
+                if stdout
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .is_err()
+                {
+                    break;
+                }
                 let mut child = match cmd
-                    .args([
-                        "--raw",
-                        "--format=s16",
-                        "--rate=16000",
-                        "--channels=1",
-                        "-",
-                    ])
+                    .args(["--raw", "--format=s16", "--rate=16000", "--channels=1", "-"])
                     .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
+                    .stdout(Stdio::from(OwnedFd::from(output)))
                     .stderr(Stdio::null())
                     .spawn()
                 {
@@ -455,26 +613,41 @@ impl NativeAudio {
                     }
                 };
 
-                let Some(mut stdout) = child.stdout.take() else {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    std::thread::sleep(Duration::from_secs(1));
-                    continue;
-                };
-
+                drop(cmd);
                 let mut frame = vec![0u8; VAD_FRAME_BYTES];
                 let mut detector = UtteranceDetector::new();
                 let mut hold_until = Instant::now();
                 let mut gain_repaired_at = Instant::now();
+                let mut linked = false;
+                let mut previewed = false;
 
                 while current() {
                     if stdout.read_exact(&mut frame).is_err() {
                         break;
                     }
-                    let busy = audio.is_playing() || audio.is_recording() || is_busy();
+                    let Some(thinking) = permitted() else { break };
+                    if let Some(echo) = &mut pair {
+                        if !echo.alive() {
+                            break;
+                        }
+                        if !linked {
+                            let mut player = audio.player.lock().unwrap();
+                            if !current() {
+                                break;
+                            }
+                            // A clip started on the default output has no echo reference.
+                            if player.active.is_none() {
+                                player.sink = Some(echo.sink.clone());
+                                linked = true;
+                            }
+                        }
+                    }
+                    let playing = audio.is_playing();
+                    let busy = audio.is_recording() || !mode.listen(thinking, playing, linked);
                     if busy {
                         hold_until = Instant::now() + Duration::from_millis(VAD_TAIL_HOLD_MS);
                     }
+                    let was_speaking = detector.speaking;
                     let finished = if busy || Instant::now() < hold_until {
                         detector.reset();
                         None
@@ -494,13 +667,58 @@ impl NativeAudio {
                     }
                     vad_speaking_flag.store(detector.speaking, Ordering::Relaxed);
                     mic_hot_flag.store(detector.mic_hot, Ordering::Relaxed);
+                    if !was_speaking && detector.speaking {
+                        // A single syllable such as 停 can be shorter than the idle threshold.
+                        detector.min_voiced_ms = if mode != Mode::Off && (playing || thinking) {
+                            VAD_START_MS
+                        } else {
+                            VAD_MIN_VOICED_MS
+                        };
+                        previewed = false;
+                        let clip = if mode != Mode::Off {
+                            audio.interrupt()
+                        } else {
+                            None
+                        };
+                        notify(Capture::Onset {
+                            overlap: playing || thinking,
+                            clip,
+                        });
+                    }
+                    if mode != Mode::Off
+                        && detector.speaking
+                        && !previewed
+                        && detector.spoken_ms >= 2400.0
+                        && detector.quiet_ms == 0.0
+                    {
+                        previewed = true;
+                        notify(Capture::Preview(wrap_pcm_as_wav(
+                            &normalize_pcm_s16le(&detector.captured),
+                            VAD_RATE,
+                            1,
+                        )));
+                    }
                     if let Some(pcm) = finished {
-                        on_utterance(wrap_pcm_as_wav(&normalize_pcm_s16le(&pcm), VAD_RATE, 1));
+                        notify(Capture::Final(wrap_pcm_as_wav(
+                            &normalize_pcm_s16le(&pcm),
+                            VAD_RATE,
+                            1,
+                        )));
+                    } else if was_speaking && !detector.speaking {
+                        notify(Capture::Discard);
                     }
                 }
 
+                notify(Capture::Discard);
                 let _ = child.kill();
                 let _ = child.wait();
+                if linked {
+                    let mut player = audio.player.lock().unwrap();
+                    if player.sink.as_ref() == pair.as_ref().map(|e| &e.sink) {
+                        player.sink = None;
+                    }
+                }
+                drop(pair);
                 if current() {
                     vad_speaking_flag.store(false, Ordering::Relaxed);
                     mic_hot_flag.store(false, Ordering::Relaxed);
@@ -512,6 +730,7 @@ impl NativeAudio {
 
     pub fn stop_auto_vad(&self) {
         self.auto_generation.fetch_add(1, Ordering::SeqCst);
+        self.player.lock().unwrap().sink = None;
         self.vad_speaking.store(false, Ordering::Relaxed);
         self.mic_hot.store(false, Ordering::Relaxed);
     }
@@ -706,8 +925,80 @@ mod tests {
             .collect()
     }
 
-    fn run(d: &mut UtteranceDetector, range: std::ops::Range<usize>, n: f32, v: f32, dc: f32) -> usize {
-        range.filter(|&i| d.push(&frame(i, n, v, dc)).is_some()).count()
+    fn run(
+        d: &mut UtteranceDetector,
+        range: std::ops::Range<usize>,
+        n: f32,
+        v: f32,
+        dc: f32,
+    ) -> usize {
+        range
+            .filter(|&i| d.push(&frame(i, n, v, dc)).is_some())
+            .count()
+    }
+
+    #[test]
+    fn only_current_ack_can_resume_the_owned_player() {
+        // Stand-in waiting on stdin, no sound device and no file.
+        let audio = NativeAudio::default();
+        let install = || {
+            let child = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            audio.player.lock().unwrap().active = Some((child, PathBuf::new()));
+        };
+        install();
+        let first = audio.interrupt().unwrap();
+        assert!(!audio.is_playing());
+        first.acknowledge();
+        assert!(audio.is_playing());
+        let second = audio.interrupt().unwrap();
+        audio.stop_playback();
+        install();
+        let current = audio.interrupt().unwrap();
+        second.acknowledge();
+        drop(second);
+        assert!(!audio.is_playing());
+        drop(current);
+        assert!(audio.player.lock().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn interrupted_synthesis_cannot_replace_the_next_clip() {
+        let audio = NativeAudio::default();
+        for _ in 0..100 {
+            let mut first = audio.reserve_speech();
+            let mut second = audio.reserve_speech();
+            assert!(matches!(
+                first.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            assert!(matches!(
+                second.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            audio.stop_playback();
+            assert!(matches!(
+                second.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            assert!(!audio.is_playing());
+            assert_eq!(audio.current_mouth_level(), 0.0);
+        }
+    }
+
+    #[test]
+    fn short_interruption_preserves_onset_and_pre_roll() {
+        let mut d = UtteranceDetector::new();
+        run(&mut d, 0..100, 0.004, 0.0, 0.0);
+        run(&mut d, 100..106, 0.004, 0.025, 0.0);
+        assert!(d.speaking);
+        let onset = frame(100, 0.004, 0.025, 0.0);
+        assert!(d.captured.chunks_exact(VAD_FRAME_BYTES).any(|w| w == onset));
+        d.min_voiced_ms = VAD_START_MS;
+        assert_eq!(run(&mut d, 106..150, 0.004, 0.0, 0.0), 1);
     }
 
     #[test]
@@ -752,9 +1043,7 @@ mod tests {
 
     #[test]
     fn builtin_mic_is_picked_over_usb_and_monitors() {
-        let node = |id: u64, class: &str, name: &str| {
-            serde_json::json!({"id": id, "info": {"props": {"media.class": class, "node.name": name}}})
-        };
+        let node = |id: u64, class: &str, name: &str| serde_json::json!({"id": id, "info": {"props": {"media.class": class, "node.name": name}}});
         let usb = node(48, "Audio/Source", "alsa_input.usb-w300.analog-stereo");
         let dump = serde_json::json!([
             {"id": 1, "info": null},
@@ -779,7 +1068,12 @@ mod tests {
             let before = d.speaking;
             let done = d.push(f);
             if d.speaking != before {
-                println!("{:.2}s speaking={} pcm={:?}", i as f32 * 0.03, d.speaking, done.map(|p| p.len() / 32));
+                println!(
+                    "{:.2}s speaking={} pcm={:?}",
+                    i as f32 * 0.03,
+                    d.speaking,
+                    done.map(|p| p.len() / 32)
+                );
             }
         }
     }

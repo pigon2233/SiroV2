@@ -104,12 +104,17 @@ class _PrefixCache:
             if threading.current_thread() is self._timer:
                 self._entry = self._timer = None
 
-    def take(self, owner: str | None, privacy: Privacy, ids: list[int]) -> Prefix | None:
+    def take(
+        self, owner: str | None, privacy: Privacy, ids: list[int], *, borrow: bool = False
+    ) -> Prefix | None:
         with self._lock:
-            if self._timer:
-                self._timer.cancel()
             entry = self._entry
-            self._entry = self._timer = None
+            # Session.restore makes deep copies. A previously warmed static snapshot
+            # can survive interruption without resetting its original expiry timer.
+            if not borrow:
+                if self._timer:
+                    self._timer.cancel()
+                self._entry = self._timer = None
         if entry and owner:
             key, scope, deadline, prefix = entry
             if (
@@ -122,6 +127,8 @@ class _PrefixCache:
 
     def put(self, owner: str, privacy: Privacy, prefix: Prefix) -> None:
         with self._lock:
+            if self._timer:
+                self._timer.cancel()
             self._entry = (owner, privacy, time.monotonic() + 300, prefix)
             self._timer = threading.Timer(300, self._expire)
             self._timer.daemon = True
@@ -148,6 +155,8 @@ class PupsModel:
         self._format_lock = threading.Lock()
         self._busy = threading.Lock()
         self._warming: asyncio.Event | None = None
+        self._warm_owner: str | None = None
+        self._active: tuple[CancellationToken, threading.Event] | None = None
         self._codec: Tokenizer | None = None
         self._cache = _PrefixCache() if cache_prefix else None
 
@@ -296,9 +305,16 @@ class PupsModel:
             prompt_len = len(ids)
             prefix = None
             owner = request.conversation_id
-            if self._cache:
+            cache = self._cache
+            if self._warm_owner and (
+                owner != self._warm_owner
+                or request.privacy is not Privacy.LOCAL_ONLY
+                or live_start is None
+            ):
+                cache = None
+            if cache:
                 n = _system_length(ids, live_start) if owner else 0
-                prefix = self._cache.take(owner, request.privacy, ids[:n])
+                prefix = cache.take(owner, request.privacy, ids[:n], borrow=bool(self._warm_owner))
                 if prefix:
                     session.restore(prefix)
                     ids = ids[n:]
@@ -310,8 +326,9 @@ class PupsModel:
                     ids = ids[n:]
             if send is None:
                 check()
-                if self._cache and owner and prefix:
-                    self._cache.put(owner, request.privacy, prefix)
+                if cache and owner and prefix:
+                    cache.put(owner, request.privacy, prefix)
+                    self._warm_owner = owner
                 return
             while len(ids) > PREFILL:
                 session.forward(ids[:PREFILL], logits=False)
@@ -347,8 +364,8 @@ class PupsModel:
             elif not emitted.strip() or emitted != codec.decode(output, skip_special_tokens=False):
                 raise ProviderOutputIncomplete("empty or incomplete Pups response")
             check()
-            if self._cache and owner and prefix:
-                self._cache.put(owner, request.privacy, prefix)
+            if cache and owner and prefix:
+                cache.put(owner, request.privacy, prefix)
             send(ModelChunk("usage", usage_tokens=prompt_len + len(output) + 1))
 
     async def stream(
@@ -397,8 +414,22 @@ class PupsModel:
             stop.set()
             queue.put_nowait(None)
 
-        if not self._busy.acquire(blocking=False):
-            raise RuntimeError("Pups model busy")
+        # A barge-in may arrive after cancellation but before the CPU worker's
+        # next checkpoint. Only wait for that worker, never queue behind live work.
+        previous = self._active
+        deadline = loop.time() + 1.0
+        while not self._busy.acquire(blocking=False):
+            if (
+                previous is None
+                or self._active is not previous
+                or not (previous[0].cancelled or previous[1].is_set())
+                or loop.time() >= deadline
+            ):
+                raise RuntimeError("Pups model busy")
+            await asyncio.sleep(0.01)
+            if cancellation.cancelled:
+                return
+        self._active = (cancellation, stop)
         try:
             loop.run_in_executor(None, worker)
         except BaseException:

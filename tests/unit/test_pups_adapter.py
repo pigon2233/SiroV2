@@ -138,6 +138,17 @@ def test_cache_reuses_exact_system_not_previous_turn_or_cancelled_state(
     model._infer(req, stop, sent.append)
     assert batches == [system, user, [1]]
     assert model._cache and model._cache.take(None, req.privacy, []) is None
+    # A completed explicit warmup is immutable: barge-in discards only the
+    # interrupted worker's own state. The next request must still use fresh user IDs.
+    model._infer(req, stop, None)
+    with pytest.raises(_Stopped):
+        model._infer(req, stop, lambda chunk: stop.set())
+    stop.clear()
+    user[3] += 1
+    batches.clear()
+    model._infer(req, stop, sent.append)
+    assert batches == [user, [1]]
+    assert model._cache.take(None, req.privacy, []) is None
     system[3:4] = [17] * 3400
     model._infer(req, stop, sent.append)
     batches.clear()
@@ -278,6 +289,39 @@ def test_candidate_gateway_counts_local_request_before_dispatch(
 def test_untrusted_or_incomplete_calls_are_rejected(text: str) -> None:
     with pytest.raises(ValueError):
         parse_tool(text, ModelRequest("read", "test", tools=(NOTE,)))
+
+
+@pytest.mark.asyncio
+async def test_new_speech_waits_only_for_cancelled_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = PupsModel(tmp_path, tmp_path, tmp_path, 1)
+    started, release = threading.Event(), threading.Event()
+
+    def infer(
+        request: ModelRequest, stop: threading.Event, send: Callable[[ModelChunk], None]
+    ) -> None:
+        if request.generation_id == "old":
+            started.set()
+            assert stop.wait(2) and release.wait(2)
+            send(ModelChunk("text", "stale"))
+        else:
+            send(ModelChunk("text", "new"))
+
+    async def collect(key: str, token: CancellationToken) -> str:
+        return "".join([c.text async for c in model.stream(ModelRequest("test", key), token)])
+
+    monkeypatch.setattr(model, "_infer", infer)
+    token = CancellationToken()
+    old = asyncio.create_task(collect("old", token))
+    assert await asyncio.to_thread(started.wait, 1)
+    token.cancel()
+    assert await old == ""
+    replacement = asyncio.create_task(collect("new", CancellationToken()))
+    await asyncio.sleep(0)
+    assert not replacement.done()
+    release.set()
+    assert await replacement == "new"
 
 
 @pytest.mark.asyncio

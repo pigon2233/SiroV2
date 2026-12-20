@@ -709,6 +709,20 @@ impl eframe::App for SiroOsApp {
         if let Some(warn) = &self.motions_warning {
             status.push((warn.clone(), ACCENT_ROSE));
         }
+        if snap.connected && snap.auto_stt_enabled && snap.microphone_allowed {
+            use crate::audio::Mode;
+            match snap.duplex {
+                Mode::Aec if !self.audio.aec_ready() => status.push((
+                    "回音消除尚未就緒，播放時暫停收音".into(), ACCENT_ROSE,
+                )),
+                Mode::Aec => status.push(("回音消除已接通 · 可插話".into(), ACCENT_EMERALD)),
+                Mode::Headphones => status.push(("耳機插話模式 · 請勿外放".into(), ACCENT_CYAN)),
+                Mode::Off => {}
+            }
+        }
+        if !snap.route_notice.is_empty() {
+            status.push((truncate(&snap.route_notice, 90), ACCENT_CYAN));
+        }
         if !snap.stt_status.is_empty() {
             status.push((snap.stt_status.clone(), ACCENT_EMERALD));
         } else if self.audio.is_vad_speaking() {
