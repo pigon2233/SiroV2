@@ -14,6 +14,7 @@ import pytest
 from scripts.benchmark_pups_experts import unpack
 from siro.adapters.models.pups_runtime import (
     EOS,
+    FloatArray,
     Kernel,
     Session,
     Weights,
@@ -23,6 +24,8 @@ from siro.adapters.models.pups_runtime import (
     qsa_mask,
     rms,
     rotary,
+    rotate,
+    sigmoid,
     softmax,
 )
 
@@ -83,6 +86,42 @@ def test_cpu_prefill_and_single_match_reference(cpu: Kernel, kind: int, width: i
     # Scale float32 accumulation error by the input products.
     magnitude = np.abs(large.astype("f8")) @ np.abs(ref.astype("f8")).T
     assert np.all(np.abs(result - expected) <= 1e-6 * magnitude + 1e-7)
+    np.testing.assert_array_equal(result[::32], cpu.mm(raw, kind, 13, large[::32]))
+
+
+@pytest.mark.parametrize("width", [512, 2048])
+def test_batched_hadamard_matches_reference(cpu: Kernel, width: int) -> None:
+    rng = np.random.default_rng(22)
+    signs = rng.choice([-1, 1], width).astype("f4")
+    x = rng.standard_normal((39, width), dtype="f4")[::2]
+    original = x.copy()
+    np.testing.assert_array_equal(cpu.rotate(x, signs), rotate(x, signs))
+    np.testing.assert_array_equal(x, original)
+    with pytest.raises(ValueError):
+        cpu.rotate(x, signs[:-1])
+
+
+def test_delta_matches_numpy_across_chunk_and_head_boundaries(cpu: Kernel) -> None:
+    rng = np.random.default_rng(12)
+    q, k = rng.standard_normal((2, 37, 16, 128), dtype="f4") / np.float32(16)
+    v = rng.standard_normal((37, 32, 128), dtype="f4")
+    decay, beta = rng.random((2, 37, 32), dtype="f4")
+    state = rng.standard_normal((32, 128, 128), dtype="f4")
+    initial = state.copy()
+    expected = np.empty_like(v)
+    for j in range(len(q)):
+        state *= decay[j, :, None, None]
+        keys = np.tile(k[j], (2, 1))
+        delta = (v[j] - np.einsum("ij,ijk->ik", keys, state)) * beta[j, :, None]
+        state += keys[:, :, None] * delta[:, None, :]
+        expected[j] = np.einsum("ij,ijk->ik", np.tile(q[j], (2, 1)), state)
+    calls = []
+    result = cpu.delta(q, k, v, decay, beta, initial, lambda: calls.append(1))
+    assert len(calls) >= 2
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(initial, state)
+    with pytest.raises(ValueError):
+        cpu.delta(q, k, v, decay, beta, initial[:, :, ::2], lambda: None)
 
 
 def test_prefix_restores_only_initialized_rows_without_aliasing() -> None:
@@ -113,6 +152,61 @@ def test_cpu_fails_closed_before_short_read(cpu: Kernel) -> None:
         cpu.mm(np.zeros(143, dtype=np.uint8), 146, 1, x)
     with pytest.raises(ValueError, match="dimensions"):
         cpu.mm(np.zeros(144, dtype=np.uint8), 143, 1, x)
+
+
+def test_vector_sigmoid_stable_at_extreme_logits() -> None:
+    x = np.linspace(-110, 110, 10001, dtype="f4")
+    with np.errstate(over="raise"):
+        actual = sigmoid(x)
+    expected = np.exp(-np.logaddexp(0, -x.astype("f8")))
+    np.testing.assert_allclose(actual, expected, atol=1e-37, rtol=2e-7)
+    assert actual.dtype == np.float32
+
+
+def test_parallel_ple_lookup_restores_duplicates_and_order(tmp_path: Path) -> None:
+    params = [[11, 13, 17], [101 * i for i in range(16)], [101] * 16]
+    data = np.random.default_rng(8).integers(0, 256, (1616, 28), dtype="u1")
+    data[:, 26:] = [0, 56]
+    path = tmp_path / "synthetic"
+    path.write_bytes(data.tobytes())
+    weights = object.__new__(Weights)
+    weights.ple_params = params
+    weights.tensors = {"per_layer_token_embd.weight": (0, 0, ())}
+    ids = list(range(50)) * 16
+    rows = data[ngrams(ids, *params)]
+    with path.open("rb") as source, ThreadPoolExecutor(3) as workers:
+        weights.fd = source.fileno()
+        actual = weights.lookup(ids, workers, lambda: None)
+    np.testing.assert_array_equal(actual, ptq_rows(rows.tobytes()).reshape(len(ids), 2048))
+
+
+def test_causal_tiles_match_one_token_at_a_time() -> None:
+    class Projections:
+        def vector(self, name: str) -> FloatArray:
+            return np.ones(256, dtype="f4")
+
+        def project(self, name: str, x: FloatArray) -> FloatArray:
+            if name.endswith("attn_q"):
+                return np.tile(x, (1, 16))
+            if name.endswith("k_proj"):
+                return x[:, :128]
+            return x
+
+    rng = np.random.default_rng(32)
+    x = rng.standard_normal((43, 512), dtype="f4")
+    with ThreadPoolExecutor(1) as workers:
+
+        def evaluate(batches: list[FloatArray]) -> FloatArray:
+            session = Session(cast(Weights, Projections()), workers, lambda: None)
+            results = []
+            for batch in batches:
+                results.append(session.attention("layer.", batch.copy()))
+                session.tokens.extend([1] * len(batch))
+            return np.concatenate(results)
+
+        expected = evaluate(list(np.split(x, len(x))))
+        actual = evaluate([x[:4], x[4:]])
+    np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=1e-5)
 
 
 def test_ple_hash_history_and_reset() -> None:

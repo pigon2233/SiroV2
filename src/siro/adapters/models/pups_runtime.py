@@ -29,7 +29,7 @@ MATRIX = 2048 * 512 // 128 * 36
 FloatArray = NDArray[np.float32]
 CONTEXT = 8192
 GROUP_BUDGET = 512  # QSA selects 2048 tokens in complete groups of four
-PREFILL = 768  # group repeated expert selections within a single disk pass
+PREFILL = 1536  # two passes for the longest cacheable prefix, no larger kernel allocations
 KERNEL_BATCH = 192
 EOS = 248044
 END = 248046
@@ -62,7 +62,13 @@ def ptq_rows(rows: bytes) -> FloatArray:
 
 
 def sigmoid(x: FloatArray) -> FloatArray:
-    return cast(FloatArray, np.exp(-np.logaddexp(0, -x)))
+    # The negative tail rounds towards zero. Overflow in exp there gives exactly
+    # the desired reciprocal, without a logaddexp and two extra full-size arrays.
+    y = np.negative(x)
+    with np.errstate(over="ignore"):
+        np.exp(y, out=y)
+    y += 1
+    return cast(FloatArray, np.reciprocal(y, out=y))
 
 
 def silu(x: FloatArray) -> FloatArray:
@@ -124,7 +130,8 @@ class Kernel:
         if not {"avx2", "fma", "f16c"} <= set(Path("/proc/cpuinfo").read_text().split()):
             raise ValueError("Pups requires AVX2, FMA and F16C")
         self.threads = threads
-        self.fn = ct.CDLL(str(path.resolve())).pups_mm
+        lib = ct.CDLL(str(path.resolve()))
+        self.fn = lib.pups_mm
         self.fn.argtypes = [
             ct.c_void_p,
             ct.c_int64,
@@ -137,6 +144,73 @@ class Kernel:
             ct.c_int,
         ]
         self.fn.restype = ct.c_int
+        self._rotate = getattr(lib, "pups_rotate", None)
+        self._delta = getattr(lib, "pups_delta", None)
+        if self._rotate:
+            self._rotate.argtypes = [ct.c_void_p] * 2 + [ct.c_int] * 3
+            self._rotate.restype = None
+        if self._delta:
+            self._delta.argtypes = [ct.c_void_p] * 7 + [ct.c_int] * 2
+            self._delta.restype = None
+
+    def rotate(self, x: FloatArray, signs: FloatArray) -> FloatArray:
+        n, width = x.shape
+        if not 1 <= n <= PREFILL or width not in (512, 2048) or signs.shape != (width,):
+            raise ValueError("invalid rotation")
+        if self._rotate is None:
+            return rotate(x, signs)
+        y = np.array(x, dtype="f4", copy=True, order="C")
+        signs = np.ascontiguousarray(signs, dtype="f4")
+        self._rotate(y.ctypes.data, signs.ctypes.data, n, width, self.threads)
+        return y
+
+    def delta(
+        self,
+        q: FloatArray,
+        k: FloatArray,
+        v: FloatArray,
+        decay: FloatArray,
+        beta: FloatArray,
+        state: FloatArray,
+        checkpoint: Callable[[], None],
+    ) -> FloatArray:
+        n = len(q)
+        if (
+            not 1 <= n <= PREFILL
+            or q.shape != (n, 16, 128)
+            or k.shape != q.shape
+            or v.shape != (n, 32, 128)
+            or decay.shape != (n, 32)
+            or beta.shape != decay.shape
+            or state.shape != (32, 128, 128)
+            or state.dtype != np.float32
+            or not state.flags.c_contiguous
+            or not state.flags.writeable
+        ):
+            raise ValueError("invalid recurrent state")
+        result = np.empty(v.shape, dtype="f4")
+        if self._delta is not None:
+            arrays = [np.ascontiguousarray(a, dtype="f4") for a in (q, k, v, decay, beta)]
+            for j in range(0, n, 32):
+                checkpoint()
+                self._delta(
+                    *(a[j:].ctypes.data for a in arrays),
+                    state.ctypes.data,
+                    result[j:].ctypes.data,
+                    min(32, n - j),
+                    self.threads,
+                )
+            return result
+        # Compatible with the original projection-only CPU library.
+        for j in range(n):
+            if j % 32 == 0:
+                checkpoint()
+            state *= decay[j, :, None, None]
+            keys = np.tile(k[j], (2, 1))
+            delta = (v[j] - np.einsum("ij,ijk->ik", keys, state)) * beta[j, :, None]
+            state += keys[:, :, None] * delta[:, None, :]
+            result[j] = np.einsum("ij,ijk->ik", np.tile(q[j], (2, 1)), state)
+        return result
 
     def mm(self, data: NDArray[np.uint8], kind: int, n: int, x: FloatArray) -> FloatArray:
         batch, width = x.shape
@@ -219,11 +293,22 @@ class Weights:
         rows = [q8_rows(self.dense[offset + i * stride : offset + (i + 1) * stride]) for i in ids]
         return np.tile(np.stack(rows), (1, 4))
 
-    def lookup(self, ids: list[int]) -> FloatArray:
+    def lookup(
+        self, ids: list[int], workers: ThreadPoolExecutor, checkpoint: Callable[[], None]
+    ) -> FloatArray:
         base = self.tensors["per_layer_token_embd.weight"][0]
-        indices = ngrams(ids, *self.ple_params)
-        rows = b"".join(os.pread(self.fd, 28, base + int(i) * 28) for i in indices.ravel())
-        return ptq_rows(rows).reshape(len(ids), 2048)
+        indices, positions = np.unique(ngrams(ids, *self.ple_params).ravel(), return_inverse=True)
+
+        def read(chunk: Ids) -> bytes:
+            checkpoint()
+            return b"".join(os.pread(self.fd, 28, base + int(i) * 28) for i in chunk)
+
+        if len(indices) <= 128:
+            rows = read(indices)
+        else:
+            chunks = (indices[i : i + 128] for i in range(0, len(indices), 128))
+            rows = b"".join(workers.map(read, chunks))
+        return ptq_rows(rows)[positions].reshape(len(ids), 2048)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -287,7 +372,7 @@ class Session:
 
     def lexical(self, prefix: str, x: FloatArray, ids: list[int]) -> FloatArray:
         previous = self.tokens[-2:]
-        embeddings = self.w.lookup(previous + ids)[len(previous) :]
+        embeddings = self.w.lookup(previous + ids, self.workers, self.checkpoint)[len(previous) :]
 
         def norm(name: str, y: FloatArray) -> FloatArray:
             return rms(
@@ -328,15 +413,7 @@ class Session:
         state = self.states.get(p)
         if state is None:
             state = self.states[p] = np.zeros((32, 128, 128), dtype="f4")
-        result = np.empty_like(v)
-        for j in range(len(x)):
-            if j % 32 == 0:
-                self.checkpoint()
-            state *= decay[j, :, None, None]
-            keys = np.tile(k[j], (2, 1))
-            delta = (v[j] - np.einsum("ij,ijk->ik", keys, state)) * beta[j, :, None]
-            state += keys[:, :, None] * delta[:, None, :]
-            result[j] = np.einsum("ij,ijk->ik", np.tile(q[j], (2, 1)), state)
+        result = self.w.kernel.delta(q, k, v, decay, beta, state, self.checkpoint)
         y = rms(result, self.w.vector(p + "ssm_norm.weight"))
         # Qwen4's output_gate_type is sigmoid; the depthwise convolution still uses SiLU.
         return self.w.project(p + "ssm_out", y.reshape(len(x), -1) * sigmoid(merged[:, 8192:]))
@@ -387,11 +464,13 @@ class Session:
             self.checkpoint()
             part = q[pos : pos + 32].reshape(-1, 2, 8, 256)
             queries = part.transpose(1, 0, 2, 3).reshape(2, -1, 256)
-            scores = (queries @ keys[:length].transpose(1, 2, 0)).reshape(
-                2, -1, 8, length
+            # Later keys have zero probability for this entire causal tile.
+            visible = start + pos + len(part)
+            scores = (queries @ keys[:visible].transpose(1, 2, 0)).reshape(
+                2, -1, 8, visible
             ) * np.float32(0.0625)
-            scores = np.where(mask[None, pos : pos + 32, None, :], -np.inf, scores)
-            result = softmax(scores).reshape(2, -1, length) @ values[:length].transpose(1, 0, 2)
+            scores = np.where(mask[None, pos : pos + 32, None, :visible], -np.inf, scores)
+            result = softmax(scores).reshape(2, -1, visible) @ values[:visible].transpose(1, 0, 2)
             weighted[pos : pos + 32] = (
                 result.reshape(2, -1, 8, 256).transpose(1, 0, 2, 3).reshape(-1, 16, 256)
             )
@@ -404,7 +483,7 @@ class Session:
         top = np.argsort(-logits, axis=1)[:, :8]
         probs = softmax(np.take_along_axis(logits, top, axis=1))
         signs = self.w.signs
-        rotated = rotate(x, signs[512:])
+        rotated = self.w.kernel.rotate(x, signs[512:])
         offsets = [
             self.w.tensors[p + "ffn_" + name + "_exps.weight"][0] for name in ("gate", "up", "down")
         ]
@@ -430,7 +509,7 @@ class Session:
             hidden = silu(self.w.kernel.mm(gate, 146, 512, selected)) * self.w.kernel.mm(
                 up, 146, 512, selected
             )
-            branch = self.w.kernel.mm(down, 146, 2048, rotate(hidden, signs[:512]))
+            branch = self.w.kernel.mm(down, 146, 2048, self.w.kernel.rotate(hidden, signs[:512]))
             output[rows] += probs[rows, ranks, None] * branch
         return output
 
