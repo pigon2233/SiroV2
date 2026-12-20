@@ -1,5 +1,11 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-20 — ASTRA-RESPONSE（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
+
+- `SIRO_PUPS_COMPACT_CONTEXT=1` 選配本機對話去重，僅空記憶來源逐字核對成功時使用。六工具合成兩輪、兩次真 35B 程序，預熱後首字 20.43–22.83 秒（前次獨立程序 71.09 / 96.62 秒）。預熱 274–284 秒；冷機與長對話仍非即時。
+- 修正 WebRTC 配對後仍誤停與 `pw-record` 額外緩衝。原生 Rust + 虛擬 PipeWire 混音 20/20 通過，近端起音至最後外放區塊中位數 200 ms。不是實體插話或 SLO 驗收。
+- ruff、mypy 286 檔、相關 pytest 77 通過；全套 4097 通過、26 跳過。Rust 殼 21 通過、2 忽略（其中隔離回灌已另跑），release 成功。下一步驗證真人外放及有記憶的長對話。見[重跑命令、數據與限制](collaboration/ASTRA-RESPONSE.md)。
+
 ## 2026-12-20 — ASTRA-DUPLEX（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - Rust 殼 `SIRO_VOICE_DUPLEX=aec` 或 `headphones` 可並行收播、短句插話及本機辨識預覽。預設 `off`。修正過期事件、GSV 合成與本機推論取消；隔離 PipeWire 實測建立收播對，未量測真人回音與延遲。
