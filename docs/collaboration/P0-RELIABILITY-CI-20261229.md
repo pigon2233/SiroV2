@@ -47,6 +47,7 @@ Open PRs #13–#16 are stale November branches against older bases; none claim t
 - `uv run mypy` pass (285 files)
 - Targeted pytest (heartbeat, GSV, Melo, brain, companion phase 1, initiative): 73 passed
 - Full `uv run pytest`: 4043 passed, 105 failed, 26 skipped. Failures are skill/sandbox tests reporting `unsupported_sandbox` on this Ubuntu 24.04 image (CI uses Ubuntu 26.04 + distro CPython 3.14) plus pre-existing `test_profile_api.py`. None of the new tests failed.
+- GitHub CI on `8b34c90`: fmt/lint/mypy passed; pytest 4143 passed, 7 failed. Six companion phase-1 failures match unmodified main when `siro_companion` is not installed. `test_profile_api.py` also fails on unmodified main. Follow-up: `scripts/check` now builds the companion extension and telemetry CLI.
 - `scripts/export_schemas --check` pass
 - `detect-secrets` / `check_secrets.py` still fails on unmodified main as well (pre-existing reviewed-pin mismatch)
 
