@@ -15,7 +15,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from siro.agenda import feedback, initiative, producers, store
-from siro.companion.runtime import CompanionRuntime
+from siro.companion.runtime import CompanionRuntime, shared_runtime
 from siro.config import ProactivitySettings
 from siro.core.addressing import address_rule
 from siro.core.proactivity import ProactivityChoice, ProactivityContext, ProactivityRules
@@ -171,7 +171,7 @@ class Agenda:
         self._thinker = thinker
         self._local_source = thinker.local_source if thinker else None
         self._clock = clock or (lambda: datetime.now().astimezone())
-        self._companion = companion or CompanionRuntime.from_env()
+        self._companion = companion or shared_runtime()
         self._user_state_provider = user_state_provider
         self.settings = settings or settings_from_env()
         self._lock = asyncio.Lock()
@@ -185,6 +185,15 @@ class Agenda:
             idle_minutes=0 if busy else 5,
             active_app_class="editor" if busy else None,
         )
+
+    def _consume_background_budget(self, now: datetime) -> bool:
+        if not self._companion.heartbeat_guard_active:
+            return True
+        return self._companion.check_llm_budget(
+            lane="background",
+            now=now,
+            is_proactive_or_background=True,
+        ).allowed
 
     # ---- producing -----------------------------------------------------------------------
     async def produce(self, now: datetime) -> list[dict[str, Any]]:
@@ -262,7 +271,7 @@ class Agenda:
             ):
                 return None
         if self._companion.heartbeat_guard_active and not local:
-            budget = self._companion.check_llm_budget(
+            budget = self._companion.peek_llm_budget(
                 lane="background",
                 now=now,
                 is_proactive_or_background=True,
@@ -287,10 +296,11 @@ class Agenda:
                 miss=0.0 if local else read_miss(),
                 allow_local=lambda: (
                     not (self._busy and self._busy())
-                    and self._companion.check_llm_budget(
+                    and self._companion.peek_llm_budget(
                         lane="background", now=now, is_proactive_or_background=True
                     ).allowed
                 ),
+                before_ask=lambda: self._consume_background_budget(now),
             )
         except Exception:
             if local:
@@ -364,7 +374,7 @@ class Agenda:
                     )
                     if not decision.allowed:
                         return {"spoke": None, "reason": decision.reason}
-            if not force and item is not proposal and self._companion.heartbeat_guard_active:
+            if not force and self._companion.heartbeat_guard_active:
                 budget = self._companion.check_llm_budget(
                     lane="background",
                     now=now,

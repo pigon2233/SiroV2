@@ -120,6 +120,30 @@ def test_worker_that_dies_is_restarted(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+def test_fallback_circuit_breaker_skips_broken_primary_during_cooldown() -> None:
+    calls = {"primary": 0, "fallback": 0}
+
+    class Broken:
+        async def render(self, text: str, *, rate: float, pitch: float, energy: float) -> bytes:
+            calls["primary"] += 1
+            raise OSError("no device")
+
+    class Backup:
+        async def render(self, text: str, *, rate: float, pitch: float, energy: float) -> bytes:
+            calls["fallback"] += 1
+            return b"RIFFbackup"
+
+    tts = FallbackTTS(Broken(), Backup(), cooldown_seconds=30)
+
+    async def run() -> None:
+        assert await tts.render("一") == b"RIFFbackup"
+        assert await tts.render("二") == b"RIFFbackup"
+
+    asyncio.run(run())
+    assert calls["primary"] == 1
+    assert calls["fallback"] == 2
+
+
 def test_fallback_without_backup_reraises() -> None:
     class Broken:
         async def render(self, text: str, *, rate: float, pitch: float, energy: float) -> bytes:

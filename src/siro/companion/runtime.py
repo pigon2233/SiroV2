@@ -14,6 +14,9 @@ from siro.companion.flags import CompanionFlags, flags_from_env
 
 log = logging.getLogger("siro.companion.runtime")
 
+_SHARED_RUNTIME: CompanionRuntime | None = None
+_SHARED_KEY: tuple[object, ...] | None = None
+
 DEFAULT_CONFIG_PATH = Path("config/companion.yaml")
 DEFAULT_STANCE_PATH = Path("config/core_stance.yaml")
 DEFAULT_FEP_RULES_PATH = Path("memory_ace/rules_fep.json")
@@ -226,6 +229,53 @@ class CompanionRuntime:
             background_used=int(bg_used),
             background_limit=int(bg_lim),
         )
+
+    def peek_llm_budget(
+        self,
+        *,
+        lane: str,
+        now: datetime,
+        is_proactive_or_background: bool = False,
+    ) -> GuardCheckResult:
+        """Read remaining budget without consuming a call."""
+        if not self.heartbeat_guard_active:
+            return GuardCheckResult(allowed=True, reason="disabled")
+        if is_proactive_or_background and self.is_quiet_hours(now):
+            snapshot = self._guard_snapshot()
+            return GuardCheckResult(
+                allowed=False,
+                reason="quiet_hours",
+                realtime_used=snapshot[0],
+                realtime_limit=snapshot[1],
+                background_used=snapshot[2],
+                background_limit=snapshot[3],
+            )
+        rt_used, rt_lim, bg_used, bg_lim = self._guard_snapshot()[:4]
+        if lane == "realtime":
+            allowed = rt_used < rt_lim
+            reason = "allowed" if allowed else "realtime_call_limit_exceeded"
+        elif lane == "background":
+            allowed = bg_used < bg_lim
+            reason = "allowed" if allowed else "background_call_limit_exceeded"
+        else:
+            allowed = False
+            reason = f"unknown_lane:{lane}"
+        return GuardCheckResult(
+            allowed=allowed,
+            reason=reason,
+            realtime_used=rt_used,
+            realtime_limit=rt_lim,
+            background_used=bg_used,
+            background_limit=bg_lim,
+        )
+
+    def _guard_snapshot(self) -> tuple[int, int, int, int]:
+        assert self._guard is not None
+        snapshot = getattr(self._guard, "snapshot", None)
+        if callable(snapshot):
+            values = snapshot()
+            return int(values[0]), int(values[1]), int(values[2]), int(values[3])
+        return 0, 0, 0, 0
 
     def is_quiet_hours(self, now: datetime) -> bool:
         if not self.heartbeat_guard_active:
@@ -468,3 +518,61 @@ class CompanionRuntime:
     @property
     def fep_store(self) -> Any | None:
         return self._fep
+
+
+def _runtime_key(
+    env: Mapping[str, str] | None,
+    root: Path | None,
+) -> tuple[object, ...]:
+    flags = flags_from_env(env)
+    base = root or Path.cwd()
+    return (
+        flags.core_stance,
+        flags.heartbeat_guard,
+        flags.cooldown_gate,
+        flags.rhythm,
+        flags.anti_sycophancy,
+        flags.fep,
+        flags.telemetry,
+        str(base.resolve()),
+    )
+
+
+def shared_runtime(
+    env: Mapping[str, str] | None = None,
+    *,
+    root: Path | None = None,
+) -> CompanionRuntime:
+    """Process-wide runtime so conversation and agenda share heartbeat counters."""
+    global _SHARED_RUNTIME, _SHARED_KEY
+    key = _runtime_key(env, root)
+    if _SHARED_RUNTIME is None or key != _SHARED_KEY:
+        _SHARED_RUNTIME = CompanionRuntime.from_env(env, root=root)
+        _SHARED_KEY = key
+    return _SHARED_RUNTIME
+
+
+def bind_shared_runtime(runtime: CompanionRuntime) -> CompanionRuntime:
+    """Register an existing runtime as the process-wide instance."""
+    global _SHARED_RUNTIME, _SHARED_KEY
+    _SHARED_RUNTIME = runtime
+    _SHARED_KEY = (
+        runtime.flags.core_stance,
+        runtime.flags.heartbeat_guard,
+        runtime.flags.cooldown_gate,
+        runtime.flags.rhythm,
+        runtime.flags.anti_sycophancy,
+        runtime.flags.fep,
+        runtime.flags.telemetry,
+        str(runtime.config_path.parent.parent.resolve())
+        if runtime.config_path.name == "companion.yaml"
+        else str(runtime.config_path.resolve()),
+    )
+    return runtime
+
+
+def reset_shared_runtime() -> None:
+    """Drop the process-wide runtime (tests)."""
+    global _SHARED_RUNTIME, _SHARED_KEY
+    _SHARED_RUNTIME = None
+    _SHARED_KEY = None

@@ -12,6 +12,9 @@ from siro.companion.runtime import (
     EventSource,
     GuardCheckResult,
     SpeakGateDecision,
+    bind_shared_runtime,
+    reset_shared_runtime,
+    shared_runtime,
 )
 
 __all__ = [
@@ -22,5 +25,8 @@ __all__ = [
     "EventSource",
     "GuardCheckResult",
     "SpeakGateDecision",
+    "bind_shared_runtime",
     "flags_from_env",
+    "reset_shared_runtime",
+    "shared_runtime",
 ]

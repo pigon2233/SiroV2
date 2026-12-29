@@ -16,6 +16,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Protocol
 
@@ -153,22 +154,40 @@ class MeloLocalTTS:
 
 
 class FallbackTTS:
-    """Render with ``primary``; on any failure use ``fallback`` (if given)."""
+    """Render with ``primary``; on any failure use ``fallback`` (if given).
 
-    def __init__(self, primary: _Renderer, fallback: _Renderer | None = None) -> None:
+    After a primary failure the circuit stays open for ``cooldown_seconds`` so a
+    broken primary is not retried on every utterance.
+    """
+
+    def __init__(
+        self,
+        primary: _Renderer,
+        fallback: _Renderer | None = None,
+        *,
+        cooldown_seconds: float = 30.0,
+    ) -> None:
         self.primary = primary
         self.fallback = fallback
+        self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self._open_until = 0.0
 
     async def render(
         self, text: str, *, rate: float = 1.0, pitch: float = 0.0, energy: float = 0.5
     ) -> bytes:
+        now = time.monotonic()
+        if self.fallback is not None and now < self._open_until:
+            return await self.fallback.render(text, rate=rate, pitch=pitch, energy=energy)
         try:
-            return await self.primary.render(text, rate=rate, pitch=pitch, energy=energy)
+            audio = await self.primary.render(text, rate=rate, pitch=pitch, energy=energy)
         except Exception as error:
             if self.fallback is None:
                 raise
+            self._open_until = time.monotonic() + self.cooldown_seconds
             logger.warning("primary speech failed (%s); using fallback voice", type(error).__name__)
             return await self.fallback.render(text, rate=rate, pitch=pitch, energy=energy)
+        self._open_until = 0.0
+        return audio
 
     async def warm(self) -> None:
         warm = getattr(self.primary, "warm", None)

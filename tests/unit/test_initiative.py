@@ -134,7 +134,6 @@ def test_think_runner_is_read_only_and_keeps_no_session(tmp_path: Path) -> None:
     assert "main" in (tmp_path / ".session").read_text(encoding="utf-8")
 
 
-
 def test_unanswered_streak_counts_trailing_unreplied(tmp_path):
     from siro.agenda import initiative
 

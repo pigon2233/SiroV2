@@ -1,5 +1,14 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-29 — P0 reliability and CI unblock（PR pending）
+
+- `cargo fmt` on `tools/siro-deploy/src/lib.rs` and ruff format on 7 previously unformatted files so `scripts/check` can proceed past formatting.
+- Heartbeat guard no longer caps normal user conversation; agenda peeks budget and consumes only on actual background model calls; conversation and agenda share one `CompanionRuntime`.
+- GSV worker stays alive across cancelled renders after draining the in-flight reply; `FallbackTTS` cools down after primary failure; Git LFS pointer weights are rejected.
+- Goal subtasks are excluded from `drain_queued_tasks`; failure converges remaining children and parent; delivery errors do not overwrite `done`; scheduled tasks do not consume `pending_question`; `max_attempts` is enforced.
+- Computer-use paths were not modified. Telegram notifications and cron jobs remain off by default.
+- Details: [collaboration/P0-RELIABILITY-CI-20261229.md](collaboration/P0-RELIABILITY-CI-20261229.md).
+
 ## 2026-12-20 — ASTRA-LOCAL-FOLLOWUP（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - 新增選配本機有來源主動接話（`SIRO_AGENDA` + `SIRO_INITIATIVE=1` + `SIRO_INITIATIVE_MODEL=pups`），限 `candidate`、對話還原、本機 Pups 與 `SIRO_PUPS_FOREGROUND_PRIORITY=1` 同時成立時啟用；只取最近一筆已完成、無工具呼叫、未被記憶更正截斷的 `browser` 本機對話，十分鐘內不打斷、超過六小時不追問，發送前重驗在場與狀態，失敗或靜默皆不轉 Claude 也不補播。

@@ -33,6 +33,24 @@ if [[ -f Cargo.toml ]]; then
   "$cargo_command" clippy --workspace --all-targets --locked -- -D warnings
 fi
 
+# Companion phase-1 tests need the PyO3 extension and telemetry CLI; the crate is
+# outside the runtime workspace, so scripts/check must build it explicitly.
+if [[ -f rust/siro-companion/Cargo.toml ]]; then
+  cargo_command="$(command -v cargo || true)"
+  if [[ -z "$cargo_command" && -x "${HOME}/.cargo/bin/cargo" ]]; then
+    cargo_command="${HOME}/.cargo/bin/cargo"
+  fi
+  if [[ -z "$cargo_command" ]]; then
+    echo "cargo is required to build siro-companion" >&2
+    exit 2
+  fi
+  "$cargo_command" build --manifest-path rust/siro-companion/Cargo.toml --bins --locked
+  # Install into the project venv. `uv run --with maturin` builds in a throwaway
+  # environment, so pytest would still miss `siro_companion`.
+  "$uv_command" pip install "maturin>=1.7,<2.0"
+  .venv/bin/maturin develop --manifest-path rust/siro-companion/Cargo.toml
+fi
+
 "$uv_command" run ruff format --check .
 "$uv_command" run ruff check .
 "$uv_command" run mypy

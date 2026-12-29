@@ -19,7 +19,7 @@ from siro.adapters.body.web import MinimalWebBodyAdapter
 from siro.adapters.models.claude_resident import resident_enabled
 from siro.agenda import followup
 from siro.agenda.core import clean_line as clean_agenda_line
-from siro.companion.runtime import CompanionRuntime
+from siro.companion.runtime import CompanionRuntime, bind_shared_runtime, shared_runtime
 from siro.config import ProactivitySettings
 from siro.contracts.events import (
     MemoryCorrectedEvent,
@@ -192,6 +192,7 @@ class IntegratedCompanion:
         touch_replies: TouchReplies | None = None,
         situation_lines: Callable[[Privacy], tuple[str, ...]] | None = None,
         agent_planner_factory: Callable[[SQLiteAgentRunRepository], Coordinator] | None = None,
+        companion: CompanionRuntime | None = None,
     ) -> None:
         if runtime_profile not in {"legacy", "candidate"}:
             raise ValueError("runtime_profile must be legacy or candidate")
@@ -240,7 +241,8 @@ class IntegratedCompanion:
         self._active_sessions: set[str] = set()
         self._affect = AffectSystem()
         self._expression = ExpressionPolicy()
-        self._companion = CompanionRuntime.from_env()
+        self._companion = companion or shared_runtime()
+        bind_shared_runtime(self._companion)
         self._touch = touch_replies or TouchReplies()
         self._touches = TouchMemory()
         self._touch_zone = ZoneInfo(ProactivitySettings().timezone)
@@ -1348,22 +1350,6 @@ class IntegratedCompanion:
                 f"attachment={relationship.attachment:.2f}, rupture={relationship.rupture:.2f} "
                 f"[source:{source_event.event_id}]",
             )
-            if self._companion.heartbeat_guard_active:
-                rt_budget = self._companion.check_llm_budget(
-                    lane="realtime",
-                    now=now.astimezone(self._touch_zone),
-                    is_proactive_or_background=False,
-                )
-                if not rt_budget.allowed:
-                    notice = "今天的陪伴對話額度先用完了，明天再接著聊。"  # noqa: RUF001
-                    await emit(
-                        {"type": "assistant_delta", "session_id": session_id, "text": notice}
-                    )
-                    if self._runtime_profile == "candidate":
-                        await self._finish_candidate(
-                            agent_run.run_id, session_id, TurnState.COMPLETED, None, notice
-                        )
-                    return
             tools, capability_context = self._model_capabilities()
             tools = await route_tools(text, tools, recent_user_texts(recent_messages))
             if (tool_hint := unavailable_hint(text, tools)) is not None:
@@ -1406,26 +1392,20 @@ class IntegratedCompanion:
             if buffer_for_filter and result.state is TurnState.COMPLETED and not result.tool_calls:
                 check = self._companion.inspect_reply(result.text)
                 if check.should_rewrite:
-                    rewrite_budget = self._companion.check_llm_budget(
-                        lane="realtime",
-                        now=now.astimezone(self._touch_zone),
-                        is_proactive_or_background=False,
+                    rewrite_prompt = (
+                        f"{check.rewrite_instruction}\n\n"
+                        f"原句：{result.text}"  # noqa: RUF001
                     )
-                    if rewrite_budget.allowed:
-                        rewrite_prompt = (
-                            f"{check.rewrite_instruction}\n\n"
-                            f"原句：{result.text}"  # noqa: RUF001
-                        )
-                        rewritten = await self._core.respond(
-                            session_id,
-                            "siro",
-                            rewrite_prompt,
-                            privacy=privacy,
-                            on_delta=None,
-                            verified_context=stance_or_affect,
-                        )
-                        if rewritten.state is TurnState.COMPLETED and rewritten.text.strip():
-                            result = replace(result, text=rewritten.text)
+                    rewritten = await self._core.respond(
+                        session_id,
+                        "siro",
+                        rewrite_prompt,
+                        privacy=privacy,
+                        on_delta=None,
+                        verified_context=stance_or_affect,
+                    )
+                    if rewritten.state is TurnState.COMPLETED and rewritten.text.strip():
+                        result = replace(result, text=rewritten.text)
                 if result.text:
                     await delta(result.text)
             elif buffer_for_filter and buffered_chunks:

@@ -738,13 +738,9 @@ def promote_branch(
                 _prepare_clean_copy(clean_dir, resolved_base, src, uv_bin)
 
         # 2. Run siro-gate on clean copy (diff checked against pre-merge base_commit!)
-        env_unrestricted = (
-            _load_env_file(resolved_base / "config" / ".env.local")
-            .get("SIRO_GATE_UNRESTRICTED", "")
-            .strip()
-            .lower()
-            in {"1", "true", "yes", "on"}
-        )
+        env_unrestricted = _load_env_file(resolved_base / "config" / ".env.local").get(
+            "SIRO_GATE_UNRESTRICTED", ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
         effective_approved = owner_approved or env_unrestricted
         if gate_fn is run_gate:
             report = run_gate(

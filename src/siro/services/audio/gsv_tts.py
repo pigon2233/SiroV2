@@ -24,6 +24,20 @@ WARM_TEXT = "你好。"
 MAX_REPLY_BYTES = 64 * 1024 * 1024
 DEFAULT_REF_TEXT = "这部电影的配乐像是时光机，带我回到青春。"  # noqa: RUF001
 _WSL_MNT = re.compile(r"^/mnt/([a-zA-Z])/(.*)$")
+_LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
+
+
+def is_git_lfs_pointer(path: Path) -> bool:
+    """True when ``path`` is a Git LFS pointer rather than the real weight bytes."""
+    try:
+        with path.open("rb") as handle:
+            return handle.read(len(_LFS_POINTER_PREFIX)) == _LFS_POINTER_PREFIX
+    except OSError:
+        return False
+
+
+def is_usable_weight_file(path: Path) -> bool:
+    return path.is_file() and not is_git_lfs_pointer(path)
 
 
 def _to_worker_arg(path: Path, *, windows_python: bool) -> str:
@@ -59,6 +73,9 @@ class GsvLocalTTS:
         required = (python, worker, gsv_root, gpt_weights, sovits_weights, ref_audio)
         if any(not path.exists() for path in required):
             raise FileNotFoundError(next(path for path in required if not path.exists()))
+        for weight in (gpt_weights, sovits_weights):
+            if is_git_lfs_pointer(weight):
+                raise FileNotFoundError(f"Git LFS pointer is not a usable weight file: {weight}")
         if device not in {"cuda", "cpu"}:
             raise ValueError("device must be cuda or cpu")
         win_py = str(python).lower().endswith(".exe")
@@ -148,15 +165,27 @@ class GsvLocalTTS:
         del pitch, energy
         spoken = prepare_spoken_text(text)
         async with self._lock:
+            process: asyncio.subprocess.Process | None = None
+            wrote = False
             try:
                 process = await self._ensure_worker()
                 assert process.stdin is not None
                 process.stdin.write((json.dumps({"text": spoken, "speed": rate}) + "\n").encode())
                 await process.stdin.drain()
+                wrote = True
                 reply = await self._read_json(process, self._render_timeout)
-            except (asyncio.CancelledError, Exception):
-                # Unnumbered JSON lines: an unread response must never become the
-                # next turn's speech. A waiter cancelled outside the lock owns nothing.
+            except asyncio.CancelledError:
+                # Keep the warm worker: drain the in-flight reply so it cannot become
+                # the next utterance. Kill only when the drain times out or the process died.
+                if wrote and process is not None and process.returncode is None:
+                    try:
+                        await self._read_json(process, self._render_timeout)
+                    except Exception:
+                        await self._kill()
+                elif self._process is not None and not self.ready_info:
+                    await self._kill()
+                raise
+            except Exception:
                 await self._kill()
                 raise
         if "audio" not in reply:
@@ -213,12 +242,12 @@ def gsv_from_env(home: Path, project_root: Path) -> GsvLocalTTS | None:
     python = Path(os.environ.get("SIRO_GSV_PYTHON", str(default_py)))
     default_gpt = (
         repo_weights / "siro_v3-e12.ckpt"
-        if (repo_weights / "siro_v3-e12.ckpt").is_file()
+        if is_usable_weight_file(repo_weights / "siro_v3-e12.ckpt")
         else default_work / "GPT_weights" / "siro_v3-e12.ckpt"
     )
     default_sovits = (
         repo_weights / "siro_v3_e8_s7248.pth"
-        if (repo_weights / "siro_v3_e8_s7248.pth").is_file()
+        if is_usable_weight_file(repo_weights / "siro_v3_e8_s7248.pth")
         else default_work / "SoVITS_weights" / "siro_v3_e8_s7248.pth"
     )
     default_ref = (
@@ -232,6 +261,8 @@ def gsv_from_env(home: Path, project_root: Path) -> GsvLocalTTS | None:
     worker = project_root / "scripts" / "gsv_tts_worker.py"
     required = (python, worker, gsv_root, gpt_weights, sovits_weights, ref_audio)
     if not all(p.exists() for p in required):
+        return None
+    if not is_usable_weight_file(gpt_weights) or not is_usable_weight_file(sovits_weights):
         return None
     return GsvLocalTTS(
         python,

@@ -162,9 +162,7 @@ async def test_followup_source_respects_latest_local_candidate_dialogue_and_revi
     )
     assert (await repo.followup_source("browser"))[0] == run_id2
 
-    await _record_plain_run(
-        repo, store, session_id="browser", goal="查天氣", with_tool_call=True
-    )
+    await _record_plain_run(repo, store, session_id="browser", goal="查天氣", with_tool_call=True)
     assert await repo.followup_source("browser") is None
 
     await _record_plain_run(
@@ -292,9 +290,9 @@ def test_gateway_local_followup_requires_pups_candidate_settings(
 
     def run(app: object, **kwargs: object) -> None:
         with TestClient(cast(FastAPI, app)) as client:
-            token = client.post(
-                "/v1/session", headers={"origin": "http://127.0.0.1:8000"}
-            ).json()["token"]
+            token = client.post("/v1/session", headers={"origin": "http://127.0.0.1:8000"}).json()[
+                "token"
+            ]
             headers = {"authorization": f"Bearer {token}"}
             resp = client.post(
                 "/v1/conversations/browser/turns",
