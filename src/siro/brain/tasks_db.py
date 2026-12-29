@@ -476,6 +476,11 @@ class TaskStore:
         return self._row_to_task(row) if row is not None else None
 
     def requeue_task(self, task_id: str, *, note: str = "") -> TaskRecord | None:
+        current = self.get_task(task_id)
+        if current is None:
+            return None
+        if current.attempts >= current.max_attempts:
+            return self.mark_failed(task_id, note or "max attempts exceeded")
         now = time.time()
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -484,7 +489,7 @@ class TaskStore:
                 SET status = 'queued',
                     error = CASE WHEN ? != '' THEN ? ELSE error END,
                     updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status != 'done'
                 """,
                 (note[:500], note[:500], now, task_id),
             )
@@ -520,7 +525,7 @@ class TaskStore:
                     session_id = CASE WHEN ? != '' THEN ? ELSE session_id END,
                     updated_at = ?,
                     finished_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status != 'done'
                 """,
                 (error[:2000], session_id, session_id, now, now, task_id),
             )
@@ -548,6 +553,7 @@ class TaskStore:
                 """
                 SELECT * FROM tasks
                 WHERE status = 'queued'
+                  AND attempts < max_attempts
                   AND NOT (
                       kind = 'goal'
                       AND EXISTS (SELECT 1 FROM tasks child WHERE child.parent_id = tasks.id)
@@ -574,6 +580,11 @@ class TaskStore:
                 f"{sub.goal[:60]}: {sub.error[:120]}" for sub in subtasks if sub.status == "failed"
             ]
             return self.mark_failed(parent_id, "; ".join(failed_msgs))
+        if any(s == "failed" for s in statuses):
+            failed_msgs = [
+                f"{sub.goal[:60]}: {sub.error[:120]}" for sub in subtasks if sub.status == "failed"
+            ]
+            return self.mark_failed(parent_id, "; ".join(failed_msgs) or "subtask failed")
         return self.get_task(parent_id)
 
     # ---- Schedules CRUD ----
@@ -674,6 +685,8 @@ class TaskStore:
                 """
                 SELECT * FROM tasks
                 WHERE status = 'queued'
+                  AND kind != 'subtask'
+                  AND attempts < max_attempts
                   AND NOT (
                       kind = 'goal'
                       AND EXISTS (SELECT 1 FROM tasks child WHERE child.parent_id = tasks.id)

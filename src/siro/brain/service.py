@@ -232,22 +232,27 @@ class BrainService:
         level: str = "sonnet",
         urgent: bool = False,
         resume_session_id: str = "",
+        answering: bool | None = None,
     ) -> asyncio.Task[None]:
         db_task_id = task_id
         effective_resume = resume_session_id
+        owner_answer = bool(answering) if answering is not None else False
         if self.task_store is not None and db_task_id is None:
             # If the owner is answering a waiting_owner task, resume that persisted task!
-            if self._answering():
+            if self._answering() and kind != "scheduled":
                 waiting = self.task_store.latest_waiting_owner()
                 if waiting is not None:
                     db_task_id = waiting.id
                     effective_resume = effective_resume or waiting.session_id
                     self.task_store.requeue_task(waiting.id)
+                    owner_answer = True
             if db_task_id is None:
                 rec = self.task_store.create_task(
                     task, parent_id=parent_id, kind=kind, level=level, urgent=urgent
                 )
                 db_task_id = rec.id
+        elif answering is None and kind != "scheduled" and self._answering():
+            owner_answer = True
         if db_task_id:
             self._active_task_ids.add(db_task_id)
         info: dict[str, object] = {
@@ -266,6 +271,7 @@ class BrainService:
                 resume_session_id=effective_resume,
                 level=level,
                 urgent=urgent,
+                answering=owner_answer,
             ),
             name="siro-brain-task",
         )
@@ -288,6 +294,9 @@ class BrainService:
                 break
             if rec.id in self._active_task_ids:
                 continue
+            if rec.attempts >= rec.max_attempts:
+                self.task_store.mark_failed(rec.id, "max attempts exceeded")
+                continue
             self.start(
                 rec.goal,
                 task_id=rec.id,
@@ -296,6 +305,7 @@ class BrainService:
                 level=rec.level,
                 urgent=rec.urgent,
                 resume_session_id=rec.session_id,
+                answering=False,
             )
             started.append(rec)
         return started
@@ -336,6 +346,7 @@ class BrainService:
                 kind=rec.kind,
                 level=rec.level,
                 resume_session_id=rec.session_id,
+                answering=False,
             )
         return recovered
 
@@ -358,6 +369,7 @@ class BrainService:
                 task_id=rec.id,
                 kind="scheduled",
                 level=sched.level,
+                answering=False,
             )
             dispatched.append(rec)
         return dispatched
@@ -424,7 +436,7 @@ class BrainService:
                 if self.deliver is not None:
                     err = decomp_res.detail or decomp_res.kind
                     msg = f"大目標拆解失敗（{parent.goal[:80]}）：{err}"
-                    await self.deliver(msg, _spoken(msg), msg)
+                    await self._deliver_safely(msg, _spoken(msg), msg)
                 return
 
             parsed_items = parse_subtasks(decomp_res.text)
@@ -436,6 +448,7 @@ class BrainService:
                     sub_goal,
                     parent_id=parent.id,
                     kind="subtask",
+                    status="queued",
                     level=sub_level,
                 )
                 for sub_goal, sub_level in parsed_items
@@ -472,12 +485,18 @@ class BrainService:
                     )
                     if self.deliver is not None:
                         line = self.describe(sub_res)
-                        await self.deliver(line[0], line[1], line[2])
+                        await self._deliver_safely(line[0], line[1], line[2])
                     return
                 else:
                     self.task_store.mark_failed(
                         sub.id, sub_res.detail or sub_res.kind, session_id=sub_res.session_id
                     )
+                    for remaining in subtasks[idx:]:
+                        current = self.task_store.get_task(remaining.id)
+                        if current is not None and current.status == "queued":
+                            self.task_store.mark_failed(
+                                remaining.id, "skipped: earlier subtask failed"
+                            )
                     break
 
             rolled = self.task_store.roll_up_parent(parent.id)
@@ -486,19 +505,23 @@ class BrainService:
                     msg = f"大目標已完成：{parent.goal[:120]}\n{rolled.result[:500]}"
                 else:
                     msg = f"大目標執行中斷：{parent.goal[:120]}\n原因：{rolled.error[:300]}"
-                await self.deliver(msg[:MAX_BUBBLE], _spoken(msg), msg[:300])
+                await self._deliver_safely(msg[:MAX_BUBBLE], _spoken(msg), msg[:300])
         except Exception:
             log.warning("brain goal execution failed", exc_info=True)
-            self.task_store.mark_failed(parent.id, "unexpected goal execution error")
+            current = self.task_store.get_task(parent.id)
+            if current is None or current.status != "done":
+                self.task_store.mark_failed(parent.id, "unexpected goal execution error")
 
     def _answering(self) -> bool:
         pending = self.pending_question
         return pending is not None and time.time() - pending[1] <= PENDING_SECONDS
 
-    def _prompt(self, task: str) -> str:
+    def _prompt(self, task: str, *, answering: bool = False) -> str:
         now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %A")
-        answering = self._answering()
-        pending, self.pending_question = self.pending_question, None
+        pending = self.pending_question
+        answering = answering and self._answering()
+        if answering:
+            self.pending_question = None
         os_hint = (
             "\n（SIRO OS 本機控制 API，免 token："
             "視窗/開程式 POST /v1/brain/os/command "
@@ -521,9 +544,9 @@ class BrainService:
                 return runner
         return None
 
-    async def _acquire(self) -> BrainRunner:
+    async def _acquire(self, *, answering: bool = False) -> BrainRunner:
         """A free worker; an owner's answer goes back to the session that asked."""
-        preferred = self._asker if self._answering() else None
+        preferred = self._asker if answering and self._answering() else None
         while True:
             runner = self._free(preferred)
             if runner is not None:
@@ -547,9 +570,10 @@ class BrainService:
         task_id: str | None = None,
         resume_session_id: str = "",
         level: str | None = None,
+        answering: bool = False,
     ) -> BrainResult:
         runner = runner or self.runner
-        prompt = self._prompt(task)
+        prompt = self._prompt(task, answering=answering)
 
         def _capture_session(sid: str) -> None:
             if self.task_store is not None and task_id is not None:
@@ -578,12 +602,17 @@ class BrainService:
         resume_session_id: str = "",
         level: str | None = None,
         urgent: bool = False,
+        answering: bool = False,
     ) -> None:
         try:
-            runner = await self._acquire()
+            runner = await self._acquire(answering=answering)
             if info is not None:
                 info.update(state="running", since=time.time(), worker=runner.source)
             if self.task_store is not None and task_id is not None:
+                current = self.task_store.get_task(task_id)
+                if current is not None and current.attempts >= current.max_attempts:
+                    self.task_store.mark_failed(task_id, "max attempts exceeded")
+                    return
                 self.task_store.mark_running(task_id)
             try:
                 result = await self.run(
@@ -592,6 +621,7 @@ class BrainService:
                     task_id=task_id,
                     resume_session_id=resume_session_id,
                     level=level,
+                    answering=answering,
                 )
             finally:
                 self._release(runner)
@@ -622,11 +652,21 @@ class BrainService:
             _tell_resident(task, result)
             line = self.describe(result)
             if self.deliver is not None:
-                await self.deliver(line[0], line[1], line[2])
+                await self._deliver_safely(line[0], line[1], line[2])
         except Exception:  # a failed delivery must not take the gateway down
             log.warning("brain task failed", exc_info=True)
             if self.task_store is not None and task_id is not None:
-                self.task_store.mark_failed(task_id, "unexpected background task error")
+                current = self.task_store.get_task(task_id)
+                if current is None or current.status not in {"done", "waiting_owner"}:
+                    self.task_store.mark_failed(task_id, "unexpected background task error")
+
+    async def _deliver_safely(self, bubble: str, spoken: str, remembered: str) -> None:
+        if self.deliver is None:
+            return
+        try:
+            await self.deliver(bubble, spoken, remembered)
+        except Exception:
+            log.warning("brain delivery failed", exc_info=True)
 
     @staticmethod
     def describe(result: BrainResult) -> tuple[str, str, str]:

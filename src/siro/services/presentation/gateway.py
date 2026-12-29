@@ -3161,6 +3161,7 @@ def _run_gateway(
                 if self_notes_service is not None
                 else None
             ),
+            companion=controller._companion,
         )
         if agenda_enabled()
         else None

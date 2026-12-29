@@ -160,6 +160,7 @@ class Initiative:
         force: bool = False,
         miss: float = 0.0,
         allow_local: Callable[[], bool] | None = None,
+        before_ask: Callable[[], bool] | None = None,
     ) -> dict[str, Any] | None:
         """An agenda item when she decides to say something, else None.
 
@@ -197,6 +198,8 @@ class Initiative:
         if not force and last is not None and now - last < OWNER_SILENT:
             return None
         if source is not None and allow_local is not None and not allow_local():
+            return None
+        if before_ask is not None and not before_ask():
             return None
         # Recorded before asking: a failing model must not be retried every tick.
         state["thought_at"] = now.isoformat(timespec="seconds")

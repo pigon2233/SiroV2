@@ -14,7 +14,12 @@ import pytest
 from fastapi import FastAPI
 from starlette.types import Message, Scope
 
-from siro.services.audio.gsv_tts import GsvLocalTTS, _to_worker_arg, gsv_from_env
+from siro.services.audio.gsv_tts import (
+    GsvLocalTTS,
+    _to_worker_arg,
+    gsv_from_env,
+    is_git_lfs_pointer,
+)
 from siro.services.audio.melo_tts import FallbackTTS
 from siro.services.presentation.gateway_hub import GatewayState
 from siro.services.presentation.routes_audio import register_audio_routes
@@ -137,7 +142,7 @@ async def test_disconnect_reaps_only_the_active_gsv_worker(tmp_path: Path) -> No
             'if req["text"].startswith("壞"):',
             'if req["text"].startswith("舊"):\n'
             '        print("in-flight", file=sys.stderr, flush=True)\n'
-            "        sys.stdin.readline()\n"
+            "        import time; time.sleep(0.2)\n"
             '    if req["text"].startswith("壞"):',
         ),
     )
@@ -191,8 +196,11 @@ async def test_disconnect_reaps_only_the_active_gsv_worker(tmp_path: Path) -> No
             disconnected.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            assert worker.returncode is not None and tts._process is None
-            assert (await tts.render("新語音")).startswith(b"RIFF")
+            # Cancel drains the in-flight reply and keeps the warm worker alive.
+            assert worker is not None and worker.returncode is None and tts._process is worker
+            fresh = await tts.render("新語音")
+            assert fresh.startswith(b"RIFF")
+            assert tts._process is worker
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -241,3 +249,53 @@ def test_gsv_from_env_is_none_without_model_files(
     ):
         monkeypatch.setenv(key, str(tmp_path / "missing"))
     assert gsv_from_env(tmp_path, Path(__file__).parents[2]) is None
+
+
+def test_gsv_from_env_rejects_git_lfs_pointer_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 12\n"
+    gpt = tmp_path / "gpt.ckpt"
+    sovits = tmp_path / "sovits.pth"
+    ref = tmp_path / "ref.wav"
+    gpt.write_text(pointer, encoding="utf-8")
+    sovits.write_text(pointer, encoding="utf-8")
+    ref.write_bytes(b"RIFF")
+    python = tmp_path / "python"
+    python.write_text("x", encoding="utf-8")
+    root = tmp_path / "GPT-SoVITS"
+    root.mkdir()
+    monkeypatch.setenv("SIRO_GSV_PYTHON", str(python))
+    monkeypatch.setenv("SIRO_GSV_ROOT", str(root))
+    monkeypatch.setenv("SIRO_GSV_GPT_WEIGHTS", str(gpt))
+    monkeypatch.setenv("SIRO_GSV_SOVITS_WEIGHTS", str(sovits))
+    monkeypatch.setenv("SIRO_GSV_REF_AUDIO", str(ref))
+    assert is_git_lfs_pointer(gpt)
+    assert gsv_from_env(tmp_path, Path(__file__).parents[2]) is None
+    with pytest.raises(FileNotFoundError, match="Git LFS pointer"):
+        GsvLocalTTS(python, Path(__file__), root, gpt, sovits, ref)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_render_keeps_worker_and_does_not_leak_audio(tmp_path: Path) -> None:
+    delayed = FAKE_WORKER.replace(
+        'if req["text"].startswith("壞"):',
+        'if req["text"].startswith("慢"):\n'
+        '        print("slow-start", file=sys.stderr, flush=True)\n'
+        "        import time; time.sleep(0.25)\n"
+        '    if req["text"].startswith("壞"):',
+    )
+    tts = make_tts(tmp_path, delayed)
+    first = asyncio.create_task(tts.render("慢吞吞"))
+    async with asyncio.timeout(5):
+        while "slow-start" not in tts._stderr_tail:
+            await asyncio.sleep(0.005)
+    worker = tts._process
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert worker is not None and worker.returncode is None
+    second = await tts.render("下一句")
+    assert second.startswith(b"RIFF")
+    assert tts._process is worker
+    await tts.close()

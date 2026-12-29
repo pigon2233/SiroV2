@@ -207,7 +207,9 @@ def test_companion_view_is_loopback_only_and_reads_telemetry_tail(
 ) -> None:
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs/telemetry.jsonl").write_text(
-        json.dumps({"spoken_at": "2026-12-15T10:00:00", "trigger_source": "x", "outcome": "replied"})
+        json.dumps(
+            {"spoken_at": "2026-12-15T10:00:00", "trigger_source": "x", "outcome": "replied"}
+        )
         + "\n",
         encoding="utf-8",
     )
