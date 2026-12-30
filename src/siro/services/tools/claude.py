@@ -9,12 +9,17 @@ saved runs, the catalog and the UI keep working.
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from siro.adapters.models.claude_cli import ClaudeRateLimited, interpret_cli_result
+from siro.adapters.models.router import (
+    current_shared_claude_budget,
+    shared_claude_budget_from_env,
+)
 from siro.host import resolve_claude_binary
 from siro.ports.models import ToolDefinition
 from siro.services.tools.execution import (
@@ -85,6 +90,13 @@ async def ask_claude(
     binary = binary or claude_binary()
     if binary is None:
         raise ClaudeUnavailable("claude CLI not found")
+    budget = current_shared_claude_budget()
+    if budget is None and os.environ.get("SIRO_DATA_DIR"):
+        budget = shared_claude_budget_from_env()
+    if budget is not None:
+        reserved = await budget.try_reserve()
+        if not reserved.allowed:
+            raise ClaudeUnavailable(f"claude unavailable: {reserved.reason}")
     environment = restricted_environment(("SIRO_CLAUDE_BIN", "CLAUDE_CONFIG_DIR"))
     with tempfile.TemporaryDirectory(prefix="siro-claude-") as scratch:
         argv = (
@@ -109,14 +121,15 @@ async def ask_claude(
             timeout=TIMEOUT_SECONDS,
             context=context,
         )
-    answer = ""
-    if result.get("returncode") == 0:
-        try:
-            parsed = json.loads(str(result.get("stdout", "")))
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, dict) and not parsed.get("is_error"):
-            answer = str(parsed.get("result") or "").strip()
+    try:
+        answer = interpret_cli_result(result)
+    except ClaudeRateLimited as error:
+        if budget is not None:
+            until = error.retry_at or (datetime.now(UTC) + timedelta(seconds=900))
+            await budget.note_rate_limit(until)
+        raise ClaudeUnavailable("claude did not return an answer") from error
+    except Exception as error:
+        raise ClaudeUnavailable("claude did not return an answer") from error
     if not answer:
         raise ClaudeUnavailable("claude did not return an answer")
     return {"answer": answer[:MAX_ANSWER], "truncated": len(answer) > MAX_ANSWER, "model": model}

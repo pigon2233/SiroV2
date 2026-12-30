@@ -310,6 +310,66 @@ class ClaudeBudget:
         os.replace(temporary, self._path)
 
 
+_SHARED_BUDGETS: dict[Path, ClaudeBudget] = {}
+
+
+def reset_shared_claude_budgets() -> None:
+    """Drop process-wide budget objects. Tests use this between cases."""
+    _SHARED_BUDGETS.clear()
+
+
+def shared_claude_budget(
+    path: Path,
+    *,
+    limit: int = DEFAULT_BUDGET,
+    daily_limit: int | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> ClaudeBudget:
+    """Return the process-wide budget for `path`, creating it on first use."""
+    resolved = path.expanduser().resolve()
+    existing = _SHARED_BUDGETS.get(resolved)
+    if existing is not None:
+        return existing
+    budget = ClaudeBudget(resolved, limit=limit, daily_limit=daily_limit, clock=clock)
+    _SHARED_BUDGETS[resolved] = budget
+    return budget
+
+
+def shared_claude_budget_from_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    data_dir: Path | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> ClaudeBudget:
+    values = os.environ if env is None else env
+    root = data_dir or Path(values.get("SIRO_DATA_DIR", ".siro-data"))
+    limit = DEFAULT_BUDGET
+    raw_limit = values.get("SIRO_CLAUDE_BUDGET_CALLS")
+    if raw_limit:
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            limit = DEFAULT_BUDGET
+    daily_limit: int | None = None
+    raw_daily = values.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS")
+    if raw_daily:
+        try:
+            daily_limit = int(raw_daily)
+        except ValueError:
+            daily_limit = None
+    return shared_claude_budget(
+        root / "claude-budget.json", limit=limit, daily_limit=daily_limit, clock=clock
+    )
+
+
+def current_shared_claude_budget() -> ClaudeBudget | None:
+    if len(_SHARED_BUDGETS) == 1:
+        return next(iter(_SHARED_BUDGETS.values()))
+    if not _SHARED_BUDGETS:
+        return None
+    return next(iter(_SHARED_BUDGETS.values()))
+
+
 def _provider_phrase(label: str) -> str:
     if label.startswith("ollama:"):
         return "本機模型"
@@ -471,9 +531,9 @@ class ModelRouter:
             except PermissionError:
                 raise
             except ClaudeRateLimited as error:
+                await self._remember_rate_limit(error)
                 if emitted or index == len(chain) - 1:
                     raise
-                await self._remember_rate_limit(error)
                 skip_reason = "rate_limit"
                 last_error = error
             except Exception as error:
@@ -513,20 +573,15 @@ class ModelRouter:
             if groq is not None:
                 return [groq], "", False
             if claude is not None:
-                return [claude], "", False
+                reserved_chain, skip, reserved = await self._reserve_claude(claude)
+                return reserved_chain, skip, reserved
             return [], "", False
         chain: list[RouteProvider] = []
         skip = ""
         reserved = False
-        if claude is not None and self._budget is not None:
-            view = await self._budget.try_reserve()
-            if view.allowed:
-                chain.append(claude)
-                reserved = True
-            else:
-                skip = view.reason
-        elif claude is not None:
-            chain.append(claude)
+        if claude is not None:
+            reserved_chain, skip, reserved = await self._reserve_claude(claude)
+            chain.extend(reserved_chain)
         if gemini is not None:
             chain.append(gemini)
         if groq is not None:
@@ -534,6 +589,14 @@ class ModelRouter:
         if local is not None:
             chain.append(local)
         return chain, skip, reserved
+
+    async def _reserve_claude(self, claude: RouteProvider) -> tuple[list[RouteProvider], str, bool]:
+        if self._budget is None:
+            return [claude], "", False
+        view = await self._budget.try_reserve()
+        if view.allowed:
+            return [claude], "", True
+        return [], view.reason, False
 
     async def _remember_rate_limit(self, error: ClaudeRateLimited) -> None:
         if self._budget is None:
@@ -792,7 +855,7 @@ def choose_conversation_model(
     )
     budget = None
     if any(item.kind == "claude" for item in providers):
-        budget = ClaudeBudget(
+        budget = shared_claude_budget(
             data_dir / "claude-budget.json", limit=limit, daily_limit=daily_limit, clock=clock
         )
     router = ModelRouter(

@@ -239,6 +239,7 @@ class IntegratedCompanion:
         self._run_ids: dict[str, str] = {}
         self._initializing = asyncio.Lock()
         self._active_sessions: set[str] = set()
+        self._session_turns: dict[str, asyncio.Lock] = {}
         self._affect = AffectSystem()
         self._expression = ExpressionPolicy()
         self._companion = companion or shared_runtime()
@@ -906,12 +907,24 @@ class IntegratedCompanion:
             payload=UserTextPayload(text=text, language="zh-Hant"),
         )
 
+    def _session_turn(self, session_id: str) -> asyncio.Lock:
+        lock = self._session_turns.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_turns[session_id] = lock
+        return lock
+
     async def respond(self, session_id: str, text: str, input_mode: str = "text") -> None:
         self._last_session = session_id
         if self.on_owner_text is not None:
             with contextlib.suppress(Exception):
                 await self.on_owner_text(text)
         await self._ensure_core()
+        assert self._core is not None
+        async with self._session_turn(session_id):
+            await self._respond_locked(session_id, text, input_mode)
+
+    async def _respond_locked(self, session_id: str, text: str, input_mode: str = "text") -> None:
         assert self._core is not None
         # Hands-free: only lines meant for her are answered; "verified" lines may be learned from.
         verified_speech = False
@@ -1001,9 +1014,49 @@ class IntegratedCompanion:
                 self._background.add(task)
                 task.add_done_callback(self._background.discard)
 
-        async with self._presentation_lock:
-            self._active_sessions.add(session_id)
-            await emit({"type": "assistant_started", "session_id": session_id})
+        foreground_held = False
+        try:
+            async with self._presentation_lock:
+                self._active_sessions.add(session_id)
+                foreground_held = True
+                await emit({"type": "assistant_started", "session_id": session_id})
+            await self._respond_started(
+                session_id,
+                text,
+                input_mode,
+                verified_speech=verified_speech,
+                direct_command=direct_command,
+                plan_goal=plan_goal,
+                privacy=privacy,
+                recent_messages=recent_messages,
+                runtime_status=runtime_status,
+                followup_line=followup_line,
+                stream_id=stream_id,
+                emit=emit,
+                schedule_reminder=schedule_reminder,
+            )
+        finally:
+            if foreground_held:
+                self._active_sessions.discard(session_id)
+
+    async def _respond_started(
+        self,
+        session_id: str,
+        text: str,
+        input_mode: str,
+        *,
+        verified_speech: bool,
+        direct_command: tuple[str, str] | None,
+        plan_goal: str | None,
+        privacy: Privacy,
+        recent_messages: tuple[ModelMessage, ...] | None,
+        runtime_status: dict[str, object] | None,
+        followup_line: str | None,
+        stream_id: str,
+        emit: Callable[..., Awaitable[None]],
+        schedule_reminder: Callable[[], None],
+    ) -> None:
+        assert self._core is not None
         if direct_command is not None:
             emotion, reply = direct_command
             if plan_goal is not None:
@@ -1504,6 +1557,10 @@ class IntegratedCompanion:
     async def continue_after_tool(self, proposal: ToolProposal) -> None:
         """Resume the model with a trusted tool observation until it answers or asks again."""
         await self._ensure_core()
+        async with self._session_turn(proposal.session_id):
+            await self._continue_after_tool_locked(proposal)
+
+    async def _continue_after_tool_locked(self, proposal: ToolProposal) -> None:
         assert self._core is not None
         assert self._agent_runs is not None
         session_id = proposal.session_id
@@ -1875,7 +1932,7 @@ class IntegratedCompanion:
                     },
                     urgent=True,
                 )
-                await self.continue_after_tool(result)
+                await self._continue_after_tool_locked(result)
 
     async def _finish_candidate(
         self,
@@ -1888,64 +1945,67 @@ class IntegratedCompanion:
         prosody: dict[str, float] | None = None,
         rejected_tool_calls: tuple[ToolCall, ...] = (),
     ) -> None:
-        if run_id in self._terminated:
-            return
+        already_terminated = run_id in self._terminated
         self._terminated.add(run_id)
-        stream_id = self._event_streams.pop(run_id, run_id)
-        if self._tool_orchestrator is not None and state is not TurnState.COMPLETED:
-            try:
-                await self._tool_orchestrator.cancel_run(run_id)
-            except ExecutionCleanupError:
-                state, error = TurnState.FAILED, "ExecutionCleanupError"
-        proposals = self._run_proposals.pop(run_id, [])
-        if self._tool_orchestrator is not None:
-            for proposal_id in proposals:
-                await self._tool_orchestrator.discard_unstarted(proposal_id)
-        self._batches.pop(run_id, None)
-        self._batch_results.pop(run_id, None)
-        self._seen_calls.pop(run_id, None)
-        self._run_privacy.pop(run_id, None)
-        history = self._message_histories.pop(run_id, None)
-        assert self._agent_runs is not None
-        if history is not None:
-            # Invalid duplicate/excess batches are never accepted as canonical journal calls.
-            if error == "duplicate_or_excess_tool_calls" and history and history[-1].tool_calls:
-                history.pop()
-            await self._agent_runs.checkpoint(run_id, history)
-        await self._agent_runs.finish_journal(run_id)
-        self._agent_steps.pop(session_id, None)
-        if self._run_ids.get(session_id) == run_id:
-            self._run_ids.pop(session_id, None)
-        assert self._agent_runs is not None
-        await self._agent_runs.append(
-            run_id,
-            "final",
-            {
-                "text": text,
-                "state": state.value,
-                **(
-                    {"rejected_tool_calls": [asdict(call) for call in rejected_tool_calls]}
-                    if rejected_tool_calls
-                    else {}
-                ),
-            },
-            state={
-                TurnState.COMPLETED: AgentRunState.COMPLETED,
-                TurnState.CANCELLED: AgentRunState.CANCELLED,
-                TurnState.FAILED: AgentRunState.FAILED,
-            }[state],
-            error=error,
-        )
-        await self._broadcast_stream(
-            stream_id,
-            {
-                "type": "assistant_terminal",
-                "session_id": session_id,
-                "state": state,
-                "error": error,
-                **({"prosody": prosody} if prosody is not None else {}),
-            },
-        )
+        try:
+            if already_terminated:
+                return
+            stream_id = self._event_streams.pop(run_id, run_id)
+            if self._tool_orchestrator is not None and state is not TurnState.COMPLETED:
+                try:
+                    await self._tool_orchestrator.cancel_run(run_id)
+                except ExecutionCleanupError:
+                    state, error = TurnState.FAILED, "ExecutionCleanupError"
+            proposals = self._run_proposals.pop(run_id, [])
+            if self._tool_orchestrator is not None:
+                for proposal_id in proposals:
+                    await self._tool_orchestrator.discard_unstarted(proposal_id)
+            self._batches.pop(run_id, None)
+            self._batch_results.pop(run_id, None)
+            self._seen_calls.pop(run_id, None)
+            self._run_privacy.pop(run_id, None)
+            history = self._message_histories.pop(run_id, None)
+            assert self._agent_runs is not None
+            if history is not None:
+                # Invalid duplicate/excess batches are never accepted as canonical journal calls.
+                if error == "duplicate_or_excess_tool_calls" and history and history[-1].tool_calls:
+                    history.pop()
+                await self._agent_runs.checkpoint(run_id, history)
+            await self._agent_runs.finish_journal(run_id)
+            self._agent_steps.pop(session_id, None)
+            assert self._agent_runs is not None
+            await self._agent_runs.append(
+                run_id,
+                "final",
+                {
+                    "text": text,
+                    "state": state.value,
+                    **(
+                        {"rejected_tool_calls": [asdict(call) for call in rejected_tool_calls]}
+                        if rejected_tool_calls
+                        else {}
+                    ),
+                },
+                state={
+                    TurnState.COMPLETED: AgentRunState.COMPLETED,
+                    TurnState.CANCELLED: AgentRunState.CANCELLED,
+                    TurnState.FAILED: AgentRunState.FAILED,
+                }[state],
+                error=error,
+            )
+            await self._broadcast_stream(
+                stream_id,
+                {
+                    "type": "assistant_terminal",
+                    "session_id": session_id,
+                    "state": state,
+                    "error": error,
+                    **({"prosody": prosody} if prosody is not None else {}),
+                },
+            )
+        finally:
+            if self._run_ids.get(session_id) == run_id:
+                self._run_ids.pop(session_id, None)
 
     async def cancel(self, _turn_id: str, reason: str, *, session_id: str | None = None) -> None:
         conversation = self._conversation

@@ -252,7 +252,8 @@ class GestureController:
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
         with self._lock:
-            self._thread = None
+            if thread is None or not thread.is_alive():
+                self._thread = None
             return self._locked_status()
 
     def _locked_status(self) -> GestureStatus:

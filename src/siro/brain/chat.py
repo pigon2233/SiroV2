@@ -17,7 +17,7 @@ import os
 import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -188,6 +188,13 @@ class ClaudeChatModel:
             async for chunk in self._inner.stream(request, cancellation):
                 yield chunk
             return
+        budget = self._runner._budget()
+        reserved = await budget.try_reserve()
+        if not reserved.allowed:
+            self._record({"fallback": reserved.reason})
+            async for chunk in self._inner.stream(request, cancellation):
+                yield chunk
+            return
         emitted = False
         failure = ""
         standby = self._take_standby() if self._warm else None
@@ -205,6 +212,8 @@ class ClaudeChatModel:
                 break  # a dead standby (or one that failed silently) falls to a cold spawn
         if not failure:
             return
+        if failure == "usage_limit":
+            await budget.note_rate_limit(datetime.now(UTC) + timedelta(seconds=900))
         if emitted:  # part of the reply is already out; end it rather than say it twice
             yield ModelChunk("finished")
             return

@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import secrets
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -60,6 +60,7 @@ from siro.persistence.affect import SQLiteAffectRepository
 from siro.persistence.consolidation import SQLiteConsolidationRepository
 from siro.persistence.profile import SQLiteProfileSource
 from siro.ports.models import ToolCall
+from siro.presence.gestures import GestureTrigger
 from siro.self_versions.http import router_from_env as self_versions_router_from_env
 from siro.services.activity.monitor import ActivityMonitor
 from siro.services.agent.addressee import claude_classifier as addressee_classifier
@@ -378,6 +379,66 @@ def vrm_renderer_from_env(environ: Mapping[str, str]) -> tuple[Path | None, Path
     return dist, verified_vrm_model(Path(manifest_text).resolve())
 
 
+def schedule_gesture_broadcast(
+    loop: asyncio.AbstractEventLoop | None,
+    hub: GatewayHub,
+    trigger: GestureTrigger,
+) -> None:
+    """Post a gesture event onto the gateway loop from the camera thread."""
+    if loop is None or not loop.is_running():
+        return
+
+    def _broadcast() -> None:
+        task = asyncio.create_task(
+            hub.broadcast(
+                {
+                    "type": "gesture_action",
+                    "gesture": trigger.gesture,
+                    "action": trigger.action,
+                    "label": trigger.label,
+                },
+                urgent=True,
+            )
+        )
+        task.add_done_callback(lambda _done: None)
+
+    loop.call_soon_threadsafe(_broadcast)
+
+
+class Esp32ReactionGate:
+    """Accept an ESP32 payload quickly and run reactions without duplicate resends."""
+
+    def __init__(self, *, duplicate_window_seconds: float = 2.0) -> None:
+        self._window = duplicate_window_seconds
+        self._seen: dict[bytes, float] = {}
+        self.tasks: set[asyncio.Task[None]] = set()
+
+    def is_duplicate(self, payload: bytes, now: datetime) -> bool:
+        stamp = now.timestamp()
+        previous = self._seen.get(payload)
+        if previous is not None and stamp - previous < self._window:
+            return True
+        self._seen[payload] = stamp
+        for key, seen_at in tuple(self._seen.items()):
+            if stamp - seen_at >= self._window:
+                self._seen.pop(key, None)
+        return False
+
+    def schedule(self, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        task = asyncio.create_task(work)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    async def close(self) -> None:
+        pending = [task for task in tuple(self.tasks) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self.tasks.clear()
+
+
 def create_app(
     *,
     allowed_origins: set[str] | None = None,
@@ -539,15 +600,15 @@ def create_app(
                             await on_shutdown()
                     finally:
                         try:
+                            for warmup in (speech_warmup, tts_warmup):
+                                if warmup is not None:
+                                    warmup.cancel()
+                                    await asyncio.gather(warmup, return_exceptions=True)
                             close_tts = getattr(text_to_speech, "close", None)
                             if callable(close_tts):  # Qwen worker, or Melo + its fallback
                                 await close_tts()
                         finally:
                             try:
-                                for warmup in (speech_warmup, tts_warmup):
-                                    if warmup is not None:
-                                        warmup.cancel()
-                                        await asyncio.gather(warmup, return_exceptions=True)
                                 for recognizer_owner in (speech_to_text, fallback_speech_to_text):
                                     close = getattr(recognizer_owner, "close", None)
                                     if callable(close):
@@ -2009,6 +2070,9 @@ def _run_gateway(
             "--disallowedTools",
             ",".join(brain_runner.DENIED_TOOLS),
         )
+    from siro.adapters.models.router import shared_claude_budget_from_env
+
+    shared_claude_budget_from_env(os.environ, data_dir=data_dir)
     choice = choose_conversation_model(
         os.environ,
         data_dir=data_dir,
@@ -2235,6 +2299,9 @@ def _run_gateway(
     shared_store = SQLiteStore(data_dir / "siro.db")
     asyncio.run(shared_store.initialize(), loop_factory=loop_factory)
     recap_tasks: list[asyncio.Task[None]] = []
+    sensor_tick_task: list[asyncio.Task[None]] = []
+    reaction_gate: Esp32ReactionGate | None = None
+    gesture_loop: asyncio.AbstractEventLoop | None = None
     esp32_relay_token = os.environ.get("SIRO_ESP32_RELAY_TOKEN") or None
     reactions_setting = os.environ.get("SIRO_SENSOR_REACTIONS_ENABLED", "1")
     if reactions_setting not in {"0", "1"}:
@@ -2280,7 +2347,6 @@ def _run_gateway(
             if os.environ.get("SIRO_DAILY_RECAP_ESP32", "1") != "0"
             else None
         )
-        sensor_tick_task: list[asyncio.Task[None]] = []
 
         async def sensor_ticks() -> None:
             assert sensor_reactions is not None
@@ -2290,21 +2356,30 @@ def _run_gateway(
                     with suppress(Exception):
                         await apply_sensor_effect(effect)
 
-        async def project_and_recap(payload: bytes, *, now: datetime) -> None:
-            await projector.handle(payload, now=now)
-            event, lux = parse_http_sensor_event(payload, device_id=device_id)
+        async def run_sensor_reactions(event: str, lux: float | None, now: datetime) -> None:
             if bedtime is not None and bedtime.observe(event, lux, now):
 
                 async def recap() -> None:
                     await controller.daily_recap()
 
                 recap_tasks.append(asyncio.create_task(recap()))
-            if sensor_reactions is not None:
-                if not sensor_tick_task:
-                    sensor_tick_task.append(asyncio.create_task(sensor_ticks()))
-                for effect in sensor_reactions.handle(event, lux, now):
-                    with suppress(Exception):
-                        await apply_sensor_effect(effect)
+            if sensor_reactions is None:
+                return
+            if not sensor_tick_task:
+                sensor_tick_task.append(asyncio.create_task(sensor_ticks()))
+            for effect in sensor_reactions.handle(event, lux, now):
+                with suppress(Exception):
+                    await apply_sensor_effect(effect)
+
+        reaction_gate = Esp32ReactionGate()
+
+        async def project_and_recap(payload: bytes, *, now: datetime) -> None:
+            await projector.handle(payload, now=now)
+            event, lux = parse_http_sensor_event(payload, device_id=device_id)
+            gate = reaction_gate
+            if gate is None or gate.is_duplicate(payload, now):
+                return
+            gate.schedule(run_sensor_reactions(event, lux, now))
 
         on_esp32_http_event = project_and_recap
 
@@ -2775,7 +2850,7 @@ def _run_gateway(
     if assist_enabled and claude_binary_path is not None and claude_binary_path.is_file():
         from siro.adapters.models.claude_cli import ClaudeCliModel
         from siro.adapters.models.pups_assist import PupsAssist
-        from siro.adapters.models.router import DEFAULT_BUDGET, ClaudeBudget
+        from siro.adapters.models.router import DEFAULT_BUDGET, shared_claude_budget
         from siro.services.agent.context import ContextBudgetExceeded
 
         daily = os.environ.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS")
@@ -2787,7 +2862,7 @@ def _run_gateway(
                 environment=claude_child_env,
                 timeout=float(os.environ.get("SIRO_CLAUDE_TIMEOUT_SECONDS", "50")),
             ),
-            ClaudeBudget(
+            shared_claude_budget(
                 data_dir / "claude-budget.json",
                 limit=int(os.environ.get("SIRO_CLAUDE_BUDGET_CALLS", str(DEFAULT_BUDGET))),
                 daily_limit=int(daily) if daily else None,
@@ -3059,7 +3134,7 @@ def _run_gateway(
                     routine_facts["home"] = judge_home(view, last_chat=chat, now=now)[0]
                     await controller.react_to_sensor(routine_facts)
 
-    from siro.presence import GestureController, GestureTrigger, PresenceMonitor
+    from siro.presence import GestureController, PresenceMonitor
 
     presence_monitor = PresenceMonitor.from_env()
     gesture_controller = GestureController()
@@ -3068,24 +3143,7 @@ def _run_gateway(
         brain.gestures = gesture_controller
 
     def _on_gesture_trigger(trigger: GestureTrigger) -> None:
-        try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                loop.call_soon_threadsafe(
-                    lambda: asyncio.create_task(
-                        hub.broadcast(
-                            {
-                                "type": "gesture_action",
-                                "gesture": trigger.gesture,
-                                "action": trigger.action,
-                                "label": trigger.label,
-                            },
-                            urgent=True,
-                        )
-                    )
-                )
-        except RuntimeError:
-            pass
+        schedule_gesture_broadcast(gesture_loop, hub, trigger)
 
     gesture_controller.set_on_trigger(_on_gesture_trigger)
 
@@ -3197,7 +3255,8 @@ def _run_gateway(
             logging.getLogger(__name__).warning("Pups prefill failed: %s", type(exc).__name__)
 
     async def start_controller() -> None:
-        nonlocal warm_task
+        nonlocal warm_task, gesture_loop
+        gesture_loop = asyncio.get_running_loop()
         await controller.startup()
         if esp32_mqtt is not None:
             esp32_mqtt.start()
@@ -3247,8 +3306,18 @@ def _run_gateway(
         gesture_controller.stop()
         if esp32_mqtt is not None:
             await esp32_mqtt.close()
-        for task in recap_tasks:
+        pending = [
+            *recap_tasks,
+            *sensor_tick_task,
+        ]
+        for task in pending:
             task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        recap_tasks.clear()
+        sensor_tick_task.clear()
+        if reaction_gate is not None:
+            await reaction_gate.close()
         for observer in context_observers:
             await observer.close()
         if brain is not None:

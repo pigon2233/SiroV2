@@ -10,7 +10,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -161,17 +161,29 @@ class BrainService:
     def handlers(self) -> dict[str, Callable[[dict[str, object]], Awaitable[object]]]:
         return {TOOL: self.task_tool}
 
-    def _notify_owner(self, message: str) -> bool:
+    async def _notify_owner(self, message: str) -> bool:
         if self._notify_fn is not None:
-            return self._notify_fn(message)
-        return notify_owner_telegram(message, env_file=Path("/home/siro/siro/config/.env.local"))
+            notify = self._notify_fn
+            return await asyncio.to_thread(notify, message)
+        return await asyncio.to_thread(
+            notify_owner_telegram,
+            message,
+            env_file=Path("/home/siro/siro/config/.env.local"),
+        )
+
+    async def _store_call(self, method: str, /, *args: object, **kwargs: object) -> object:
+        if self.task_store is None:
+            return None
+        return await asyncio.to_thread(getattr(self.task_store, method), *args, **kwargs)
 
     def in_quota_cooldown(self) -> bool:
         """True when all workers are unavailable because Claude quota cooldown is active."""
         if any(runner.available() for runner in self.runners):
             return False
         now = time.time()
-        return any(runner.cooldown_until > now for runner in self.runners)
+        if any(runner.cooldown_until > now for runner in self.runners):
+            return True
+        return any(not runner._budget().peek().allowed for runner in self.runners)
 
     async def task_tool(self, arguments: dict[str, object]) -> dict[str, object]:
         task = arguments.get("task")
@@ -192,7 +204,7 @@ class BrainService:
                     cleaned, level=level, urgent=urgent, status="queued"
                 )
                 if urgent or level == "opus":
-                    self._notify_owner(
+                    await self._notify_owner(
                         "[SIRO 額度排隊通知] Claude 額度暫時用完，"
                         "重要任務已排隊並將於恢復後自動執行：\n"
                         f"（{level}）{cleaned[:240]}"
@@ -310,6 +322,33 @@ class BrainService:
             started.append(rec)
         return started
 
+    async def drain_queued_tasks_async(self) -> list[TaskRecord]:
+        store = self.task_store
+        if store is None or not any(runner.available() for runner in self.runners):
+            return []
+        queued = await asyncio.to_thread(lambda: store.list_queued_runnable(limit=MAX_QUEUE))
+        started: list[TaskRecord] = []
+        for rec in queued:
+            if len(self._tasks) >= MAX_QUEUE:
+                break
+            if rec.id in self._active_task_ids:
+                continue
+            if rec.attempts >= rec.max_attempts:
+                await asyncio.to_thread(store.mark_failed, rec.id, "max attempts exceeded")
+                continue
+            self.start(
+                rec.goal,
+                task_id=rec.id,
+                parent_id=rec.parent_id,
+                kind=rec.kind,
+                level=rec.level,
+                urgent=rec.urgent,
+                resume_session_id=rec.session_id,
+                answering=False,
+            )
+            started.append(rec)
+        return started
+
     def start_background(self) -> list[TaskRecord]:
         """Recover interrupted tasks from tasks.db and start the 1-minute cron scheduler loop."""
         recovered = self.recover_unfinished_tasks()
@@ -327,6 +366,11 @@ class BrainService:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._scheduler_task
             self._scheduler_task = None
+        pending = [task for task in tuple(self._tasks) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def recover_unfinished_tasks(self) -> list[TaskRecord]:
         """On startup, re-enqueue interrupted `running` & `queued` tasks using saved session_id."""
@@ -374,29 +418,82 @@ class BrainService:
             dispatched.append(rec)
         return dispatched
 
-    async def _scheduler_loop(self) -> None:
+    async def tick_schedules_async(self, now: datetime | None = None) -> list[TaskRecord]:
+        if self.task_store is None:
+            return []
+        current_dt = now or datetime.now().astimezone()
+        minute_key = current_dt.strftime("%Y-%m-%d %H:%M")
+        due = await asyncio.to_thread(self.task_store.due_schedules, current_dt)
+        dispatched: list[TaskRecord] = []
+        for sched in due:
+            rec = await asyncio.to_thread(
+                self.task_store.create_task,
+                f"[排程:{sched.name}] {sched.goal}",
+                kind="scheduled",
+                level=sched.level,
+            )
+            await asyncio.to_thread(
+                self.task_store.mark_schedule_dispatched, sched.id, minute_key, rec.id
+            )
+            self.start(
+                rec.goal,
+                task_id=rec.id,
+                kind="scheduled",
+                level=sched.level,
+                answering=False,
+            )
+            dispatched.append(rec)
+        return dispatched
+
+    def _scheduler_now(self) -> datetime:
+        clock = getattr(self, "_scheduler_clock", None)
+        if callable(clock):
+            moment = clock()
+            if isinstance(moment, datetime):
+                return moment
+        return datetime.now().astimezone()
+
+    async def run_scheduler_tick(self, now: datetime | None = None) -> None:
+        current = now or self._scheduler_now()
+        minute_key = current.strftime("%Y-%m-%d %H:%M")
+        last = getattr(self, "_last_scheduler_minute", "")
+        if last:
+            cursor = datetime.strptime(last, "%Y-%m-%d %H:%M").replace(tzinfo=current.tzinfo)
+            while cursor < current.replace(second=0, microsecond=0):
+                cursor += timedelta(minutes=1)
+                await self._run_scheduler_minute(cursor)
+        elif minute_key != last:
+            await self._run_scheduler_minute(current)
+        self._last_scheduler_minute = current.strftime("%Y-%m-%d %H:%M")
+
+    async def _run_scheduler_minute(self, now: datetime) -> None:
+        await self.drain_queued_tasks_async()
+        await self.tick_schedules_async(now)
+        today = now.strftime("%Y-%m-%d")
         report_time = os.environ.get("SIRO_GOAL_REPORT_TIME", "21:00").strip()
+        if (
+            self.task_store is not None
+            and self.deliver is not None
+            and self._last_report_date != today
+            and now.strftime("%H:%M") == report_time
+        ):
+            report = await asyncio.to_thread(self.task_store.build_daily_progress_report)
+            if report:
+                self._last_report_date = today
+                await self.deliver(report[:MAX_BUBBLE], _spoken(report), report[:300])
+
+    async def _scheduler_loop(self) -> None:
         while True:
             try:
-                now = datetime.now().astimezone()
-                self.drain_queued_tasks()
-                self.tick_schedules(now)
-                today = now.strftime("%Y-%m-%d")
-                if (
-                    self.task_store is not None
-                    and self.deliver is not None
-                    and self._last_report_date != today
-                    and now.strftime("%H:%M") == report_time
-                ):
-                    report = self.task_store.build_daily_progress_report()
-                    if report:
-                        self._last_report_date = today
-                        await self.deliver(report[:MAX_BUBBLE], _spoken(report), report[:300])
+                await self.run_scheduler_tick()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.warning("brain scheduler tick failed", exc_info=True)
-            await asyncio.sleep(60.0)
+            now = self._scheduler_now()
+            nxt = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+            delay = max(0.05, (nxt - now).total_seconds())
+            await asyncio.sleep(delay)
 
     def submit_goal(self, goal: str, *, level: str = "sonnet") -> TaskRecord:
         """Create a big-goal parent task and start background decomposition + subtask execution."""
@@ -640,7 +737,7 @@ class BrainService:
                 elif result.kind == "limit":
                     self.task_store.requeue_task(task_id, note=result.detail or "rate limit")
                     if urgent or level == "opus":
-                        self._notify_owner(
+                        await self._notify_owner(
                             "[SIRO 額度上限通知] 重要任務已重新排隊，"
                             f"額度恢復後將自動繼續：\n{task[:240]}"
                         )
