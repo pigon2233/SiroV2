@@ -124,6 +124,7 @@ _ALLOWED_ENV_KEYS = frozenset(
         "SIRO_GSV_REF_TEXT",
         "SIRO_GSV_VERSION",
         "SIRO_GSV_DEVICE",
+        "SIRO_GSV_RAM_TRIM",
         "SIRO_REMOTE_PASSWORD",
         "SIRO_REMOTE_ORIGINS",
         "SIRO_TELEGRAM_BOT_TOKEN",

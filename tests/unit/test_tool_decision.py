@@ -276,3 +276,38 @@ async def test_ollama_loaded_reads_ps_only(
     loaded = td.ollama_loaded("gemma4:e4b", {"OLLAMA_HOST": "127.0.0.1:11434"})
     assert await loaded() is expected
     assert paths == ["/api/ps"]
+
+
+@pytest.mark.asyncio
+async def test_tool_decision_honors_host_cpu_gpu_layers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "done": True,
+                "done_reason": "stop",
+                "message": {"role": "assistant", "content": '{"tool":"none"}'},
+            },
+        )
+
+    original = httpx.AsyncClient
+
+    def client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        return original(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(td.httpx, "AsyncClient", client)
+    chat = td.ollama_json_chat(
+        "qwen-tool:latest",
+        {
+            "SIRO_OLLAMA_MODEL": "gemma4:e4b",
+            "SIRO_OLLAMA_GPU_LAYERS": "0",
+            "OLLAMA_HOST": "127.0.0.1:11434",
+        },
+    )
+    await chat("system", "user", {"type": "object"}, 8)
+    assert captured[0]["options"]["num_gpu"] == 0

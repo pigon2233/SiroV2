@@ -10,19 +10,47 @@ Protocol (one JSON object per line, matching melo_tts_worker.py):
 
 Sets ``CUDAGraph=0`` before loading GPT-SoVITS to avoid Windows static CUDA graph stalls,
 and translates WSL ``/mnt/<drive>/...`` paths when executed via Windows Python.
+
+``SIRO_GSV_RAM_TRIM=1`` is opt-in: the parent should set ``MALLOC_ARENA_MAX`` before
+spawn, and this worker calls glibc ``malloc_trim(0)`` after load and after each
+synthesis. The trim is a no-op on Windows or non-glibc libcs. The worker stays
+loaded; this flag does not unload GPT-SoVITS on idle.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import io
 import json
 import os
 import re
 import sys
+from collections.abc import Mapping
 
 _WSL_MNT = re.compile(r"^/mnt/([a-zA-Z])/(.*)$")
+_RAM_TRIM_TRUE = {"1", "true", "yes", "on"}
+
+
+def ram_trim_enabled(env: Mapping[str, str] | None = None) -> bool:
+    values = os.environ if env is None else env
+    return values.get("SIRO_GSV_RAM_TRIM", "").strip().lower() in _RAM_TRIM_TRUE
+
+
+def malloc_trim() -> bool:
+    """Return unused glibc heap pages; False when disabled or unavailable."""
+    if not ram_trim_enabled() or os.name == "nt":
+        return False
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        trim = libc.malloc_trim
+    except (AttributeError, OSError):
+        return False
+    trim.argtypes = [ctypes.c_size_t]
+    trim.restype = ctypes.c_int
+    trim(0)
+    return True
 
 
 def _normalize_path(value: str) -> str:
@@ -88,6 +116,7 @@ def main() -> int:
     cfg.t2s_weights_path = gpt_weights
     cfg.vits_weights_path = sovits_weights
     tts = TTS(cfg)
+    malloc_trim()
     t2s = opencc.OpenCC("t2s").convert
     sample_rate = 32000
 
@@ -133,6 +162,7 @@ def main() -> int:
             reply = {"audio": base64.b64encode(buffer.getvalue()).decode()}
         except Exception as exc:
             reply = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+        malloc_trim()
         protocol.write(json.dumps(reply) + "\n")
     return 0
 

@@ -38,6 +38,19 @@ def test_gpu_layers_precedence_and_validation() -> None:
     env = {"SIRO_OLLAMA_MODEL": "gemma4:e4b", "SIRO_OLLAMA_GPU_LAYERS": "42"}
     assert ollama_options.gpu_layers(env, "gemma4:e4b") == 42
     assert ollama_options.gpu_layers(env, "other:model") is None
+    cpu = {"SIRO_OLLAMA_MODEL": "gemma4:e4b", "SIRO_OLLAMA_GPU_LAYERS": "0"}
+    assert ollama_options.gpu_layers(cpu, "gemma4:e4b") == 0
+    assert ollama_options.gpu_layers(cpu, "qwen3-embedding:0.6b") == 0
+    assert ollama_options.gpu_layers(cpu, "qwen3:4b-instruct") == 0
+    assert ollama_options.gpu_layers(cpu, "tool-decision:latest") == 0
+    assert (
+        ollama_options.gpu_layers(
+            {**cpu, "SIRO_OLLAMA_EMBED_GPU_LAYERS": "8"},
+            "qwen3-embedding:0.6b",
+            override="SIRO_OLLAMA_EMBED_GPU_LAYERS",
+        )
+        == 8
+    )
     assert (
         ollama_options.gpu_layers(
             {**env, "SIRO_OLLAMA_EMBED_GPU_LAYERS": "0"},
@@ -82,4 +95,27 @@ async def test_embedder_forwards_keep_alive_and_gpu_layers(
     await embedder.embed(("合成記憶",), query=False)
     assert len(captured) == 1
     assert captured[0]["keep_alive"] == "0"
+    assert captured[0]["options"] == {"num_gpu": 0}
+
+
+@pytest.mark.asyncio
+async def test_embedder_honors_host_cpu_gpu_layers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = EmbeddingProfile("qwen3-embedding:0.6b", "a" * 64, 32)
+    monkeypatch.setenv("SIRO_OLLAMA_MODEL", "gemma4:e4b")
+    monkeypatch.setenv("SIRO_OLLAMA_GPU_LAYERS", "0")
+    monkeypatch.delenv("SIRO_OLLAMA_EMBED_GPU_LAYERS", raising=False)
+    captured: list[dict[str, object]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200, json={"models": [{"name": profile.model, "digest": profile.digest}]}
+            )
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"model": profile.model, "embeddings": [[1.0] * 32]})
+
+    embedder = OllamaEmbedder(profile, transport=httpx.MockTransport(handle))
+    await embedder.embed(("合成記憶",), query=False)
     assert captured[0]["options"] == {"num_gpu": 0}

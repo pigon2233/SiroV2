@@ -159,7 +159,19 @@ class SQLiteStore:
 
     async def run_transaction(self, work: Transaction[T]) -> T:
         async with self._writer_lock:
-            return await asyncio.to_thread(self._run_transaction_sync, work)
+            # Shield the worker so caller cancellation cannot release the writer
+            # lock while SQLite is still committing on the background thread.
+            job = asyncio.create_task(asyncio.to_thread(self._run_transaction_sync, work))
+            cancellation_requested = False
+            while not job.done():
+                try:
+                    await asyncio.wait((job,))
+                except asyncio.CancelledError:
+                    cancellation_requested = True
+            result = job.result()
+            if cancellation_requested:
+                raise asyncio.CancelledError
+            return result
 
     def _run_transaction_sync(self, work: Transaction[T]) -> T:
         with closing(self._connect()) as connection, connection:

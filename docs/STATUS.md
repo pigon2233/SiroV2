@@ -1,5 +1,15 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-30 — P0 resource pressure and reliability（stacked draft PR pending）
+
+- `siro-os-shell` prefers the integrated GPU (`SIRO_SHELL_GPU` / `WGPU_POWER_PREF` overrides) and logs the selected adapter. `WLR_DRM_DEVICES` still only pins Sway.
+- `SIRO_OLLAMA_GPU_LAYERS=0` now applies to chat, embedding, relevance, and tool-decision Ollama calls. Non-zero values remain chat-model-only unless a caller override is set.
+- Opt-in `SIRO_GSV_RAM_TRIM=1` sets `MALLOC_ARENA_MAX` before GSV worker spawn and calls `malloc_trim(0)` after load/synthesis. GPT-SoVITS is not unloaded on idle.
+- `LocalWhisper.transcribe` touches idle after failed/invalid replies so a bad first call can still retire.
+- Cancelled `SQLiteStore.run_transaction` waits for the background commit before releasing `_writer_lock`.
+- Computer-use paths were not modified. Telegram notifications and cron jobs remain off by default.
+- Details: [collaboration/P0-RESOURCE-RELIABILITY-20261230.md](collaboration/P0-RESOURCE-RELIABILITY-20261230.md).
+
 ## 2026-12-29 — P0 reliability and CI unblock（PR pending）
 
 - `cargo fmt` on `tools/siro-deploy/src/lib.rs` and ruff format on 7 previously unformatted files so `scripts/check` can proceed past formatting.

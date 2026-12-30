@@ -44,12 +44,20 @@ def gpu_layers(
 ) -> int | None:
     """Caller override first, else the chat model's `SIRO_OLLAMA_GPU_LAYERS`.
 
+    `SIRO_OLLAMA_GPU_LAYERS=0` is a host-wide CPU pin: every Ollama caller
+    (chat, embedding, relevance, tool decision) must send `num_gpu=0` so a
+    helper model cannot wake a small discrete GPU. Non-zero values still apply
+    only to `SIRO_OLLAMA_MODEL` unless a caller override is set.
+
     Raises ValueError on a malformed value. None lets Ollama decide.
     """
     values = os.environ if env is None else env
     raw = values.get(override) if override else None
+    configured = values.get("SIRO_OLLAMA_GPU_LAYERS", "").strip() or None
     if raw is None and _is_chat_model(values, model):
-        raw = values.get("SIRO_OLLAMA_GPU_LAYERS", "").strip() or None
+        raw = configured
+    if raw is None and configured == "0":
+        raw = "0"
     if raw is None:
         return None
     if not raw.isdigit() or int(raw) > 256:

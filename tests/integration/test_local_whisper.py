@@ -190,9 +190,31 @@ async def test_bad_worker_response_has_no_provider_payload(
         return FakeWorker([result])
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    adapter = LocalWhisper(model, idle_seconds=0.05)
     with pytest.raises(ValueError, match="invalid local speech response") as failure:
-        await LocalWhisper(model).transcribe(wav())
+        await adapter.transcribe(wav())
     assert "private" not in str(failure.value)
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_invalid_first_response_still_retires_idle_worker(
+    model: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = FakeWorker([b'{"error":"private"}'])
+
+    async def spawn(*args: Any, **kwargs: Any) -> FakeWorker:
+        return worker
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    adapter = LocalWhisper(model, idle_seconds=0.05)
+    with pytest.raises(ValueError, match="invalid local speech response"):
+        await adapter.transcribe(wav())
+    assert worker.returncode is None
+    async with asyncio.timeout(2):
+        while worker.returncode is None:
+            await asyncio.sleep(0.01)
+    await adapter.close()
 
 
 @pytest.mark.parametrize("reason", ["disconnect", "microphone_off"])
