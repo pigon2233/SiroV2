@@ -117,6 +117,25 @@ async def test_authenticated_loopback_event_persists_world_observation(tmp_path:
     )
     assert stale["properties"]["illuminance"] == {"status": "unknown", "value": None}
 
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 12345)),
+        base_url="http://127.0.0.1:8000",
+    ) as client:
+        live = await client.post(
+            "/v1/devices/esp32/events",
+            content=(
+                b'{"src":"esp32","fw":"1.1.0","lux":42.5,"distance_cm":86.0,'
+                b'"csi_ready":true,"csi_motion":true,"csi_score":0.73,"rssi":-54,'
+                b'"btn":0,"temp_c":26.4,"humidity":51.0}'
+            ),
+            headers={"X-SIRO-ESP32-Relay-Token": TOKEN, "Content-Type": "application/json"},
+        )
+        assert live.status_code == 200
+        assert live.json() == {"accepted": True}
+    current = await world.current("siro-node-01", "illuminance", now=datetime.now(UTC))
+    assert current.observation is not None
+    assert current.observation.value == 42.5
+
 
 @pytest.mark.asyncio
 async def test_disabled_or_non_loopback_ingress_never_calls_projector() -> None:

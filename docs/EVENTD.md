@@ -29,6 +29,11 @@ Frames are JPEGs under `frames/`. Each stored frame also emits `camera.frame.v1`
 with the relative path and the same clocks, so export can align vision with the
 rest of the log.
 
+The laptop ESP32 relay posts loopback JSON to `/v1/devices/esp32/events`. Besides
+the legacy `{device, event, lux}` contract, the event log accepts the live
+firmware object `{src, fw, lux, distance_cm, csi_ready, csi_motion, csi_score,
+rssi, btn, temp_c, humidity}` as `sensor.esp32.telemetry.v1`.
+
 ## Build on Ubuntu
 
 ```bash
