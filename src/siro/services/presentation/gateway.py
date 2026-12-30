@@ -2070,9 +2070,9 @@ def _run_gateway(
             "--disallowedTools",
             ",".join(brain_runner.DENIED_TOOLS),
         )
-    from siro.adapters.models.router import shared_claude_budget_from_env
+    from siro.adapters.models.router import install_claude_budget, shared_claude_budget_from_env
 
-    shared_claude_budget_from_env(os.environ, data_dir=data_dir)
+    install_claude_budget(shared_claude_budget_from_env(os.environ, data_dir=data_dir))
     choice = choose_conversation_model(
         os.environ,
         data_dir=data_dir,

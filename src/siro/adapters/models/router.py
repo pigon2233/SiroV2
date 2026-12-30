@@ -311,11 +311,24 @@ class ClaudeBudget:
 
 
 _SHARED_BUDGETS: dict[Path, ClaudeBudget] = {}
+_ACTIVE_BUDGET: ClaudeBudget | None = None
 
 
 def reset_shared_claude_budgets() -> None:
     """Drop process-wide budget objects. Tests use this between cases."""
+    global _ACTIVE_BUDGET
     _SHARED_BUDGETS.clear()
+    _ACTIVE_BUDGET = None
+
+
+def install_claude_budget(budget: ClaudeBudget | None) -> None:
+    """Make `budget` the process-wide Claude guard used by `claude.ask`."""
+    global _ACTIVE_BUDGET
+    _ACTIVE_BUDGET = budget
+
+
+def active_claude_budget() -> ClaudeBudget | None:
+    return _ACTIVE_BUDGET
 
 
 def shared_claude_budget(
@@ -360,14 +373,6 @@ def shared_claude_budget_from_env(
     return shared_claude_budget(
         root / "claude-budget.json", limit=limit, daily_limit=daily_limit, clock=clock
     )
-
-
-def current_shared_claude_budget() -> ClaudeBudget | None:
-    if len(_SHARED_BUDGETS) == 1:
-        return next(iter(_SHARED_BUDGETS.values()))
-    if not _SHARED_BUDGETS:
-        return None
-    return next(iter(_SHARED_BUDGETS.values()))
 
 
 def _provider_phrase(label: str) -> str:

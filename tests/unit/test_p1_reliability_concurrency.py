@@ -20,6 +20,7 @@ from siro.adapters.models.router import (
     ClaudeBudget,
     ModelRouter,
     RouteProvider,
+    install_claude_budget,
     reset_shared_claude_budgets,
     shared_claude_budget,
 )
@@ -209,6 +210,7 @@ def test_rate_limit_is_recorded_after_partial_output_and_on_last_provider(tmp_pa
 @pytest.mark.asyncio
 async def test_ask_claude_and_brain_runner_share_budget(tmp_path: Path) -> None:
     budget = shared_claude_budget(tmp_path / "claude-budget.json", limit=1)
+    install_claude_budget(budget)
     fake = tmp_path / "claude"
     fake.write_text(
         "#!/usr/bin/env python3\n"
@@ -232,6 +234,25 @@ async def test_ask_claude_and_brain_runner_share_budget(tmp_path: Path) -> None:
     assert runner.available() is False
     with pytest.raises(ClaudeUnavailable, match="budget"):
         await ask_claude({"task": "再查一次"}, binary=fake, run=run)
+
+
+@pytest.mark.asyncio
+async def test_ask_claude_does_not_charge_budget_from_data_dir_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SIRO_DATA_DIR", str(tmp_path))
+    fake = tmp_path / "claude"
+    fake.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    fake.chmod(0o755)
+
+    async def run(argv: tuple[str, ...], **options: object) -> dict[str, object]:
+        del argv, options
+        return {"returncode": 0, "stdout": json.dumps({"is_error": False, "result": "晴"})}
+
+    for _ in range(12):
+        result = await ask_claude({"task": "查天氣"}, binary=fake, run=run)
+        assert result["answer"] == "晴"
+    assert not (tmp_path / "claude-budget.json").exists()
 
 
 @pytest.mark.asyncio

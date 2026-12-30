@@ -16,10 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from siro.adapters.models.claude_cli import ClaudeRateLimited, interpret_cli_result
-from siro.adapters.models.router import (
-    current_shared_claude_budget,
-    shared_claude_budget_from_env,
-)
+from siro.adapters.models.router import active_claude_budget
 from siro.host import resolve_claude_binary
 from siro.ports.models import ToolDefinition
 from siro.services.tools.execution import (
@@ -90,9 +87,7 @@ async def ask_claude(
     binary = binary or claude_binary()
     if binary is None:
         raise ClaudeUnavailable("claude CLI not found")
-    budget = current_shared_claude_budget()
-    if budget is None and os.environ.get("SIRO_DATA_DIR"):
-        budget = shared_claude_budget_from_env()
+    budget = active_claude_budget()
     if budget is not None:
         reserved = await budget.try_reserve()
         if not reserved.allowed:

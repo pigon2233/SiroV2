@@ -58,6 +58,7 @@ Commands and results (this environment):
 - `uv run mypy` pass (285 files)
 - Targeted pytest (`test_p1_reliability_concurrency.py` plus router/brain/gesture/ESP32/companion) pass
 - Full `uv run pytest`: 4001 passed, 65 failed, 128 skipped. Failures match this Ubuntu image: skill sandbox/`review_id`, missing `target/debug/siro-runtime` for some gates, pre-existing `test_profile_api.py`, and previously reported computer-use catalog mismatches. None of the new tests failed.
+- GitHub CI on `85d2261`: `python` failed `test_profile_api.py` (also fails on base PR #19) and `test_computer_use_router.py::test_recent_dialogue_makes_a_bare_follow_up_relevant`. The second failure was caused by `claude.ask` charging a process budget whenever CI set `SIRO_DATA_DIR`, exhausting the default 10-call window. `claude.ask` now charges only the budget installed by the gateway. Reproduced and fixed locally with `SIRO_DATA_DIR` set.
 
 ## X search
 
