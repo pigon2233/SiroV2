@@ -91,6 +91,13 @@ class EventLogClient:
             return self._drops
 
     def reset(self) -> None:
+        """Drop queued events and reconnect on the next emit.
+
+        Tests switch ``SIRO_EVENTD_SOCKET`` between fixtures. Closing the socket
+        from this thread while the writer is blocked in ``sendall`` can leave the
+        writer attached to a dead daemon, so reset stops and restarts the writer.
+        """
+        self.stop()
         while True:
             try:
                 self._queue.get_nowait()
@@ -98,7 +105,7 @@ class EventLogClient:
                 break
         with self._lock:
             self._drops = 0
-        self._close_sock()
+        self._stop.clear()
 
     def stop(self) -> None:
         self._stop.set()
@@ -107,6 +114,7 @@ class EventLogClient:
         thread = self._thread
         if thread is not None:
             thread.join(timeout=1.0)
+        self._thread = None
         self._close_sock()
 
     def start(self) -> None:

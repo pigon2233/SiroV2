@@ -127,9 +127,11 @@ def test_activity_and_hub_hooks_reach_daemon(eventd: Path, monkeypatch: pytest.M
     monkeypatch.setenv("SIRO_EVENTD_DIR", str(eventd))
     monkeypatch.setenv("SIRO_EVENTD_SOCKET", str(eventd / "eventd.sock"))
     monkeypatch.setenv("SIRO_EVENTLOG", "1")
+    monkeypatch.setenv("SIRO_EVENTD_AUTOSTART", "0")
     from siro.eventlog.client import _CLIENT
 
     _CLIENT.reset()
+    _CLIENT.start()
     import sqlite3
 
     connection = sqlite3.connect(":memory:")
