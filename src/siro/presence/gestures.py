@@ -213,9 +213,22 @@ class GestureController:
     def start(self) -> GestureStatus:
         """Enable local gesture control and start webcam sampling thread."""
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            thread = self._thread
+            stopping = self._stop_event.is_set()
+            if thread is not None and thread.is_alive() and not stopping:
                 self._enabled = True
                 return self._locked_status()
+        if thread is not None and thread.is_alive() and stopping:
+            thread.join(timeout=3.0)
+            if thread.is_alive():
+                with self._lock:
+                    self._enabled = False
+                    self._error = "手勢辨識仍在停止中"
+                    return self._locked_status()
+            with self._lock:
+                if self._thread is thread:
+                    self._thread = None
+        with self._lock:
             model = find_gesture_model(self._explicit_model)
             devices = self._devices_fn()
             if not devices:
@@ -252,7 +265,8 @@ class GestureController:
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
         with self._lock:
-            self._thread = None
+            if thread is None or not thread.is_alive():
+                self._thread = None
             return self._locked_status()
 
     def _locked_status(self) -> GestureStatus:

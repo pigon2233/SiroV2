@@ -47,7 +47,7 @@ if [[ -f rust/siro-companion/Cargo.toml ]]; then
   "$cargo_command" build --manifest-path rust/siro-companion/Cargo.toml --bins --locked
   # Install into the project venv. `uv run --with maturin` builds in a throwaway
   # environment, so pytest would still miss `siro_companion`.
-  "$uv_command" pip install "maturin>=1.7,<2.0"
+  "$uv_command" pip install "maturin==1.17.3"
   .venv/bin/maturin develop --manifest-path rust/siro-companion/Cargo.toml
 fi
 

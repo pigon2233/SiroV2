@@ -9,12 +9,14 @@ import json
 import logging
 import os
 import re
+import signal
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from siro.adapters.models.router import ClaudeBudget, shared_claude_budget_from_env
 from siro.brain import workspace
 from siro.brain.tasks_db import record_global_usage
 from siro.brain.telemetry import TELEMETRY
@@ -114,9 +116,11 @@ class BrainRunner:
         self._session_file = ".session" if slot == 0 else f".session-{slot + 1}"
         self.source = "worker" if slot == 0 else f"worker{slot + 1}"
         TELEMETRY.register(self.source)
+        self._data_dir = data_dir
         self._log_path = data_dir / RUN_LOG
         self._binary = binary
         self._clock = clock
+        self._budget_env = dict(values)
         self._model = values.get("SIRO_BRAIN_MODEL") or "sonnet"
         self._max_turns = int(values.get("SIRO_BRAIN_MAX_TURNS", "30"))
         self._timeout = float(values.get("SIRO_BRAIN_TIMEOUT", "600"))
@@ -142,9 +146,14 @@ class BrainRunner:
     def busy(self) -> bool:
         return self._lock.locked()
 
+    def _budget(self) -> ClaudeBudget:
+        return shared_claude_budget_from_env(self._budget_env, data_dir=self._data_dir)
+
     def available(self) -> bool:
         binary = self.binary
-        return binary is not None and binary.is_file() and self._clock() >= self.cooldown_until
+        if binary is None or not binary.is_file() or self._clock() < self.cooldown_until:
+            return False
+        return self._budget().peek().allowed
 
     def status(self) -> dict[str, object]:
         return {
@@ -218,6 +227,9 @@ class BrainRunner:
             return self._finish(task, started, BrainResult("unavailable", detail="claude missing"))
         if self._clock() < self.cooldown_until:
             return self._finish(task, started, BrainResult("limit", detail="cooldown"))
+        reserved = await self._budget().try_reserve()
+        if not reserved.allowed:
+            return self._finish(task, started, BrainResult("limit", detail=reserved.reason))
 
         explicit_resume = bool(resume_session_id)
         if explicit_resume and resume_session_id is not None:
@@ -253,6 +265,8 @@ class BrainRunner:
             self._save_session(result.session_id, turns + 1)
         if result.kind == "limit":
             self.enter_cooldown(result.detail)
+            until = datetime.fromtimestamp(self.cooldown_until).astimezone()
+            await self._budget().note_rate_limit(until)
         elif result.ok:
             self._strikes = 0
         return self._finish(task, started, result, model=model or self._model)
@@ -321,6 +335,7 @@ class BrainRunner:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=_STREAM_LIMIT,  # one stream-json line can carry a whole file
+                start_new_session=os.name != "nt",
             )
         except OSError as error:
             return BrainResult("unavailable", detail=f"cannot start: {error}")
@@ -330,14 +345,28 @@ class BrainRunner:
                 timeout=timeout,
             )
         except TimeoutError:
-            process.kill()
-            await process.wait()
+            await self._kill_process(process)
             return BrainResult("error", detail="timeout")
+        except asyncio.CancelledError:
+            await self._kill_process(process)
+            raise
         finally:
             TELEMETRY.clear(self.source)
         stdout = out.decode("utf-8", "replace")
         stderr = err.decode("utf-8", "replace")
         return self.parse(_result_line(stdout), stderr, process.returncode)
+
+    @staticmethod
+    async def _kill_process(process: asyncio.subprocess.Process) -> None:
+        if process.returncode is not None:
+            return
+        if os.name != "nt":
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        with contextlib.suppress(Exception):
+            await process.wait()
 
     @staticmethod
     async def _stream(

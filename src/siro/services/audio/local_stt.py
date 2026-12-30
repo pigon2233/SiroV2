@@ -43,6 +43,7 @@ class LocalWhisper:
         self._lock = asyncio.Lock()
         self._process: asyncio.subprocess.Process | None = None
         self._idle = IdleRetirer(_idle_seconds(idle_seconds), self._retire_if_idle)
+        self._closed = False
 
     async def _retire_if_idle(self) -> None:
         if self._lock.locked():
@@ -61,12 +62,15 @@ class LocalWhisper:
         async with self._lock:
             with suppress(Exception):
                 await self._owned(self._ensure_worker(), self._startup_timeout)
-                self._idle.touch()
+                if not self._closed:
+                    self._idle.touch()
 
     async def close(self) -> None:
-        self._idle.cancel()
+        self._closed = True
+        self._idle.shutdown()
         async with self._lock:
             await self._retire()
+        self._idle.shutdown()
 
     async def transcribe(self, wav: bytes, *, language: str | None = None) -> Transcript:
         self._validate_audio(wav)
@@ -91,7 +95,8 @@ class LocalWhisper:
             finally:
                 # Failed or invalid replies still loaded the worker; idle retirement
                 # must start even when the first call never produced a transcript.
-                self._idle.touch()
+                if not self._closed:
+                    self._idle.touch()
 
     async def _owned(self, work: Coroutine[Any, Any, _T], timeout: float) -> _T:
         """Run one worker exchange; cancellation or timeout retires the worker it used."""

@@ -132,6 +132,10 @@ impl PyHeartbeatGuard {
             s.background_tokens_used,
         )
     }
+
+    pub fn roll_day(&mut self, now_rfc3339: &str) -> PyResult<()> {
+        self.inner.roll_day(now_rfc3339).map_err(py_err)
+    }
 }
 
 #[pyclass(name = "CooldownGate")]

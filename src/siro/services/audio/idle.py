@@ -45,6 +45,13 @@ class IdleRetirer:
             self._handle.cancel()
             self._handle = None
 
+    def shutdown(self) -> None:
+        """Cancel the idle timer and any retire task already started by it."""
+        self.cancel()
+        task, self._task = self._task, None
+        if task is not None and not task.done():
+            task.cancel()
+
     def _fire(self) -> None:
         self._handle = None
         self._task = asyncio.ensure_future(self._retire())

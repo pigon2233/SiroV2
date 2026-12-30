@@ -475,11 +475,13 @@ class TaskStore:
             ).fetchone()
         return self._row_to_task(row) if row is not None else None
 
-    def requeue_task(self, task_id: str, *, note: str = "") -> TaskRecord | None:
+    def requeue_task(
+        self, task_id: str, *, note: str = "", owner_answer: bool = False
+    ) -> TaskRecord | None:
         current = self.get_task(task_id)
         if current is None:
             return None
-        if current.attempts >= current.max_attempts:
+        if current.attempts >= current.max_attempts and not owner_answer:
             return self.mark_failed(task_id, note or "max attempts exceeded")
         now = time.time()
         with self._lock, self._connect() as conn:

@@ -36,9 +36,8 @@ elif [[ -z "${WLR_DRM_DEVICES:-}" ]]; then
     fi
   done
 fi
-if [[ -z "${SIRO_SHELL_GPU:-}" && -n "${WLR_DRM_DEVICES:-}" ]]; then
-  export SIRO_SHELL_GPU=igpu
-fi
+# Do not force SIRO_SHELL_GPU=igpu here. The shell already prefers the iGPU, and
+# an explicit SIRO_SHELL_GPU would override WGPU_POWER_PREF=high.
 echo "$(date -Iseconds) SIRO_SHELL_GPU=${SIRO_SHELL_GPU:-<unset>} WLR_DRM_DEVICES=${WLR_DRM_DEVICES:-<auto>} WGPU_POWER_PREF=${WGPU_POWER_PREF:-<unset>}" >> "$log_file"
 
 # Wait briefly for siro-gateway.service on cold boot

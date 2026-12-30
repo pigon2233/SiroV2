@@ -189,6 +189,15 @@ class ClaudeBudget:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lock = asyncio.Lock()
 
+    def apply_limits(self, *, limit: int, daily_limit: int | None) -> None:
+        """Later callers may tighten or raise the shared process budget."""
+        if not 0 <= limit <= 200:
+            raise ValueError("Claude budget must be between 0 and 200 calls")
+        if daily_limit is not None and not 0 <= daily_limit <= 1000:
+            raise ValueError("Claude daily budget must be between 0 and 1000 calls")
+        self._limit = limit
+        self._daily_limit = daily_limit
+
     @property
     def limit(self) -> int:
         return self._limit
@@ -308,6 +317,83 @@ class ClaudeBudget:
         )
         os.chmod(temporary, 0o600)
         os.replace(temporary, self._path)
+
+
+_SHARED_BUDGETS: dict[Path, ClaudeBudget] = {}
+_ACTIVE_BUDGET: ClaudeBudget | None = None
+
+
+def reset_shared_claude_budgets() -> None:
+    """Drop process-wide budget objects. Tests use this between cases."""
+    global _ACTIVE_BUDGET
+    _SHARED_BUDGETS.clear()
+    _ACTIVE_BUDGET = None
+
+
+def install_claude_budget(budget: ClaudeBudget | None) -> None:
+    """Make `budget` the process-wide Claude guard used by `claude.ask`."""
+    global _ACTIVE_BUDGET
+    _ACTIVE_BUDGET = budget
+
+
+def active_claude_budget() -> ClaudeBudget | None:
+    return _ACTIVE_BUDGET
+
+
+def shared_claude_budget(
+    path: Path,
+    *,
+    limit: int = DEFAULT_BUDGET,
+    daily_limit: int | None = None,
+    clock: Callable[[], datetime] | None = None,
+    update_limits: bool = True,
+) -> ClaudeBudget:
+    """Return the process-wide budget for `path`, creating it on first use."""
+    resolved = path.expanduser().resolve()
+    existing = _SHARED_BUDGETS.get(resolved)
+    if existing is not None:
+        if update_limits:
+            existing.apply_limits(limit=limit, daily_limit=daily_limit)
+        return existing
+    budget = ClaudeBudget(resolved, limit=limit, daily_limit=daily_limit, clock=clock)
+    _SHARED_BUDGETS[resolved] = budget
+    return budget
+
+
+def shared_claude_budget_from_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    data_dir: Path | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> ClaudeBudget:
+    values = os.environ if env is None else env
+    root = data_dir or Path(values.get("SIRO_DATA_DIR", ".siro-data"))
+    limit = _clamped_int(values.get("SIRO_CLAUDE_BUDGET_CALLS"), DEFAULT_BUDGET, 0, 200)
+    daily_limit: int | None = None
+    raw_daily = values.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS")
+    if raw_daily:
+        daily_limit = _clamped_int(raw_daily, 30, 0, 1000)
+    explicit = bool(
+        (values.get("SIRO_CLAUDE_BUDGET_CALLS") or "").strip()
+        or (values.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS") or "").strip()
+    )
+    return shared_claude_budget(
+        root / "claude-budget.json",
+        limit=limit,
+        daily_limit=daily_limit,
+        clock=clock,
+        update_limits=explicit,
+    )
+
+
+def _clamped_int(raw: str | None, default: int, low: int, high: int) -> int:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(low, min(high, value))
 
 
 def _provider_phrase(label: str) -> str:
@@ -471,9 +557,9 @@ class ModelRouter:
             except PermissionError:
                 raise
             except ClaudeRateLimited as error:
+                await self._remember_rate_limit(error)
                 if emitted or index == len(chain) - 1:
                     raise
-                await self._remember_rate_limit(error)
                 skip_reason = "rate_limit"
                 last_error = error
             except Exception as error:
@@ -513,20 +599,15 @@ class ModelRouter:
             if groq is not None:
                 return [groq], "", False
             if claude is not None:
-                return [claude], "", False
+                reserved_chain, skip, reserved = await self._reserve_claude(claude)
+                return reserved_chain, skip, reserved
             return [], "", False
         chain: list[RouteProvider] = []
         skip = ""
         reserved = False
-        if claude is not None and self._budget is not None:
-            view = await self._budget.try_reserve()
-            if view.allowed:
-                chain.append(claude)
-                reserved = True
-            else:
-                skip = view.reason
-        elif claude is not None:
-            chain.append(claude)
+        if claude is not None:
+            reserved_chain, skip, reserved = await self._reserve_claude(claude)
+            chain.extend(reserved_chain)
         if gemini is not None:
             chain.append(gemini)
         if groq is not None:
@@ -534,6 +615,14 @@ class ModelRouter:
         if local is not None:
             chain.append(local)
         return chain, skip, reserved
+
+    async def _reserve_claude(self, claude: RouteProvider) -> tuple[list[RouteProvider], str, bool]:
+        if self._budget is None:
+            return [claude], "", False
+        view = await self._budget.try_reserve()
+        if view.allowed:
+            return [claude], "", True
+        return [], view.reason, False
 
     async def _remember_rate_limit(self, error: ClaudeRateLimited) -> None:
         if self._budget is None:
@@ -783,16 +872,16 @@ def choose_conversation_model(
     claude_only = len(providers) == 1 and providers[0].kind == "claude"
     if len(providers) < 2 and not claude_only:
         return _legacy_choice(env)
-    limit = _bounded_int(env, "SIRO_CLAUDE_BUDGET_CALLS", DEFAULT_BUDGET, 0, 200)
+    limit = _clamped_int(env.get("SIRO_CLAUDE_BUDGET_CALLS"), DEFAULT_BUDGET, 0, 200)
     daily_limit: int | None = None
     if env.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS"):
-        daily_limit = _bounded_int(env, "SIRO_CLAUDE_DAILY_BUDGET_CALLS", 30, 0, 1000)
+        daily_limit = _clamped_int(env.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS"), 30, 0, 1000)
     cooldown = _bounded_int(
         env, "SIRO_CLAUDE_RATE_LIMIT_COOLDOWN_SECONDS", DEFAULT_COOLDOWN_SECONDS, 0, 5 * 60 * 60
     )
     budget = None
     if any(item.kind == "claude" for item in providers):
-        budget = ClaudeBudget(
+        budget = shared_claude_budget(
             data_dir / "claude-budget.json", limit=limit, daily_limit=daily_limit, clock=clock
         )
     router = ModelRouter(

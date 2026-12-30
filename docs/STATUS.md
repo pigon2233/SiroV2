@@ -1,5 +1,23 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-30 — Antigravity review fixes on the P1 reliability stack
+
+- `siro-os-shell` no longer selects GL or CPU/software adapters for the VRM shader, and unspecified GPU preference leaves wgpu ranking alone.
+- `scripts/start-siro-os` no longer forces `SIRO_SHELL_GPU=igpu`, so `WGPU_POWER_PREF=high` can still select NVIDIA.
+- GSV cancel drains an in-flight reply even if cancellation hits `stdin.drain`; Claude success is checked before rate-limit wording; ThinkRunner shares the process budget file.
+- Scheduler catch-up is capped after long suspends; goal subtasks resume in order after an owner answer or restart; brain cancel kills the Claude process group.
+- Details: [collaboration/P1-RELIABILITY-CONCURRENCY-20261230.md](collaboration/P1-RELIABILITY-CONCURRENCY-20261230.md).
+
+## 2026-12-30 — P1 concurrency, budget, shutdown, and ESP32 relay（stacked draft PR pending）
+
+- Same-session turns are serialized; foreground state always resets; `_finish_candidate` clears `_run_ids` even if cleanup raises.
+- Claude conversation, brain runner, heartbeat, ThinkRunner, chat route, and `claude.ask` share one process-wide budget and rate-limit cooldown.
+- Brain Telegram notify and scheduler SQLite reads run off the event loop; a delayed scheduler tick still fires each crossed minute once.
+- Shutdown cancels warmup before closing TTS, and also cancels sensor/recap/reaction/brain tasks. Gesture callbacks use the captured loop; a join timeout no longer drops a live thread.
+- ESP32 HTTP ingress persists then returns; sensor reactions run asynchronously and duplicate payloads within 2s are ignored.
+- Computer-use paths were not modified. Telegram notifications and cron jobs remain off by default.
+- Details: [collaboration/P1-RELIABILITY-CONCURRENCY-20261230.md](collaboration/P1-RELIABILITY-CONCURRENCY-20261230.md).
+
 ## 2026-12-30 — P0 resource pressure and reliability（stacked draft PR pending）
 
 - `siro-os-shell` prefers the integrated GPU (`SIRO_SHELL_GPU` / `WGPU_POWER_PREF` overrides) and logs the selected adapter. `WLR_DRM_DEVICES` still only pins Sway.
