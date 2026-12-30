@@ -15,6 +15,9 @@ constexpr int kEventBuckets = 256;
 constexpr int kSensor = 24;
 constexpr int kActionFeat = 16;
 constexpr int kHidden = 1024;
+constexpr int kUtter = 16;
+constexpr int kHandlers = 2;
+constexpr int kDecideHidden = 64;
 
 struct Step {
     std::vector<float> frame;  // [3*H*W]
@@ -24,6 +27,9 @@ struct Step {
     int action_id = 0;
     float outcome = 0.f;
     int anomaly = 0;
+    int route_label = 0;  // 0 local, 1 claude
+    float route_reward = 0.f;
+    std::vector<float> utterance;
 };
 
 struct Dataset {
@@ -95,12 +101,25 @@ struct ValueHead {
     void add_params(AdamW* opt);
 };
 
+struct DecisionHead {
+    Linear h, out;
+    Tensor hidden;
+    DecisionHead() = default;
+    explicit DecisionHead(std::uint32_t* rng);
+    Tensor forward(const Tensor& latent, const Tensor& surprise, const Tensor& utter);
+    void backward(const Tensor& grad_out);
+    void zero_grad();
+    void add_params(AdamW* opt);
+    std::vector<Tensor*> tensors();
+};
+
 struct WorldModel {
     Encoder online;
     Encoder target;
     Predictor predictor;
     ActionEncoder action;
     ValueHead value;
+    DecisionHead decide;
     WorldModel() = default;
     WorldModel(int image_size, std::uint32_t* rng);
     void ema_update(float tau);
@@ -132,6 +151,9 @@ struct EvalReport {
     std::int64_t predictor_params = 0;
     std::int64_t total_params = 0;
     int shadow_candidates = 0;
+    double route_accuracy = 0;
+    double route_ece = 0;
+    double route_heldout = 0;
 };
 
 EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg);

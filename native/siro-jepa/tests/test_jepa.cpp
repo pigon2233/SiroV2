@@ -36,7 +36,9 @@ int main() {
               << " random=" << report.random_pred << " trained=" << report.trained << "\n"
               << "surprise_anomaly=" << report.surprise_anomaly
               << " lights=" << report.surprise_lights << " approach=" << report.surprise_approach
-              << " cpu_ms=" << report.cpu_step_ms << "\n";
+              << " cpu_ms=" << report.cpu_step_ms << "\n"
+              << "route_acc=" << report.route_accuracy << " heldout=" << report.route_heldout
+              << " ece=" << report.route_ece << "\n";
 
     if (report.predictor_params < 1'000'000 || report.predictor_params > 15'000'000) {
         return fail("predictor param count");
@@ -65,8 +67,12 @@ int main() {
     if (report.shadow_candidates != 4) {
         return fail("shadow candidates");
     }
-    if (!fs::exists(cfg.out_dir + "/predictor.sjep") || !fs::exists(cfg.out_dir + "/shadow_values.jsonl")) {
+    if (!fs::exists(cfg.out_dir + "/predictor.sjep") || !fs::exists(cfg.out_dir + "/shadow_values.jsonl") ||
+        !fs::exists(cfg.out_dir + "/decision.sjep")) {
         return fail("export files");
+    }
+    if (!(report.route_heldout >= 0.6)) {
+        return fail("route held-out accuracy");
     }
     std::cout << "siro-jepa tests passed\n";
     return 0;

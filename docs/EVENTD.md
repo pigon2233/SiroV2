@@ -35,6 +35,12 @@ radar targets as `sensor.esp32.telemetry.v1`. Body motion from `siro-os` and the
 Python body adapter is logged as `body.clip.v1`, `body.expression.v1`,
 `body.gaze.v1`, and `body.pose.v1`.
 
+Routing decisions are logged as `route.decision.v1` with the utterance,
+chosen handler, latency, and quota cost. Outcomes and the owner's next
+follow-up (`correction`, `repeat`, `thanks`, `silence`) are
+`route.outcome.v1` and `route.followup.v1`. `SIRO_ROUTE_SHADOW=1` logs
+what the decision head would choose without changing the live route.
+
 ## Build on Ubuntu
 
 ```bash

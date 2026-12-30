@@ -316,12 +316,49 @@ void ValueHead::add_params(AdamW* opt) {
     opt->add(&out.bias);
 }
 
+DecisionHead::DecisionHead(std::uint32_t* rng) {
+    h = Linear(kLatent + 1 + kUtter, kDecideHidden, rng);
+    out = Linear(kDecideHidden, kHandlers, rng);
+}
+
+Tensor DecisionHead::forward(const Tensor& latent, const Tensor& surprise, const Tensor& utter) {
+    Tensor mid = concat_cols(latent, surprise);
+    hidden = gelu(h.forward(concat_cols(mid, utter)));
+    return out.forward(hidden);
+}
+
+void DecisionHead::backward(const Tensor& grad_out) {
+    out.backward(grad_out);
+    Tensor gh = out.input;
+    gh.grad = out.input.grad;
+    Tensor pre = h.forward(h.input);
+    gelu_backward(pre, gh, &pre);
+    h.backward(pre);
+}
+
+void DecisionHead::zero_grad() {
+    h.zero_grad();
+    out.zero_grad();
+}
+
+void DecisionHead::add_params(AdamW* opt) {
+    opt->add(&h.weight);
+    opt->add(&h.bias);
+    opt->add(&out.weight);
+    opt->add(&out.bias);
+}
+
+std::vector<Tensor*> DecisionHead::tensors() {
+    return {&h.weight, &h.bias, &out.weight, &out.bias};
+}
+
 WorldModel::WorldModel(int image_size, std::uint32_t* rng) {
     online = Encoder(image_size, rng);
     target.copy_from(online);
     predictor = Predictor(rng);
     action = ActionEncoder(rng);
     value = ValueHead(rng);
+    decide = DecisionHead(rng);
 }
 
 void WorldModel::ema_update(float tau) {
@@ -333,6 +370,7 @@ void WorldModel::zero_grad() {
     predictor.zero_grad();
     action.zero_grad();
     value.zero_grad();
+    decide.zero_grad();
 }
 
 void WorldModel::add_params(AdamW* opt) {
@@ -340,6 +378,7 @@ void WorldModel::add_params(AdamW* opt) {
     predictor.add_params(opt);
     action.add_params(opt);
     value.add_params(opt);
+    decide.add_params(opt);
 }
 
 bool WorldModel::save(const std::string& dir) const {
@@ -349,12 +388,19 @@ bool WorldModel::save(const std::string& dir) const {
     for (Tensor* t : pred) {
         ct.push_back(t);
     }
-    return save_tensors(dir + "/predictor.sjep", ct);
+    bool ok = save_tensors(dir + "/predictor.sjep", ct);
+    auto dec = const_cast<DecisionHead&>(decide).tensors();
+    std::vector<const Tensor*> cd;
+    for (Tensor* t : dec) {
+        cd.push_back(t);
+    }
+    return ok && save_tensors(dir + "/decision.sjep", cd);
 }
 
 bool WorldModel::load(const std::string& dir) {
     auto pred = predictor.tensors();
-    return load_tensors(dir + "/predictor.sjep", pred);
+    auto dec = decide.tensors();
+    return load_tensors(dir + "/predictor.sjep", pred) && load_tensors(dir + "/decision.sjep", dec);
 }
 
 }  // namespace siro_jepa

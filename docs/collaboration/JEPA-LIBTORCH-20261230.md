@@ -17,6 +17,7 @@
 - CI/check wiring: `scripts/check`, `.github/workflows/check.yml`
 - ESP32 ingest: `firmware/esp32/**`, `src/siro/services/devices/mqtt_subscriber.py`
 - Body-motion logging: `src/siro/adapters/body/web.py`, `rust/siro-os/src/{eventlog,vrma,vrm,main}.rs`
+- Routing logs and shadow consult: `src/siro/eventlog/routing.py`, `src/siro/adapters/models/router.py`, `src/siro/persistence/conversation.py`
 - Tests for the above
 - Shared docs: `docs/STATUS.md`, `docs/DECISIONS.md`, `README.md`
 
@@ -28,5 +29,6 @@
 - Body motion encoded as action tokens
 - Baselines + surprise z-score
 - Value head shadow mode
+- Routing decision head, held-out accuracy/calibration, shadow consult flag
 - CPU predictor step under 5 ms
 - Second PR stacked on the first branch

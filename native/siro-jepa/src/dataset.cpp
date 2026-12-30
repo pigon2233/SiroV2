@@ -213,12 +213,30 @@ Dataset load_dataset(const std::string& dir, int image_size) {
     }
     std::vector<float> last_sensor(kSensor, 0.f);
     std::vector<float> last_action(kActionFeat, 0.f);
+    std::vector<float> last_utter(kUtter, 0.f);
     int last_action_id = 0;
+    int last_route = 0;
+    float last_reward = 0.f;
     std::size_t ev_i = 0;
     for (const auto& frame : frames) {
         while (ev_i < events.size() && events[ev_i].mono_ns <= frame.mono_ns) {
             fill_sensor_from_event(events[ev_i], &last_sensor);
             fill_action_from_event(events[ev_i], &last_action, &last_action_id);
+            if (events[ev_i].type == "route.decision.v1") {
+                last_route = json_get(events[ev_i].raw, "handler") == "claude" ? 1 : 0;
+                last_utter[0] = json_number(events[ev_i].raw, "latency_ms", 0.f) / 1000.f;
+            }
+            if (events[ev_i].type == "route.outcome.v1") {
+                last_reward = events[ev_i].raw.find("\"success\":true") != std::string::npos ? 1.f : -0.5f;
+            }
+            if (events[ev_i].type == "route.followup.v1") {
+                auto kind = json_get(events[ev_i].raw, "followup");
+                if (kind == "thanks") {
+                    last_reward += 0.3f;
+                } else if (kind == "correction" || kind == "repeat") {
+                    last_reward -= 0.4f;
+                }
+            }
             ++ev_i;
         }
         Step step;
@@ -241,6 +259,9 @@ Dataset load_dataset(const std::string& dir, int image_size) {
         step.sensor = last_sensor;
         step.action_feat = last_action;
         step.action_id = last_action_id;
+        step.utterance = last_utter;
+        step.route_label = last_route;
+        step.route_reward = last_reward;
         if (nearest) {
             step.event_id = hash_bucket(nearest->type, kEventBuckets);
             if (step.action_id == 0) {
@@ -294,6 +315,12 @@ Dataset make_synthetic(int steps, int image_size, int anomaly_at) {
         Step step;
         step.sensor.assign(kSensor, 0.f);
         step.action_feat.assign(kActionFeat, 0.f);
+        step.utterance.assign(kUtter, 0.f);
+        bool reason = (t % 5) == 0;
+        step.route_label = reason ? 1 : 0;
+        step.utterance[0] = reason ? 1.2f : 0.2f;
+        step.utterance[1] = reason ? 1.f : 0.f;
+        step.route_reward = reason ? 0.8f : 0.6f;
         float brightness = t >= lights_at ? 0.12f : 1.0f;
         paint_frame(step.frame, image_size, 0.15f * static_cast<float>(t), brightness);
         auto& s = step.sensor;

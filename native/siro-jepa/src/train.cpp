@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -313,6 +314,86 @@ EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg) {
     auto t1 = std::chrono::steady_clock::now();
     report.cpu_step_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / reps;
 
+    // Decision head: imitate router labels, then outcome-weighted updates.
+    AdamW dopt;
+    dopt.lr = 2e-3f;
+    model.decide.add_params(&dopt);
+    int split = std::max(4, (n * 3) / 4);
+    auto train_decide = [&](int begin, int end, bool outcome_weighted) {
+        for (int i = begin; i < end; ++i) {
+            Tensor zi({1, kLatent});
+            for (int d = 0; d < kLatent; ++d) {
+                zi.data[static_cast<std::size_t>(d)] = z.data[static_cast<std::size_t>(i * kLatent + d)];
+            }
+            Tensor surprise({1, 1});
+            surprise.data[0] = static_cast<float>((err[static_cast<std::size_t>(i)] - mean) / std);
+            Tensor utter({1, kUtter});
+            const auto& uf = data.steps[static_cast<std::size_t>(i)].utterance;
+            for (int d = 0; d < kUtter; ++d) {
+                utter.data[static_cast<std::size_t>(d)] = d < static_cast<int>(uf.size()) ? uf[static_cast<std::size_t>(d)] : 0.f;
+            }
+            Tensor logits = model.decide.forward(zi, surprise, utter);
+            float m = std::max(logits.data[0], logits.data[1]);
+            float e0 = std::exp(logits.data[0] - m);
+            float e1 = std::exp(logits.data[1] - m);
+            float p0 = e0 / (e0 + e1);
+            float p1 = e1 / (e0 + e1);
+            int label = data.steps[static_cast<std::size_t>(i)].route_label;
+            float weight = 1.f;
+            if (outcome_weighted) {
+                weight = std::max(0.1f, data.steps[static_cast<std::size_t>(i)].route_reward);
+            }
+            Tensor g({1, 2});
+            g.grad = {weight * (p0 - (label == 0 ? 1.f : 0.f)), weight * (p1 - (label == 1 ? 1.f : 0.f))};
+            model.decide.zero_grad();
+            model.decide.backward(g);
+            dopt.step_once();
+        }
+    };
+    for (int e = 0; e < 12; ++e) {
+        train_decide(0, split, false);
+    }
+    for (int e = 0; e < 6; ++e) {
+        train_decide(0, split, true);
+    }
+    auto eval_route = [&](int begin, int end) {
+        int correct = 0;
+        int total = 0;
+        double ece = 0;
+        for (int i = begin; i < end; ++i) {
+            Tensor zi({1, kLatent});
+            for (int d = 0; d < kLatent; ++d) {
+                zi.data[static_cast<std::size_t>(d)] = z.data[static_cast<std::size_t>(i * kLatent + d)];
+            }
+            Tensor surprise({1, 1});
+            surprise.data[0] = static_cast<float>((err[static_cast<std::size_t>(i)] - mean) / std);
+            Tensor utter({1, kUtter});
+            const auto& uf = data.steps[static_cast<std::size_t>(i)].utterance;
+            for (int d = 0; d < kUtter; ++d) {
+                utter.data[static_cast<std::size_t>(d)] = d < static_cast<int>(uf.size()) ? uf[static_cast<std::size_t>(d)] : 0.f;
+            }
+            Tensor logits = model.decide.forward(zi, surprise, utter);
+            int pred = logits.data[1] > logits.data[0] ? 1 : 0;
+            float m = std::max(logits.data[0], logits.data[1]);
+            float e0 = std::exp(logits.data[0] - m);
+            float e1 = std::exp(logits.data[1] - m);
+            float conf = std::max(e0, e1) / (e0 + e1);
+            int label = data.steps[static_cast<std::size_t>(i)].route_label;
+            correct += pred == label ? 1 : 0;
+            ece += std::fabs(conf - (pred == label ? 1.f : 0.f));
+            ++total;
+        }
+        return std::pair<double, double>{
+            total ? static_cast<double>(correct) / total : 0.0,
+            total ? ece / total : 0.0,
+        };
+    };
+    auto train_metrics = eval_route(0, split);
+    auto held = eval_route(split, n);
+    report.route_accuracy = train_metrics.first;
+    report.route_ece = held.second;
+    report.route_heldout = held.first;
+
     model.save(cfg.out_dir);
     std::ofstream metrics(cfg.out_dir + "/metrics.json");
     metrics << "{\n"
@@ -327,7 +408,10 @@ EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg) {
             << "  \"cpu_step_ms\": " << report.cpu_step_ms << ",\n"
             << "  \"predictor_params\": " << report.predictor_params << ",\n"
             << "  \"total_params\": " << report.total_params << ",\n"
-            << "  \"shadow_candidates\": " << report.shadow_candidates << "\n"
+            << "  \"shadow_candidates\": " << report.shadow_candidates << ",\n"
+            << "  \"route_accuracy\": " << report.route_accuracy << ",\n"
+            << "  \"route_heldout\": " << report.route_heldout << ",\n"
+            << "  \"route_ece\": " << report.route_ece << "\n"
             << "}\n";
     return report;
 }

@@ -18,6 +18,9 @@ requirement.
 - EMA target encoder. The online encoder predicts the target latent.
 - VICReg variance/covariance regularizer against collapse.
 - Value head that scores `(state, candidate motion)` in shadow mode only.
+- Decision head: latent + surprise + utterance features → expected value of
+  `local` vs `claude`. Trained first by imitating the current router, then by
+  outcome-weighted updates. Exported as `decision.sjep`.
 
 Total size is a few million parameters, well under 15M, and far below 1–2GB
 VRAM on an RTX 3050.
