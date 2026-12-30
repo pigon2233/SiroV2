@@ -3,7 +3,8 @@
 - Task: Investigate, verify, and fix five reliability issues (foreground/session concurrency, shared Claude budget, event-loop blocking/scheduler drift, shutdown/gesture threading, ESP32 HTTP relay timeout). Also search X for SIRO-related posts.
 - Owner: Cursor cloud agent
 - Time: 2026-12-30 UTC
-- Status: PARTIAL (implementation and targeted tests complete; full pytest has pre-existing environment failures)
+- Status: PARTIAL (P1 fixes plus Antigravity review fixes; CI pending on the new commit)
+- Follow-up: verify and fix the 13 Antigravity findings on the combined #18/#19/#21 stack.
 - Base SHA: `1b52b0292da187516ae56c0692485bad4988b3b6`
 - Branch: `cursor/p1-reliability-concurrency-7a4e`
 - Worktree: `/agent/repos/SiroV2`
@@ -12,6 +13,7 @@
 ## Owned paths
 
 - `src/siro/services/presentation/integrated.py`, `src/siro/services/presentation/gateway.py`
+- Review follow-up: `rust/siro-os/src/gpu.rs`, `scripts/start-siro-os`, `scripts/check`, `src/siro/services/audio/gsv_tts.py`, `src/siro/adapters/models/claude_cli.py`, `src/siro/brain/tasks_db.py`, `src/siro/companion/runtime.py`, `src/siro/agenda/core.py`, `src/siro/services/audio/local_stt.py`, `src/siro/services/audio/idle.py`, `rust/siro-companion/src/heartbeat_guard.rs`, `rust/siro-companion/src/py_bindings.rs`
 - `src/siro/adapters/models/router.py`
 - `src/siro/brain/runner.py`, `src/siro/brain/think.py`, `src/siro/brain/service.py`, `src/siro/brain/chat.py`, `src/siro/brain/heartbeat.py` (budget wiring only if needed)
 - `src/siro/services/tools/claude.py`
@@ -59,6 +61,21 @@ Commands and results (this environment):
 - Targeted pytest (`test_p1_reliability_concurrency.py` plus router/brain/gesture/ESP32/companion) pass
 - Full `uv run pytest`: 4001 passed, 65 failed, 128 skipped. Failures match this Ubuntu image: skill sandbox/`review_id`, missing `target/debug/siro-runtime` for some gates, pre-existing `test_profile_api.py`, and previously reported computer-use catalog mismatches. None of the new tests failed.
 - GitHub CI on `85d2261`: `python` failed `test_profile_api.py` (also fails on base PR #19) and `test_computer_use_router.py::test_recent_dialogue_makes_a_bare_follow_up_relevant`. The second failure was caused by `claude.ask` charging a process budget whenever CI set `SIRO_DATA_DIR`, exhausting the default 10-call window. `claude.ask` now charges only the budget installed by the gateway. Reproduced and fixed locally with `SIRO_DATA_DIR` set.
+
+## Antigravity review follow-up
+
+All 13 findings were checked against `f1e58ad` and were real. Fixes and `tests/unit/test_agy_review_fixes.py` are on this branch.
+
+Local verification after the review fixes:
+- `cargo test --manifest-path rust/siro-os/Cargo.toml --locked gpu` 7 passed
+- `cargo test --manifest-path rust/siro-companion/Cargo.toml --locked` 17 passed
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` pass
+- `uv run ruff format --check .` 902 files already formatted
+- `uv run ruff check .` pass
+- `uv run mypy` pass
+- Targeted review tests pass
+- Full `uv run pytest`: 4011 passed, 67 failed, 128 skipped. Failures match this Ubuntu image (skill sandbox, missing runtime binary, computer-use catalog, pre-existing `test_profile_api`). None of the new tests failed.
+- `siro-os` full `cargo test` still fails `vrma` because untracked `.vrma` assets are absent. `siro-os` clippy `-D warnings` still fails on the same pre-existing lints recorded in the P0 handoff.
 
 ## X search
 

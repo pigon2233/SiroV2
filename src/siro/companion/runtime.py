@@ -240,6 +240,7 @@ class CompanionRuntime:
         """Read remaining budget without consuming a call."""
         if not self.heartbeat_guard_active:
             return GuardCheckResult(allowed=True, reason="disabled")
+        self._roll_guard_day(now)
         if is_proactive_or_background and self.is_quiet_hours(now):
             snapshot = self._guard_snapshot()
             return GuardCheckResult(
@@ -268,6 +269,12 @@ class CompanionRuntime:
             background_used=bg_used,
             background_limit=bg_lim,
         )
+
+    def _roll_guard_day(self, now: datetime) -> None:
+        assert self._guard is not None
+        roll = getattr(self._guard, "roll_day", None)
+        if callable(roll):
+            roll(now.isoformat())
 
     def _guard_snapshot(self) -> tuple[int, int, int, int]:
         assert self._guard is not None

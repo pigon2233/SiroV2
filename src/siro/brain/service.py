@@ -38,6 +38,9 @@ FLAG = "SIRO_BRAIN"
 TOOL = "brain.task"
 LABEL = "交給大腦處理"
 PENDING_SECONDS = 1800
+# Short delays still fire each crossed minute. Longer gaps (suspend/resume)
+# coalesce to the current minute so scheduled jobs cannot flood.
+MAX_SCHEDULER_CATCHUP_MINUTES = 3
 MAX_TASK = 2000
 MAX_BUBBLE = 700
 MAX_SPOKEN = 120
@@ -171,11 +174,6 @@ class BrainService:
             env_file=Path("/home/siro/siro/config/.env.local"),
         )
 
-    async def _store_call(self, method: str, /, *args: object, **kwargs: object) -> object:
-        if self.task_store is None:
-            return None
-        return await asyncio.to_thread(getattr(self.task_store, method), *args, **kwargs)
-
     def in_quota_cooldown(self) -> bool:
         """True when all workers are unavailable because Claude quota cooldown is active."""
         if any(runner.available() for runner in self.runners):
@@ -256,8 +254,10 @@ class BrainService:
                 if waiting is not None:
                     db_task_id = waiting.id
                     effective_resume = effective_resume or waiting.session_id
-                    self.task_store.requeue_task(waiting.id)
+                    self.task_store.requeue_task(waiting.id, owner_answer=True)
                     owner_answer = True
+                    if waiting.kind == "subtask" and waiting.parent_id:
+                        return self._resume_goal_job(waiting.parent_id, answer=task, answering=True)
             if db_task_id is None:
                 rec = self.task_store.create_task(
                     task, parent_id=parent_id, kind=kind, level=level, urgent=urgent
@@ -377,7 +377,14 @@ class BrainService:
         if self.task_store is None:
             return []
         recovered = self.task_store.recover_interrupted_tasks()
+        resumed_parents: set[str] = set()
+        started: list[TaskRecord] = []
         for rec in recovered:
+            if rec.kind == "subtask" and rec.parent_id:
+                if rec.parent_id not in resumed_parents:
+                    resumed_parents.add(rec.parent_id)
+                    self._resume_goal_job(rec.parent_id)
+                continue
             prompt_text = (
                 f"（系統重啟自動接續先前中斷的任務）原目標：{rec.goal}"
                 if rec.session_id or rec.attempts > 0
@@ -392,7 +399,8 @@ class BrainService:
                 resume_session_id=rec.session_id,
                 answering=False,
             )
-        return recovered
+            started.append(rec)
+        return started
 
     def tick_schedules(self, now: datetime | None = None) -> list[TaskRecord]:
         """Check cron schedules for `now`, creating & starting tasks for any due entries."""
@@ -455,16 +463,34 @@ class BrainService:
 
     async def run_scheduler_tick(self, now: datetime | None = None) -> None:
         current = now or self._scheduler_now()
-        minute_key = current.strftime("%Y-%m-%d %H:%M")
+        current_minute = current.replace(second=0, microsecond=0)
+        minute_key = current_minute.strftime("%Y-%m-%d %H:%M")
         last = getattr(self, "_last_scheduler_minute", "")
+        minutes: list[datetime] = []
         if last:
             cursor = datetime.strptime(last, "%Y-%m-%d %H:%M").replace(tzinfo=current.tzinfo)
-            while cursor < current.replace(second=0, microsecond=0):
-                cursor += timedelta(minutes=1)
-                await self._run_scheduler_minute(cursor)
+            missed = int((current_minute - cursor).total_seconds() // 60)
+            if missed > MAX_SCHEDULER_CATCHUP_MINUTES:
+                minutes = [current_minute]
+            else:
+                while cursor < current_minute:
+                    cursor += timedelta(minutes=1)
+                    minutes.append(cursor)
         elif minute_key != last:
-            await self._run_scheduler_minute(current)
-        self._last_scheduler_minute = current.strftime("%Y-%m-%d %H:%M")
+            minutes = [current]
+        done = getattr(self, "_scheduler_done_minutes", None)
+        if not isinstance(done, set):
+            done = set()
+            self._scheduler_done_minutes = done
+        for moment in minutes:
+            key = moment.strftime("%Y-%m-%d %H:%M")
+            if key in done:
+                continue
+            await self._run_scheduler_minute(moment)
+            done.add(key)
+            self._last_scheduler_minute = key
+        if not minutes:
+            self._last_scheduler_minute = minute_key
 
     async def _run_scheduler_minute(self, now: datetime) -> None:
         await self.drain_queued_tasks_async()
@@ -550,64 +576,140 @@ class BrainService:
                 )
                 for sub_goal, sub_level in parsed_items
             ]
-
-            prior_notes: list[str] = []
-            for idx, sub in enumerate(subtasks, start=1):
-                info["task"] = f"[大目標 {idx}/{len(subtasks)}] {sub.goal[:150]}"
-                context_prefix = ""
-                if prior_notes:
-                    context_prefix = "先前子任務成果：\n" + "\n".join(prior_notes[-3:]) + "\n\n"
-                sub_prompt = (
-                    f"（大目標：{parent.goal}；第 {idx}/{len(subtasks)} 步）\n"
-                    f"{context_prefix}本步驟目標：{sub.goal}"
-                )
-                runner = await self._acquire()
-                self.task_store.mark_running(sub.id)
-                try:
-                    sub_res = await self.run(
-                        sub_prompt,
-                        runner,
-                        task_id=sub.id,
-                        level=sub.level,
-                    )
-                finally:
-                    self._release(runner)
-
-                if sub_res.kind == "done":
-                    self.task_store.mark_done(sub.id, sub_res.text, session_id=sub_res.session_id)
-                    prior_notes.append(f"- 步驟 {idx} 完成：{sub_res.text[:200]}")
-                elif sub_res.kind == "needs_owner":
-                    self.task_store.mark_waiting_owner(
-                        sub.id, sub_res.question, session_id=sub_res.session_id
-                    )
-                    if self.deliver is not None:
-                        line = self.describe(sub_res)
-                        await self._deliver_safely(line[0], line[1], line[2])
-                    return
-                else:
-                    self.task_store.mark_failed(
-                        sub.id, sub_res.detail or sub_res.kind, session_id=sub_res.session_id
-                    )
-                    for remaining in subtasks[idx:]:
-                        current = self.task_store.get_task(remaining.id)
-                        if current is not None and current.status == "queued":
-                            self.task_store.mark_failed(
-                                remaining.id, "skipped: earlier subtask failed"
-                            )
-                    break
-
-            rolled = self.task_store.roll_up_parent(parent.id)
-            if rolled is not None and self.deliver is not None:
-                if rolled.status == "done":
-                    msg = f"大目標已完成：{parent.goal[:120]}\n{rolled.result[:500]}"
-                else:
-                    msg = f"大目標執行中斷：{parent.goal[:120]}\n原因：{rolled.error[:300]}"
-                await self._deliver_safely(msg[:MAX_BUBBLE], _spoken(msg), msg[:300])
+            await self._execute_goal_subtasks(parent, subtasks, info)
         except Exception:
             log.warning("brain goal execution failed", exc_info=True)
             current = self.task_store.get_task(parent.id)
             if current is None or current.status != "done":
                 self.task_store.mark_failed(parent.id, "unexpected goal execution error")
+
+    def _resume_goal_job(
+        self,
+        parent_id: str,
+        *,
+        answer: str | None = None,
+        answering: bool = False,
+    ) -> asyncio.Task[None]:
+        assert self.task_store is not None
+        parent = self.task_store.get_task(parent_id)
+        info: dict[str, object] = {
+            "id": parent_id,
+            "task": f"[大目標] {(parent.goal if parent is not None else parent_id)[:180]}",
+            "state": "running",
+            "since": time.time(),
+        }
+        job = asyncio.create_task(
+            self._resume_goal(parent_id, info, answer=answer, answering=answering),
+            name="siro-brain-goal",
+        )
+        self._tasks.add(job)
+        self._jobs[job] = info
+        job.add_done_callback(self._tasks.discard)
+        job.add_done_callback(lambda done: self._jobs.pop(done, None))
+        return job
+
+    async def _resume_goal(
+        self,
+        parent_id: str,
+        info: dict[str, object],
+        *,
+        answer: str | None = None,
+        answering: bool = False,
+    ) -> None:
+        assert self.task_store is not None
+        parent = self.task_store.get_task(parent_id)
+        if parent is None:
+            return
+        subtasks = self.task_store.list_subtasks(parent_id)
+        if not subtasks:
+            return
+        try:
+            await self._execute_goal_subtasks(
+                parent, subtasks, info, answer=answer, answering=answering
+            )
+        except Exception:
+            log.warning("brain goal resume failed", exc_info=True)
+            current = self.task_store.get_task(parent.id)
+            if current is None or current.status != "done":
+                self.task_store.mark_failed(parent.id, "unexpected goal resume error")
+
+    async def _execute_goal_subtasks(
+        self,
+        parent: TaskRecord,
+        subtasks: list[TaskRecord],
+        info: dict[str, object],
+        *,
+        answer: str | None = None,
+        answering: bool = False,
+    ) -> None:
+        assert self.task_store is not None
+        prior_notes: list[str] = []
+        pending_answer = answer
+        pending_answering = answering
+        for idx, sub in enumerate(subtasks, start=1):
+            current = self.task_store.get_task(sub.id) or sub
+            if current.status == "done":
+                prior_notes.append(f"- 步驟 {idx} 完成：{current.result[:200]}")
+                continue
+            if current.status == "failed":
+                break
+            if current.status == "waiting_owner" and not pending_answering:
+                return
+            info["task"] = f"[大目標 {idx}/{len(subtasks)}] {current.goal[:150]}"
+            context_prefix = ""
+            if prior_notes:
+                context_prefix = "先前子任務成果：\n" + "\n".join(prior_notes[-3:]) + "\n\n"
+            if pending_answering and pending_answer is not None:
+                sub_prompt = pending_answer
+            else:
+                sub_prompt = (
+                    f"（大目標：{parent.goal}；第 {idx}/{len(subtasks)} 步）\n"
+                    f"{context_prefix}本步驟目標：{current.goal}"
+                )
+            runner = await self._acquire(answering=pending_answering)
+            self.task_store.mark_running(current.id, increment_attempt=not pending_answering)
+            try:
+                sub_res = await self.run(
+                    sub_prompt,
+                    runner,
+                    task_id=current.id,
+                    resume_session_id=current.session_id,
+                    level=current.level,
+                    answering=pending_answering,
+                )
+            finally:
+                self._release(runner)
+            pending_answer = None
+            pending_answering = False
+
+            if sub_res.kind == "done":
+                self.task_store.mark_done(current.id, sub_res.text, session_id=sub_res.session_id)
+                prior_notes.append(f"- 步驟 {idx} 完成：{sub_res.text[:200]}")
+            elif sub_res.kind == "needs_owner":
+                self.task_store.mark_waiting_owner(
+                    current.id, sub_res.question, session_id=sub_res.session_id
+                )
+                if self.deliver is not None:
+                    line = self.describe(sub_res)
+                    await self._deliver_safely(line[0], line[1], line[2])
+                return
+            else:
+                self.task_store.mark_failed(
+                    current.id, sub_res.detail or sub_res.kind, session_id=sub_res.session_id
+                )
+                for remaining in subtasks[idx:]:
+                    leftover = self.task_store.get_task(remaining.id)
+                    if leftover is not None and leftover.status == "queued":
+                        self.task_store.mark_failed(remaining.id, "skipped: earlier subtask failed")
+                break
+
+        rolled = self.task_store.roll_up_parent(parent.id)
+        if rolled is not None and self.deliver is not None:
+            if rolled.status == "done":
+                msg = f"大目標已完成：{parent.goal[:120]}\n{rolled.result[:500]}"
+            else:
+                msg = f"大目標執行中斷：{parent.goal[:120]}\n原因：{rolled.error[:300]}"
+            await self._deliver_safely(msg[:MAX_BUBBLE], _spoken(msg), msg[:300])
 
     def _answering(self) -> bool:
         pending = self.pending_question
@@ -707,10 +809,14 @@ class BrainService:
                 info.update(state="running", since=time.time(), worker=runner.source)
             if self.task_store is not None and task_id is not None:
                 current = self.task_store.get_task(task_id)
-                if current is not None and current.attempts >= current.max_attempts:
+                if (
+                    current is not None
+                    and current.attempts >= current.max_attempts
+                    and not answering
+                ):
                     self.task_store.mark_failed(task_id, "max attempts exceeded")
                     return
-                self.task_store.mark_running(task_id)
+                self.task_store.mark_running(task_id, increment_attempt=not answering)
             try:
                 result = await self.run(
                     task,

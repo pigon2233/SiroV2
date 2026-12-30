@@ -189,6 +189,15 @@ class ClaudeBudget:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lock = asyncio.Lock()
 
+    def apply_limits(self, *, limit: int, daily_limit: int | None) -> None:
+        """Later callers may tighten or raise the shared process budget."""
+        if not 0 <= limit <= 200:
+            raise ValueError("Claude budget must be between 0 and 200 calls")
+        if daily_limit is not None and not 0 <= daily_limit <= 1000:
+            raise ValueError("Claude daily budget must be between 0 and 1000 calls")
+        self._limit = limit
+        self._daily_limit = daily_limit
+
     @property
     def limit(self) -> int:
         return self._limit
@@ -337,11 +346,14 @@ def shared_claude_budget(
     limit: int = DEFAULT_BUDGET,
     daily_limit: int | None = None,
     clock: Callable[[], datetime] | None = None,
+    update_limits: bool = True,
 ) -> ClaudeBudget:
     """Return the process-wide budget for `path`, creating it on first use."""
     resolved = path.expanduser().resolve()
     existing = _SHARED_BUDGETS.get(resolved)
     if existing is not None:
+        if update_limits:
+            existing.apply_limits(limit=limit, daily_limit=daily_limit)
         return existing
     budget = ClaudeBudget(resolved, limit=limit, daily_limit=daily_limit, clock=clock)
     _SHARED_BUDGETS[resolved] = budget
@@ -356,23 +368,32 @@ def shared_claude_budget_from_env(
 ) -> ClaudeBudget:
     values = os.environ if env is None else env
     root = data_dir or Path(values.get("SIRO_DATA_DIR", ".siro-data"))
-    limit = DEFAULT_BUDGET
-    raw_limit = values.get("SIRO_CLAUDE_BUDGET_CALLS")
-    if raw_limit:
-        try:
-            limit = int(raw_limit)
-        except ValueError:
-            limit = DEFAULT_BUDGET
+    limit = _clamped_int(values.get("SIRO_CLAUDE_BUDGET_CALLS"), DEFAULT_BUDGET, 0, 200)
     daily_limit: int | None = None
     raw_daily = values.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS")
     if raw_daily:
-        try:
-            daily_limit = int(raw_daily)
-        except ValueError:
-            daily_limit = None
-    return shared_claude_budget(
-        root / "claude-budget.json", limit=limit, daily_limit=daily_limit, clock=clock
+        daily_limit = _clamped_int(raw_daily, 30, 0, 1000)
+    explicit = bool(
+        (values.get("SIRO_CLAUDE_BUDGET_CALLS") or "").strip()
+        or (values.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS") or "").strip()
     )
+    return shared_claude_budget(
+        root / "claude-budget.json",
+        limit=limit,
+        daily_limit=daily_limit,
+        clock=clock,
+        update_limits=explicit,
+    )
+
+
+def _clamped_int(raw: str | None, default: int, low: int, high: int) -> int:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(low, min(high, value))
 
 
 def _provider_phrase(label: str) -> str:
@@ -851,10 +872,10 @@ def choose_conversation_model(
     claude_only = len(providers) == 1 and providers[0].kind == "claude"
     if len(providers) < 2 and not claude_only:
         return _legacy_choice(env)
-    limit = _bounded_int(env, "SIRO_CLAUDE_BUDGET_CALLS", DEFAULT_BUDGET, 0, 200)
+    limit = _clamped_int(env.get("SIRO_CLAUDE_BUDGET_CALLS"), DEFAULT_BUDGET, 0, 200)
     daily_limit: int | None = None
     if env.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS"):
-        daily_limit = _bounded_int(env, "SIRO_CLAUDE_DAILY_BUDGET_CALLS", 30, 0, 1000)
+        daily_limit = _clamped_int(env.get("SIRO_CLAUDE_DAILY_BUDGET_CALLS"), 30, 0, 1000)
     cooldown = _bounded_int(
         env, "SIRO_CLAUDE_RATE_LIMIT_COOLDOWN_SECONDS", DEFAULT_COOLDOWN_SECONDS, 0, 5 * 60 * 60
     )

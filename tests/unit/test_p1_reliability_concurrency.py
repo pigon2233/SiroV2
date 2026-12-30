@@ -305,7 +305,7 @@ def test_gesture_stop_does_not_drop_a_live_thread() -> None:
 
     def hang() -> None:
         started.set()
-        release.wait(5)
+        release.wait(30)
 
     controller = GestureController(devices_fn=lambda: [])
     thread = threading.Thread(target=hang, name="hang-gesture")
@@ -317,8 +317,10 @@ def test_gesture_stop_does_not_drop_a_live_thread() -> None:
     assert thread.is_alive()
     assert controller._thread is thread
     status = controller.start()
+    # A timed-out stop leaves the old thread alive with the stop flag set.
+    # start() must not pretend recognition resumed on that dying thread.
     assert controller._thread is thread
-    assert status.running is True
+    assert status.enabled is False
     release.set()
     thread.join(1)
 

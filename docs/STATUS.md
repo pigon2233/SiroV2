@@ -1,5 +1,13 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-30 — Antigravity review fixes on the P1 reliability stack
+
+- `siro-os-shell` no longer selects GL or CPU/software adapters for the VRM shader, and unspecified GPU preference leaves wgpu ranking alone.
+- `scripts/start-siro-os` no longer forces `SIRO_SHELL_GPU=igpu`, so `WGPU_POWER_PREF=high` can still select NVIDIA.
+- GSV cancel drains an in-flight reply even if cancellation hits `stdin.drain`; Claude success is checked before rate-limit wording; ThinkRunner shares the process budget file.
+- Scheduler catch-up is capped after long suspends; goal subtasks resume in order after an owner answer or restart; brain cancel kills the Claude process group.
+- Details: [collaboration/P1-RELIABILITY-CONCURRENCY-20261230.md](collaboration/P1-RELIABILITY-CONCURRENCY-20261230.md).
+
 ## 2026-12-30 — P1 concurrency, budget, shutdown, and ESP32 relay（stacked draft PR pending）
 
 - Same-session turns are serialized; foreground state always resets; `_finish_candidate` clears `_run_ids` even if cleanup raises.

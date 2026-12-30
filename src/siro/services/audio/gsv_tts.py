@@ -182,22 +182,21 @@ class GsvLocalTTS:
         spoken = prepare_spoken_text(text)
         async with self._lock:
             process: asyncio.subprocess.Process | None = None
-            wrote = False
+            sent = False
             try:
                 process = await self._ensure_worker()
                 assert process.stdin is not None
                 process.stdin.write((json.dumps({"text": spoken, "speed": rate}) + "\n").encode())
+                # Mark the request in flight before drain: cancellation during drain
+                # still leaves a reply that the next render would otherwise consume.
+                sent = True
                 await process.stdin.drain()
-                wrote = True
                 reply = await self._read_json(process, self._render_timeout)
             except asyncio.CancelledError:
                 # Keep the warm worker: drain the in-flight reply so it cannot become
-                # the next utterance. Kill only when the drain times out or the process died.
-                if wrote and process is not None and process.returncode is None:
-                    try:
-                        await self._read_json(process, self._render_timeout)
-                    except Exception:
-                        await self._kill()
+                # the next utterance. Shield the drain so a second cancel cannot skip it.
+                if sent and process is not None and process.returncode is None:
+                    await self._drain_cancelled_reply(process)
                 elif self._process is not None and not self.ready_info:
                     await self._kill()
                 raise
@@ -210,6 +209,19 @@ class GsvLocalTTS:
         if not audio.startswith(b"RIFF"):
             raise RuntimeError("GSV render returned no WAV")
         return audio
+
+    async def _drain_cancelled_reply(self, process: asyncio.subprocess.Process) -> None:
+        drain = asyncio.create_task(self._read_json(process, self._render_timeout))
+        try:
+            await asyncio.shield(drain)
+        except asyncio.CancelledError:
+            try:
+                await drain
+            except Exception:
+                await self._kill()
+            raise
+        except Exception:
+            await self._kill()
 
     async def warm(self) -> None:
         """Load the model and run one short sentence to prefill reference caches."""

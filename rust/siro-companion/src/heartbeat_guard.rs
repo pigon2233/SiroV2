@@ -183,6 +183,13 @@ impl HeartbeatGuard {
         self.decision(true, "snapshot", self.realtime_call_limit(), self.background_call_limit())
     }
 
+    pub fn roll_day(&mut self, now_rfc3339: &str) -> Result<(), String> {
+        let now = DateTime::parse_from_rfc3339(now_rfc3339)
+            .map_err(|e| format!("invalid RFC3339 timestamp '{now_rfc3339}': {e}"))?;
+        self.maybe_roll_day(now);
+        Ok(())
+    }
+
     fn decision(&self, allowed: bool, reason: &str, rt_limit: u32, bg_limit: u32) -> GuardDecision {
         GuardDecision {
             allowed,
@@ -268,5 +275,15 @@ mod tests {
         let fresh = guard.check_and_consume(BudgetLane::Realtime, day2, 0, false).unwrap();
         assert!(fresh.allowed);
         assert_eq!(fresh.realtime_used, 1);
+    }
+
+    #[test]
+    fn roll_day_resets_snapshot_counts_without_consuming() {
+        let mut guard = HeartbeatGuard::new(default_cfg("01:00", "08:00")).unwrap();
+        let day1 = "2026-12-15T15:00:00+08:00";
+        guard.check_and_consume(BudgetLane::Background, day1, 0, true).unwrap();
+        assert_eq!(guard.snapshot().background_used, 1);
+        guard.roll_day("2026-12-16T09:00:00+08:00").unwrap();
+        assert_eq!(guard.snapshot().background_used, 0);
     }
 }

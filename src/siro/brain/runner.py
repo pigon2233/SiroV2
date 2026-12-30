@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import signal
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -334,6 +335,7 @@ class BrainRunner:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=_STREAM_LIMIT,  # one stream-json line can carry a whole file
+                start_new_session=os.name != "nt",
             )
         except OSError as error:
             return BrainResult("unavailable", detail=f"cannot start: {error}")
@@ -343,14 +345,28 @@ class BrainRunner:
                 timeout=timeout,
             )
         except TimeoutError:
-            process.kill()
-            await process.wait()
+            await self._kill_process(process)
             return BrainResult("error", detail="timeout")
+        except asyncio.CancelledError:
+            await self._kill_process(process)
+            raise
         finally:
             TELEMETRY.clear(self.source)
         stdout = out.decode("utf-8", "replace")
         stderr = err.decode("utf-8", "replace")
         return self.parse(_result_line(stdout), stderr, process.returncode)
+
+    @staticmethod
+    async def _kill_process(process: asyncio.subprocess.Process) -> None:
+        if process.returncode is not None:
+            return
+        if os.name != "nt":
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        with contextlib.suppress(Exception):
+            await process.wait()
 
     @staticmethod
     async def _stream(

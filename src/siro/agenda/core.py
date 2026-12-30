@@ -374,7 +374,9 @@ class Agenda:
                     )
                     if not decision.allowed:
                         return {"spoke": None, "reason": decision.reason}
-            if not force and self._companion.heartbeat_guard_active:
+            own = item["kind"] == initiative.KIND  # already worded by her; do not rephrase
+            # Initiative already consumed one background call in before_ask.
+            if not force and self._companion.heartbeat_guard_active and not own:
                 budget = self._companion.check_llm_budget(
                     lane="background",
                     now=now,
@@ -382,7 +384,6 @@ class Agenda:
                 )
                 if not budget.allowed:
                     return {"spoke": None, "reason": budget.reason}
-            own = item["kind"] == initiative.KIND  # already worded by her; do not rephrase
             if item is proposal:
                 assert self._say_followup is not None
                 line = await self._say_followup(

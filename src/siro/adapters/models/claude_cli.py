@@ -110,14 +110,12 @@ def interpret_cli_result(result: Mapping[str, object], *, now: datetime | None =
     stdout = str(result.get("stdout") or "")
     stderr = str(result.get("stderr") or "")
     combined = f"{stdout}\n{stderr}"
-    if _RATE_LIMIT.search(combined):
-        raise ClaudeRateLimited(_retry_at(combined, now=moment))
     parsed = _load_json(stdout)
     if isinstance(parsed, dict):
         if parsed.get("is_error"):
             detail = str(parsed.get("result") or stderr)
-            if _RATE_LIMIT.search(detail):
-                raise ClaudeRateLimited(_retry_at(detail, now=moment))
+            if _RATE_LIMIT.search(detail) or _RATE_LIMIT.search(combined):
+                raise ClaudeRateLimited(_retry_at(detail or combined, now=moment))
             raise ClaudeCliError("claude cli failed")
         text = str(parsed.get("result") or "").strip()
         if text:
@@ -125,6 +123,8 @@ def interpret_cli_result(result: Mapping[str, object], *, now: datetime | None =
         raise ClaudeCliError("claude cli failed")
     if result.get("returncode") == 0 and stdout.strip():
         return stdout.strip()
+    if _RATE_LIMIT.search(combined):
+        raise ClaudeRateLimited(_retry_at(combined, now=moment))
     raise ClaudeCliError("claude cli failed")
 
 

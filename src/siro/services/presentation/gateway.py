@@ -3191,7 +3191,7 @@ def _run_gateway(
             data_dir,
             ask=ThinkRunner(
                 brain.runner.root,
-                data_dir / "initiative",
+                data_dir,
                 model=initiative_model or "haiku",
             ).ask,
             last_chat=lambda: last_chat_at(shared_store),
