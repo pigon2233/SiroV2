@@ -272,7 +272,6 @@ class BotApi:
         response = await self._client.post("/sendMessage", json={"chat_id": chat_id, "text": text})
         response.raise_for_status()
 
-
     async def download_file(self, file_id: str, dest_dir: Path, stem: str) -> Path:
         """Fetch a Telegram file into dest_dir (never logs the token-bearing URL)."""
 
@@ -475,7 +474,12 @@ class TelegramBridge:
             path = await self.api.download_file(file_id, self.inbox_dir, stem)  # type: ignore[attr-defined]
         except Exception as error:
             self._record(
-                "in", kind=kind, name=name, size=size, caption=caption, saved=None,
+                "in",
+                kind=kind,
+                name=name,
+                size=size,
+                caption=caption,
+                saved=None,
                 error=type(error).__name__,
             )
             await self._say(

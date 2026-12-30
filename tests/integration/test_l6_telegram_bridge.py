@@ -266,8 +266,12 @@ def test_files_are_read_summarised_and_limited(tmp_path):
                 }
             }
 
-        for update in (doc("csv", "a.csv"), doc("docx", "b.docx"), doc("mp4", "c.mp4"),
-                       doc("big", "d.pdf", telegram_files.MAX_DOWNLOAD_BYTES + 1)):
+        for update in (
+            doc("csv", "a.csv"),
+            doc("docx", "b.docx"),
+            doc("mp4", "c.mp4"),
+            doc("big", "d.pdf", telegram_files.MAX_DOWNLOAD_BYTES + 1),
+        ):
             await bridge.handle_update(update)
         await asyncio.gather(*bridge._reading)
 
