@@ -21,14 +21,48 @@ MAX_TEXT_BYTES = 400 * 1024  # larger text files are cut here
 MAX_EXTRACT_CHARS = 60_000
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 TEXT_EXT = {
-    ".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".log",
-    ".py", ".js", ".ts", ".html", ".css", ".sh", ".sql", ".xml", ".rs", ".go", ".java", ".c",
-    ".h", ".cpp", ".rb", ".php", ".tex",
+    ".txt",
+    ".md",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".jsonl",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".log",
+    ".py",
+    ".js",
+    ".ts",
+    ".html",
+    ".css",
+    ".sh",
+    ".sql",
+    ".xml",
+    ".rs",
+    ".go",
+    ".java",
+    ".c",
+    ".h",
+    ".cpp",
+    ".rb",
+    ".php",
+    ".tex",
 }
 OFFICE_EXT = {".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp"}
 UNSUPPORTED_EXT = {
-    ".mp3", ".wav", ".ogg", ".oga", ".m4a", ".flac",
-    ".mp4", ".mov", ".mkv", ".webm", ".avi",
+    ".mp3",
+    ".wav",
+    ".ogg",
+    ".oga",
+    ".m4a",
+    ".flac",
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".webm",
+    ".avi",
 }
 
 
@@ -62,8 +96,10 @@ def office_text(path: Path) -> str:
         elif path.suffix.lower() == ".docx":
             wanted = [n for n in names if n == "word/document.xml"]
         elif path.suffix.lower() == ".pptx":
-            wanted = sorted((n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
-                            key=lambda n: int(re.findall(r"\d+", n)[0]))
+            wanted = sorted(
+                (n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                key=lambda n: int(re.findall(r"\d+", n)[0]),
+            )
         else:  # xlsx: shared strings hold the cell text
             wanted = [n for n in names if n == "xl/sharedStrings.xml"]
         chunks = []
@@ -90,8 +126,13 @@ def prepare(path: Path) -> Readable:
                 return Readable("text", path, f"檔案較大（{size // 1024}KB），只讀前面 {max_kb}KB")
             return Readable("text", path)
         if ext == ".pdf":
-            result = subprocess.run(["pdftotext", "-layout", "-l", "60", str(path), "-"],
-                                    capture_output=True, text=True, timeout=60, check=False)
+            result = subprocess.run(
+                ["pdftotext", "-layout", "-l", "60", str(path), "-"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
             text = result.stdout.strip()
             if not text:
                 return Readable("failed", note="PDF 抽不出文字（可能是掃描圖片檔）")
