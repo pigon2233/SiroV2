@@ -63,31 +63,50 @@ Tensor randn(std::vector<int> shape, float scale, std::uint32_t* rng) {
     return t;
 }
 
+#if defined(__AVX2__)
+static float hsum256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 sum = _mm_add_ps(lo, hi);
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 0x1));
+    return _mm_cvtss_f32(sum);
+}
+
+static float dot_f32(const float* x, const float* y, int n) {
+    int p = 0;
+    __m256 acc = _mm256_setzero_ps();
+    for (; p + 8 <= n; p += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(x + p), _mm256_loadu_ps(y + p), acc);
+    }
+    float sum = hsum256(acc);
+    for (; p < n; ++p) {
+        sum += x[p] * y[p];
+    }
+    return sum;
+}
+#endif
+
 void gemm(int m, int n, int k, const float* a, const float* b, float* c, bool trans_b) {
     for (int i = 0; i < m; ++i) {
         for (int j = 0; j < n; ++j) {
-            float sum = 0.f;
-            if (!trans_b) {
-                int p = 0;
+            if (trans_b) {
 #if defined(__AVX2__)
-                __m256 acc = _mm256_setzero_ps();
-                for (; p + 8 <= k; p += 8) {
-                    __m256 va = _mm256_loadu_ps(a + i * k + p);
-                    __m256 vb = _mm256_loadu_ps(b + p * n + j);  // not contiguous if n!=1
-                    (void)vb;
-                    break;
-                }
-                (void)acc;
-#endif
-                for (; p < k; ++p) {
-                    sum += a[i * k + p] * b[p * n + j];
-                }
-            } else {
+                c[i * n + j] = dot_f32(a + i * k, b + j * k, k);
+#else
+                float sum = 0.f;
                 for (int p = 0; p < k; ++p) {
                     sum += a[i * k + p] * b[j * k + p];
                 }
+                c[i * n + j] = sum;
+#endif
+            } else {
+                float sum = 0.f;
+                for (int p = 0; p < k; ++p) {
+                    sum += a[i * k + p] * b[p * n + j];
+                }
+                c[i * n + j] = sum;
             }
-            c[i * n + j] = sum;
         }
     }
 }

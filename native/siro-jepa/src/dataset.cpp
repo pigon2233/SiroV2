@@ -328,7 +328,7 @@ Dataset make_synthetic(int steps, int image_size, int anomaly_at) {
         s[0] = t >= lights_at ? 0.01f : 0.55f;
         float range = 280.f;
         if (t >= approach_at) {
-            range = std::max(35.f, 280.f - 18.f * static_cast<float>(t - approach_at));
+            range = std::max(35.f, 280.f - 18.f * static_cast<float>(t - approach_at + 1));
         }
         s[1] = range / 400.f;
         s[2] = t >= approach_at ? 0.8f : 0.05f;

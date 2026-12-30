@@ -68,8 +68,8 @@ scripts/train-jepa train --dataset /tmp/siro-jepa-synth --out /tmp/siro-jepa-out
 
 `metrics.json` reports copy-last-state, linear predictor, randomly initialized
 predictor, trained predictor, surprise z-scores, CPU step latency, and parameter
-counts. Surprise should rise when lights switch off, someone approaches, or a
-visual anomaly is injected.
+counts. Rare lights-off, approach, and visual-jump transitions are held out of
+training. Surprise is a median/MAD z-score and should rise on those events.
 
 Laptop inference uses the exported `predictor.sjep` on CPU. The acceptance
 budget is under 5 ms per predictor step.

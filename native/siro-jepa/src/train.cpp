@@ -135,17 +135,71 @@ EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg) {
     model.add_params(&opt);
 
     int n = static_cast<int>(data.steps.size()) - 1;
+    std::vector<int> train_idx;
+    train_idx.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        int kind = data.steps[static_cast<std::size_t>(i + 1)].anomaly;
+        // Hold out rare lights-off / approach / visual jumps so surprise eval
+        // measures events the predictor was not trained to memorize.
+        if (kind == 1 || kind == 2 || kind == 3) {
+            continue;
+        }
+        train_idx.push_back(i);
+    }
+    auto gather_frames = [&](const std::vector<int>& idx, int start, int batch, int offset) {
+        int size = data.image_size;
+        Tensor t({batch, 3, size, size});
+        int width = 3 * size * size;
+        for (int b = 0; b < batch; ++b) {
+            const auto& frame = data.steps[static_cast<std::size_t>(idx[static_cast<std::size_t>(start + b)] + offset)].frame;
+            for (int i = 0; i < width; ++i) {
+                t.data[static_cast<std::size_t>(b * width + i)] = frame[static_cast<std::size_t>(i)];
+            }
+        }
+        return t;
+    };
+    auto gather_sensors = [&](const std::vector<int>& idx, int start, int batch, int offset) {
+        Tensor t({batch, kSensor});
+        for (int b = 0; b < batch; ++b) {
+            const auto& s = data.steps[static_cast<std::size_t>(idx[static_cast<std::size_t>(start + b)] + offset)].sensor;
+            for (int i = 0; i < kSensor; ++i) {
+                t.data[static_cast<std::size_t>(b * kSensor + i)] =
+                    i < static_cast<int>(s.size()) ? s[static_cast<std::size_t>(i)] : 0.f;
+            }
+        }
+        return t;
+    };
+    auto gather_feats = [&](const std::vector<int>& idx, int start, int batch) {
+        Tensor t({batch, kActionFeat});
+        for (int b = 0; b < batch; ++b) {
+            const auto& s = data.steps[static_cast<std::size_t>(idx[static_cast<std::size_t>(start + b)])].action_feat;
+            for (int i = 0; i < kActionFeat; ++i) {
+                t.data[static_cast<std::size_t>(b * kActionFeat + i)] =
+                    i < static_cast<int>(s.size()) ? s[static_cast<std::size_t>(i)] : 0.f;
+            }
+        }
+        return t;
+    };
+    auto gather_ids = [&](const std::vector<int>& idx, int start, int batch, int offset, bool action) {
+        std::vector<int> ids(static_cast<std::size_t>(batch));
+        for (int b = 0; b < batch; ++b) {
+            const auto& step = data.steps[static_cast<std::size_t>(idx[static_cast<std::size_t>(start + b)] + offset)];
+            ids[static_cast<std::size_t>(b)] = action ? step.action_id : step.event_id;
+        }
+        return ids;
+    };
+    const int n_train = static_cast<int>(train_idx.size());
     for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
-        for (int i = 0; i < n; i += cfg.batch) {
-            int b = std::min(cfg.batch, n - i);
-            Tensor frames = frames_batch(data, i, b);
-            Tensor next_frames = frames_batch(data, i + 1, b);
-            Tensor sensors = sensors_batch(data, i, b);
-            Tensor next_sensors = sensors_batch(data, i + 1, b);
-            Tensor feats = feat_batch(data, i, b);
-            auto ev = ids_batch(data, i, b, false);
-            auto evn = ids_batch(data, i + 1, b, false);
-            auto act_ids = ids_batch(data, i, b, true);
+        for (int i = 0; i < n_train; i += cfg.batch) {
+            int b = std::min(cfg.batch, n_train - i);
+            Tensor frames = gather_frames(train_idx, i, b, 0);
+            Tensor next_frames = gather_frames(train_idx, i, b, 1);
+            Tensor sensors = gather_sensors(train_idx, i, b, 0);
+            Tensor next_sensors = gather_sensors(train_idx, i, b, 1);
+            Tensor feats = gather_feats(train_idx, i, b);
+            auto ev = gather_ids(train_idx, i, b, 0, false);
+            auto evn = gather_ids(train_idx, i, b, 1, false);
+            auto act_ids = gather_ids(train_idx, i, b, 0, true);
 
             Tensor z = model.online.forward(frames, ev, sensors);
             Tensor z_next = model.target.forward(next_frames, evn, next_sensors);
@@ -161,7 +215,7 @@ EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg) {
             Tensor gv({b, 1});
             gv.grad.assign(static_cast<std::size_t>(b), 0.f);
             for (int j = 0; j < b; ++j) {
-                float target = data.steps[static_cast<std::size_t>(i + j)].outcome;
+                float target = data.steps[static_cast<std::size_t>(train_idx[static_cast<std::size_t>(i + j)])].outcome;
                 gv.grad[static_cast<std::size_t>(j)] = 2.f * (value.data[static_cast<std::size_t>(j)] - target) / static_cast<float>(b);
             }
 
@@ -251,12 +305,17 @@ EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg) {
         mean += err[static_cast<std::size_t>(i)];
     }
     mean /= n;
-    double var = 0;
-    for (double e : err) {
-        var += (e - mean) * (e - mean);
+    std::vector<double> ordered = err;
+    std::sort(ordered.begin(), ordered.end());
+    double median = ordered[static_cast<std::size_t>(n / 2)];
+    std::vector<double> abs_dev(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        abs_dev[static_cast<std::size_t>(i)] = std::fabs(err[static_cast<std::size_t>(i)] - median);
     }
-    double std = std::sqrt(var / std::max(1, n - 1) + 1e-12);
-    auto zscore = [&](int idx) { return idx >= 0 ? (err[static_cast<std::size_t>(idx)] - mean) / std : 0.0; };
+    std::sort(abs_dev.begin(), abs_dev.end());
+    double mad = abs_dev[static_cast<std::size_t>(n / 2)];
+    double std = std::max(1.4826 * mad, 1e-12);
+    auto zscore = [&](int idx) { return idx >= 0 ? (err[static_cast<std::size_t>(idx)] - median) / std : 0.0; };
     int anomaly = -1, lights = -1, approach = -1;
     double normal_sum = 0;
     for (int i = 0; i < n; ++i) {

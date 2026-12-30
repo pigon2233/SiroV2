@@ -4,7 +4,7 @@
 
 - 改為手寫 C++ JEPA：自有 tensor／反向傳播／AdamW／EMA target encoder／VICReg，不再依賴 LibTorch。ESP32 感測編碼與身體動作 action token、value head 影子評分保留。
 - ESP32 既有 BH1750 lux 會寫入事件日誌；超音波／CSI／LD2450 以 firmware 旗標預設關閉，開啟後走 `telemetry` topic。
-- 本機合成資料：predictor 3,739,904 參數、總參數 4,108,704；trained MSE 0.00628 < copy-last 0.0804、random 0.0788；surprise z 視覺 3.39、關燈 0.54、接近 3.34；CPU 單步 2.78 ms。有限差分梯度檢查通過。
+- 本機合成資料：predictor 3,739,904 參數、總參數 4,108,704。48-step 單元測試 trained MSE 0.00668 < copy-last 0.0790、random 0.0783；surprise z 視覺 187.4、關燈 32.9、接近 130.4；CPU 單步 0.83–1.27 ms。64-step CLI：trained 0.0103 < copy-last 0.0413、random 0.0530；surprise z 視覺 7.75、關燈 0.74、接近 2.03。訓練時 hold-out 罕見跳變，surprise 用 median/MAD z-score。有限差分梯度檢查通過。
 - 路由決策寫入 `route.decision.v1`／`route.outcome.v1`／`route.followup.v1`。決策頭在合成資料上 held-out 準確率 1.00、ECE 0.0005；`SIRO_ROUTE_SHADOW=1` 只記錄建議、不改現行路由。未上板驗證超音波／CSI／雷達，未用真實鏡頭資料訓練。見 [docs/JEPA_TRAIN.md](JEPA_TRAIN.md)。
 
 ## 2026-12-30 — JEPA-EVENTD（cursor/jepa-eventd-camera-0774）
