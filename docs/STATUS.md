@@ -11,6 +11,7 @@
 
 - 新增 C++ `siro-eventd`：統一 append-only JSONL 事件日誌、Unix socket 非阻塞寫入、容量輪替；攝影機預設常開、1 fps、CPU/V4L2、無 dGPU。
 - Python `siro.eventlog` 把既有事件來源接入；daemon 不在或佇列滿時丟棄並計數，不阻斷 Siro。
+- 筆電 ESP32 經 loopback 轉送的 live JSON（`src`/`fw`/`lux`/`distance_cm`/`csi_*`/`rssi`/`btn`/`temp_c`/`humidity`）寫入 `sensor.esp32.telemetry.v1`。
 - 操作與匯出見 [docs/EVENTD.md](EVENTD.md)。交接 [JEPA-EVENTD-20261230](collaboration/JEPA-EVENTD-20261230.md)。
 
 

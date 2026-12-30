@@ -31,8 +31,12 @@ rest of the log.
 
 ESP32 MQTT `state` is logged with parsed properties, including BH1750 lux.
 Optional `telemetry` messages add ultrasonic range, CSI summaries, and LD2450
-radar targets as `sensor.esp32.telemetry.v1`. Body motion from `siro-os` and the
-Python body adapter is logged as `body.clip.v1`, `body.expression.v1`,
+radar targets as `sensor.esp32.telemetry.v1`. The laptop ESP32 relay posts
+loopback JSON to `/v1/devices/esp32/events`. Besides the legacy
+`{device, event, lux}` contract, the event log accepts the live firmware object
+`{src, fw, lux, distance_cm, csi_ready, csi_motion, csi_score, rssi, btn,
+temp_c, humidity}` as the same telemetry event. Body motion from `siro-os` and
+the Python body adapter is logged as `body.clip.v1`, `body.expression.v1`,
 `body.gaze.v1`, and `body.pose.v1`.
 
 Routing decisions are logged as `route.decision.v1` with the utterance,
