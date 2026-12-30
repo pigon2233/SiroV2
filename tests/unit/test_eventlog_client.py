@@ -20,6 +20,21 @@ def test_emit_never_raises_when_daemon_is_absent(
     time.sleep(0.05)
 
 
+def test_reset_reconnects_after_socket_path_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SIRO_EVENTLOG", "1")
+    monkeypatch.setenv("SIRO_EVENTD_SOCKET", str(tmp_path / "missing.sock"))
+    client = EventLogClient()
+    client.start()
+    client.emit("test.before_reset.v1", "unit", {"ok": True})
+    client.reset()
+    assert client._thread is None
+    client.start()
+    assert client._thread is not None and client._thread.is_alive()
+    client.stop()
+
+
 def test_full_queue_increments_drop_counter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
