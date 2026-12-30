@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from siro.services.audio.tts import prepare_spoken_text
@@ -25,6 +26,23 @@ MAX_REPLY_BYTES = 64 * 1024 * 1024
 DEFAULT_REF_TEXT = "这部电影的配乐像是时光机，带我回到青春。"  # noqa: RUF001
 _WSL_MNT = re.compile(r"^/mnt/([a-zA-Z])/(.*)$")
 _LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
+_RAM_TRIM_TRUE = {"1", "true", "yes", "on"}
+
+
+def gsv_ram_trim_enabled(env: Mapping[str, str] | None = None) -> bool:
+    values = os.environ if env is None else env
+    return values.get("SIRO_GSV_RAM_TRIM", "").strip().lower() in _RAM_TRIM_TRUE
+
+
+def gsv_worker_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Copy the parent environment and apply opt-in glibc arena limits before spawn."""
+    worker_env = dict(os.environ if base is None else base)
+    if Path("/usr/share/nltk_data").is_dir() and not worker_env.get("NLTK_DATA"):
+        worker_env["NLTK_DATA"] = "/usr/share/nltk_data"
+    if gsv_ram_trim_enabled(worker_env):
+        worker_env.setdefault("MALLOC_ARENA_MAX", "2")
+        worker_env["SIRO_GSV_RAM_TRIM"] = "1"
+    return worker_env
 
 
 def is_git_lfs_pointer(path: Path) -> bool:
@@ -114,9 +132,7 @@ class GsvLocalTTS:
     async def _ensure_worker(self) -> asyncio.subprocess.Process:
         if self._process is not None and self._process.returncode is None:
             return self._process
-        worker_env = dict(os.environ)
-        if Path("/usr/share/nltk_data").is_dir() and not worker_env.get("NLTK_DATA"):
-            worker_env["NLTK_DATA"] = "/usr/share/nltk_data"
+        worker_env = gsv_worker_environment()
         self._stderr_tail = ""
         self._process = await asyncio.create_subprocess_exec(
             *self._command,

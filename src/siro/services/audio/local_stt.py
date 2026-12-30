@@ -77,17 +77,21 @@ class LocalWhisper:
         if self._lock.locked():
             raise RuntimeError("local speech worker is busy")
         async with self._lock:
-            process = await self._owned(self._ensure_worker(), self._startup_timeout)
-            result = await self._owned(self._exchange(process, wav, language), self._timeout)
-            if (
-                not isinstance(result, dict)
-                or not isinstance(result.get("text"), str)
-                or len(result["text"]) > 20_000
-                or not isinstance(result.get("language"), str)
-            ):
-                raise ValueError("invalid local speech response")
-            self._idle.touch()
-            return Transcript(result["text"].strip(), result["language"], True)
+            try:
+                process = await self._owned(self._ensure_worker(), self._startup_timeout)
+                result = await self._owned(self._exchange(process, wav, language), self._timeout)
+                if (
+                    not isinstance(result, dict)
+                    or not isinstance(result.get("text"), str)
+                    or len(result["text"]) > 20_000
+                    or not isinstance(result.get("language"), str)
+                ):
+                    raise ValueError("invalid local speech response")
+                return Transcript(result["text"].strip(), result["language"], True)
+            finally:
+                # Failed or invalid replies still loaded the worker; idle retirement
+                # must start even when the first call never produced a transcript.
+                self._idle.touch()
 
     async def _owned(self, work: Coroutine[Any, Any, _T], timeout: float) -> _T:
         """Run one worker exchange; cancellation or timeout retires the worker it used."""

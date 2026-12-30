@@ -21,8 +21,11 @@ if [[ -f "$fallback_flag" && -x "$script_dir/start-kiosk" ]]; then
   exec "$script_dir/start-kiosk"
 fi
 
-# Prefer AMD iGPU for Sway & wgpu so RTX 3050 stays dedicated to voice/inference
-if [[ -z "${WLR_DRM_DEVICES:-}" ]]; then
+# Prefer AMD/Intel iGPU for Sway & wgpu so RTX 3050 stays dedicated to voice/inference.
+# WLR_DRM_DEVICES only pins the compositor; siro-os-shell selects its own wgpu adapter.
+if [[ "${SIRO_SHELL_GPU:-}" == "nvidia" ]]; then
+  echo "$(date -Iseconds) SIRO_SHELL_GPU=nvidia; leaving WLR_DRM_DEVICES=${WLR_DRM_DEVICES:-<auto>}" >> "$log_file"
+elif [[ -z "${WLR_DRM_DEVICES:-}" ]]; then
   for card in /sys/class/drm/card[0-9]; do
     [[ -d "$card" ]] || continue
     driver="$(basename "$(readlink -f "$card/device/driver" 2>/dev/null || true)" 2>/dev/null || true)"
@@ -33,6 +36,10 @@ if [[ -z "${WLR_DRM_DEVICES:-}" ]]; then
     fi
   done
 fi
+if [[ -z "${SIRO_SHELL_GPU:-}" && -n "${WLR_DRM_DEVICES:-}" ]]; then
+  export SIRO_SHELL_GPU=igpu
+fi
+echo "$(date -Iseconds) SIRO_SHELL_GPU=${SIRO_SHELL_GPU:-<unset>} WLR_DRM_DEVICES=${WLR_DRM_DEVICES:-<auto>} WGPU_POWER_PREF=${WGPU_POWER_PREF:-<unset>}" >> "$log_file"
 
 # Wait briefly for siro-gateway.service on cold boot
 for _ in $(seq 1 60); do

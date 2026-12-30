@@ -1,5 +1,6 @@
 mod api;
 mod audio;
+mod gpu;
 mod ui;
 mod vrm;
 mod vrma;
@@ -71,13 +72,14 @@ fn locate_motions_dir() -> Option<PathBuf> {
 fn main() -> eframe::Result {
     let base_url =
         std::env::var("SIRO_GATEWAY_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SIRO OS")
             .with_app_id("siro-os-shell")
             .with_inner_size([1440.0, 900.0]),
         ..Default::default()
     };
+    gpu::apply_shell_gpu_preference(&mut native_options.wgpu_options);
 
     eframe::run_native(
         "SIRO OS",
@@ -90,6 +92,7 @@ fn main() -> eframe::Result {
             let mut loaded_vrm = None;
             let mut vrm_err = None;
             if let Some(rs) = &cc.wgpu_render_state {
+                gpu::log_selected_adapter(rs);
                 match locate_vrm_model() {
                     Some(path) => match VrmRenderer::load(
                         &path,

@@ -18,6 +18,8 @@ from siro.services.audio.gsv_tts import (
     GsvLocalTTS,
     _to_worker_arg,
     gsv_from_env,
+    gsv_ram_trim_enabled,
+    gsv_worker_environment,
     is_git_lfs_pointer,
 )
 from siro.services.audio.melo_tts import FallbackTTS
@@ -229,6 +231,43 @@ def test_settings_are_validated(tmp_path: Path) -> None:
             Path(sys.executable),
             ref_text="ref",
         )
+
+
+def test_gsv_ram_trim_is_opt_in_and_sets_malloc_arena_max() -> None:
+    assert gsv_ram_trim_enabled({}) is False
+    env = gsv_worker_environment({"PATH": "/usr/bin"})
+    assert "MALLOC_ARENA_MAX" not in env
+    trimmed = gsv_worker_environment({"SIRO_GSV_RAM_TRIM": "1", "PATH": "/usr/bin"})
+    assert trimmed["MALLOC_ARENA_MAX"] == "2"
+    preserved = gsv_worker_environment(
+        {"SIRO_GSV_RAM_TRIM": "1", "MALLOC_ARENA_MAX": "4", "PATH": "/usr/bin"}
+    )
+    assert preserved["MALLOC_ARENA_MAX"] == "4"
+
+
+def test_gsv_worker_malloc_trim_is_safe_noop_when_disabled_or_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "gsv_tts_worker.py"
+    spec = importlib.util.spec_from_file_location("gsv_tts_worker", path)
+    assert spec is not None and spec.loader is not None
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+    monkeypatch.delenv("SIRO_GSV_RAM_TRIM", raising=False)
+    assert worker.ram_trim_enabled() is False
+    assert worker.malloc_trim() is False
+    monkeypatch.setenv("SIRO_GSV_RAM_TRIM", "1")
+    monkeypatch.setattr(worker.os, "name", "nt")
+    assert worker.malloc_trim() is False
+    monkeypatch.setattr(worker.os, "name", "posix")
+
+    def missing_libc(_name: str) -> None:
+        raise OSError("libc missing")
+
+    monkeypatch.setattr(worker.ctypes, "CDLL", missing_libc)
+    assert worker.malloc_trim() is False
 
 
 def test_wsl_to_windows_path_conversion() -> None:

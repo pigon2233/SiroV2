@@ -279,6 +279,23 @@ async def test_event_category_is_not_inferred_from_text_or_reused_across_categor
 
 
 @pytest.mark.asyncio
+async def test_relevance_honors_host_cpu_gpu_layers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIRO_OLLAMA_MODEL", "gemma4:e4b")
+    monkeypatch.setenv("SIRO_OLLAMA_GPU_LAYERS", "0")
+    captured: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return tags()
+        captured.append(json.loads(request.content))
+        return response(YES)
+
+    adapter = OllamaMemoryRelevance(MODEL, DIGEST, transport=httpx.MockTransport(handle))
+    assert await adapter.select("drink", ITEMS) == (0,)
+    assert captured[0]["options"]["num_gpu"] == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("body", [None, [], "PRIVATE body", {}, {"message": None}])
 async def test_malformed_provider_shapes_fail_without_echoing_body(body: Any) -> None:
     def handle(request: httpx.Request) -> httpx.Response:
