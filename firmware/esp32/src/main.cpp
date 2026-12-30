@@ -10,12 +10,28 @@
 #include "secrets.h"
 #include "ota.h"  // After secrets.h: it reads SIRO_OTA_BASE_URL.
 #include "sensor_telemetry.h"
+#include "rich_telemetry.h"
 
 #ifndef SIRO_HAS_OLED
 #define SIRO_HAS_OLED 1  // Set to 0 in secrets.h to rule the display out as PIR noise.
 #endif
 #ifndef SIRO_OLED_ADDRESS
 #define SIRO_OLED_ADDRESS 0x3C
+#endif
+#ifndef SIRO_RICH_TELEMETRY
+#define SIRO_RICH_TELEMETRY 0
+#endif
+#ifndef SIRO_HAS_ULTRASONIC
+#define SIRO_HAS_ULTRASONIC 0
+#endif
+#ifndef SIRO_HAS_LD2450
+#define SIRO_HAS_LD2450 0
+#endif
+#ifndef SIRO_HAS_CSI
+#define SIRO_HAS_CSI 0
+#endif
+#if SIRO_HAS_CSI
+#include "esp_wifi.h"
 #endif
 
 // Sensors, display and local state run in loop() and never wait for the network. Wi-Fi, NTP,
@@ -28,6 +44,10 @@ struct Snapshot {
   bool lightValid = false;
   uint32_t pressCount = 0;
   float lux = 0.0f;
+  bool rangeValid = false;
+  float rangeCm = -1.0f;
+  RadarTarget radar[3];
+  CsiSummary csi;
   uint32_t seq = 0;  // Bumped whenever motion/button changes (publish immediately).
   // Diagnostics for the last 10 s window.
   uint32_t diagSeq = 0;
@@ -48,6 +68,9 @@ String lastCommandId;
 #endif
 constexpr time_t minimumSyncedTime = 1700000000;
 constexpr uint32_t sensorIntervalMs = 10000UL;
+constexpr uint32_t richLightIntervalMs = 500UL;
+constexpr uint32_t ultrasonicIntervalMs = 200UL;
+constexpr uint32_t telemetryIntervalMs = 500UL;
 constexpr uint32_t wifiRetryBaseMs = 5000UL;
 constexpr uint32_t wifiRetryMaxMs = 60000UL;
 constexpr uint32_t mqttRetryBaseMs = 5000UL;
@@ -73,6 +96,21 @@ uint32_t lastLoopMs = 0;
 uint32_t maxLoopGapMs = 0;
 float lastLux = 0.0f;
 bool lightValid = false;
+bool rangeValid = false;
+float lastRangeCm = -1.0f;
+uint32_t lastRangeRead = 0;
+RadarTarget lastRadar[3];
+CsiSummary lastCsi;
+float lastCsiEnergy = 0.0f;
+#if SIRO_HAS_LD2450
+HardwareSerial radarSerial(1);
+uint8_t radarBuf[kLd2450FrameBytes];
+uint8_t radarFill = 0;
+#endif
+#if SIRO_HAS_CSI
+portMUX_TYPE csiLock = portMUX_INITIALIZER_UNLOCKED;
+CsiSummary csiLive;
+#endif
 
 Snapshot readShared() {
   portENTER_CRITICAL(&snapshotLock);
@@ -106,6 +144,34 @@ void publishJson(const String &topic, JsonDocument &document, bool retain, uint8
   mqtt.print(payload);
   mqtt.endMessage();
 }
+
+#if SIRO_RICH_TELEMETRY
+void publishTelemetry(const Snapshot &snap) {
+  JsonDocument tel;
+  tel["observed_at_epoch"] = time(nullptr);
+  tel["millis"] = millis();
+  if (snap.lightValid) tel["lux"] = snap.lux;
+  if (snap.pirReady) tel["motion"] = snap.motion;
+  if (snap.rangeValid) tel["range_cm"] = snap.rangeCm;
+  JsonArray targets = tel["radar"].to<JsonArray>();
+  for (uint8_t i = 0; i < 3; ++i) {
+    JsonObject t = targets.add<JsonObject>();
+    t["present"] = snap.radar[i].present;
+    t["x_cm"] = snap.radar[i].x_cm;
+    t["y_cm"] = snap.radar[i].y_cm;
+    t["speed_cms"] = snap.radar[i].speed_cms;
+  }
+  if (snap.csi.valid) {
+    JsonObject csi = tel["csi"].to<JsonObject>();
+    csi["amp_mean"] = snap.csi.amp_mean;
+    csi["amp_var"] = snap.csi.amp_var;
+    csi["motion_energy"] = snap.csi.motion_energy;
+    JsonArray bins = csi["bins"].to<JsonArray>();
+    for (uint8_t i = 0; i < kCsiSummaryBins; ++i) bins.add(snap.csi.bins[i]);
+  }
+  publishJson(prefix + "telemetry", tel, false, 0);
+}
+#endif
 
 void publishState(const Snapshot &snap) {
   JsonDocument state;
@@ -228,6 +294,9 @@ void netTask(void *) {
   uint32_t nextMqttTry = 0;
   uint32_t mqttDownSince = millis();
   uint32_t lastStatePublish = 0;
+#if SIRO_RICH_TELEMETRY
+  uint32_t lastTelemetryPublish = 0;
+#endif
   uint32_t lastOtaCheck = 0;
   uint32_t seenSeq = 0;
   uint32_t seenDiagSeq = 0;
@@ -275,6 +344,12 @@ void netTask(void *) {
         seenDiagSeq = snap.diagSeq;
         publishDiag(snap);
       }
+#if SIRO_RICH_TELEMETRY
+      if (sensorIntervalElapsed(now, lastTelemetryPublish, telemetryIntervalMs)) {
+        lastTelemetryPublish = now;
+        publishTelemetry(snap);
+      }
+#endif
       if (!otaCheckedOnce || sensorIntervalElapsed(now, lastOtaCheck, SIRO_OTA_CHECK_INTERVAL_MS)) {
         otaCheckedOnce = true;
         lastOtaCheck = now;
@@ -343,10 +418,38 @@ void setup() {
 #endif
   lightSensorReady = startLightSensor();
   lastLightRead = millis();
+#if SIRO_HAS_ULTRASONIC
+  pinMode(SIRO_ULTRASONIC_TRIG_PIN, OUTPUT);
+  pinMode(SIRO_ULTRASONIC_ECHO_PIN, INPUT);
+  digitalWrite(SIRO_ULTRASONIC_TRIG_PIN, LOW);
+#endif
+#if SIRO_HAS_LD2450
+  radarSerial.begin(256000, SERIAL_8N1, SIRO_LD2450_RX_PIN, SIRO_LD2450_TX_PIN);
+#endif
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);  // Modem sleep delayed/bunched uplink packets by several seconds.
   WiFi.begin(SIRO_WIFI_SSID, SIRO_WIFI_PASSWORD);
+#if SIRO_HAS_CSI
+  wifi_csi_config_t csiCfg = {};
+  csiCfg.lltf_en = true;
+  csiCfg.htltf_en = true;
+  csiCfg.stbc_htltf2_en = true;
+  csiCfg.ltf_merge_en = true;
+  csiCfg.channel_filter_en = true;
+  esp_wifi_set_csi_config(&csiCfg);
+  esp_wifi_set_csi_rx_cb(
+      [](void *, wifi_csi_info_t *info) {
+        if (info == nullptr || info->buf == nullptr || info->len <= 0) return;
+        CsiSummary summary;
+        summarizeCsiIq(info->buf, info->len, &summary, lastCsiEnergy);
+        portENTER_CRITICAL(&csiLock);
+        csiLive = summary;
+        portEXIT_CRITICAL(&csiLock);
+      },
+      nullptr);
+  esp_wifi_set_csi(true);
+#endif
   network.setTimeout(2);  // Seconds: bounds the TCP connect of MQTT attempts.
   configTime(0, 0, "pool.ntp.org");
   xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
@@ -365,7 +468,12 @@ void loop() {
   const bool motionChanged = pir.update(now, pirRaw);
   const bool buttonChanged = button.update(now, digitalRead(SIRO_BUTTON_PIN) == LOW);
   bool lightChanged = false;
-  if (sensorIntervalElapsed(now, lastLightRead, sensorIntervalMs)) {
+#if SIRO_RICH_TELEMETRY
+  const uint32_t lightPeriodMs = richLightIntervalMs;
+#else
+  const uint32_t lightPeriodMs = sensorIntervalMs;
+#endif
+  if (sensorIntervalElapsed(now, lastLightRead, lightPeriodMs)) {
     lastLightRead = now;
     if (!lightSensorReady) {
       lightSensorReady = startLightSensor();
@@ -384,6 +492,40 @@ void loop() {
       lightChanged = true;
     }
   }
+#if SIRO_HAS_ULTRASONIC
+  if (sensorIntervalElapsed(now, lastRangeRead, ultrasonicIntervalMs)) {
+    lastRangeRead = now;
+    digitalWrite(SIRO_ULTRASONIC_TRIG_PIN, LOW);
+    delayMicroseconds(2);
+    digitalWrite(SIRO_ULTRASONIC_TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(SIRO_ULTRASONIC_TRIG_PIN, LOW);
+    const uint32_t pulse = pulseIn(SIRO_ULTRASONIC_ECHO_PIN, HIGH, 25000UL);
+    const float cm = ultrasonicCmFromPulseUs(pulse);
+    rangeValid = cm > 0.0f;
+    if (rangeValid) lastRangeCm = cm;
+  }
+#endif
+#if SIRO_HAS_LD2450
+  while (radarSerial.available() > 0) {
+    const uint8_t b = static_cast<uint8_t>(radarSerial.read());
+    if (radarFill == 0 && b != 0xAA) continue;
+    radarBuf[radarFill++] = b;
+    if (radarFill >= kLd2450FrameBytes) {
+      RadarTarget parsed[3];
+      if (parseLd2450Frame(radarBuf, kLd2450FrameBytes, parsed)) {
+        for (uint8_t i = 0; i < 3; ++i) lastRadar[i] = parsed[i];
+      }
+      radarFill = 0;
+    }
+  }
+#endif
+#if SIRO_HAS_CSI
+  portENTER_CRITICAL(&csiLock);
+  lastCsi = csiLive;
+  portEXIT_CRITICAL(&csiLock);
+  if (lastCsi.valid) lastCsiEnergy = lastCsi.amp_var;
+#endif
   if (motionChanged && pir.ready() && pir.motion()) face.react(FaceMood::Surprised, now, 3000);
   if (buttonChanged && button.down()) face.react(FaceMood::Happy, now, 2500);
   const bool diagDue = sensorIntervalElapsed(now, lastDiag, sensorIntervalMs);
@@ -395,6 +537,10 @@ void loop() {
     shared.pressCount = button.pressCount();
     shared.lightValid = lightValid;
     shared.lux = lastLux;
+    shared.rangeValid = rangeValid;
+    shared.rangeCm = lastRangeCm;
+    for (uint8_t i = 0; i < 3; ++i) shared.radar[i] = lastRadar[i];
+    shared.csi = lastCsi;
     if (motionChanged || buttonChanged) ++shared.seq;
     if (diagDue) {
       lastDiag = now;

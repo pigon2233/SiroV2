@@ -1,5 +1,6 @@
 mod api;
 mod audio;
+mod eventlog;
 mod ui;
 mod vrm;
 mod vrma;

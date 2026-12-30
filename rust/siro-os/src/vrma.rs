@@ -1,4 +1,6 @@
+use crate::eventlog;
 use glam::{Quat, Vec3};
+use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -119,6 +121,7 @@ pub struct MotionController {
     emotion_weights: HashMap<String, f32>,
     reaction: Option<(String, f32, f32)>, // (expr, start, duration)
     mouth_smooth: f32,
+    last_pose_log_at: f32,
 }
 
 impl MotionController {
@@ -190,6 +193,7 @@ impl MotionController {
             emotion_weights: HashMap::new(),
             reaction: None,
             mouth_smooth: 0.0,
+            last_pose_log_at: -1.0,
         }
     }
 
@@ -200,6 +204,14 @@ impl MotionController {
     pub fn set_emotion(&mut self, emotion: &str, intensity: f32) {
         self.active_emotion = emotion.to_string();
         self.active_emotion_intensity = intensity.clamp(0.0, 1.0);
+        eventlog::emit(
+            "body.expression.v1",
+            "siro-os.vrma",
+            json!({
+                "name": self.active_emotion,
+                "intensity": self.active_emotion_intensity,
+            }),
+        );
     }
 
     pub fn perform(&mut self, name: &str, now: f32) {
@@ -266,6 +278,22 @@ impl MotionController {
             return;
         }
         let looping = override_loop.unwrap_or(clip.looping);
+        if let Some(cur) = &self.current {
+            let finished = self
+                .clips
+                .get(&cur.name)
+                .is_some_and(|c| !cur.looping && cur.elapsed >= c.duration);
+            eventlog::emit(
+                "body.clip.v1",
+                "siro-os.vrma",
+                json!({
+                    "name": cur.name,
+                    "phase": if finished { "end" } else { "interrupted" },
+                    "elapsed": cur.elapsed,
+                    "looping": cur.looping,
+                }),
+            );
+        }
         self.previous = self.current.take();
         self.current = Some(ActiveClip {
             name: name.to_string(),
@@ -273,6 +301,15 @@ impl MotionController {
             looping,
         });
         self.fade_elapsed = 0.0;
+        eventlog::emit(
+            "body.clip.v1",
+            "siro-os.vrma",
+            json!({
+                "name": name,
+                "phase": "start",
+                "looping": looping,
+            }),
+        );
     }
 
     fn desired_idle_clip(&self) -> &'static str {
@@ -420,6 +457,33 @@ impl MotionController {
 
         // Compute facial expressions (blink + lip-sync + gesture faces + emotion + sleep)
         let expressions = self.compute_expressions(now, dt, pose_signal, is_speaking, mouth_level);
+
+        if now - self.last_pose_log_at >= 0.25 {
+            self.last_pose_log_at = now;
+            let clip = self
+                .current
+                .as_ref()
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "none".to_string());
+            let mut bones = serde_json::Map::new();
+            for bone in ["hips", "spine", "chest", "head", "leftUpperArm", "rightUpperArm"] {
+                if let Some(q) = rotations.get(bone) {
+                    bones.insert(bone.to_string(), json!([q.x, q.y, q.z, q.w]));
+                }
+            }
+            eventlog::emit(
+                "body.pose.v1",
+                "siro-os.vrma",
+                json!({
+                    "clip": clip,
+                    "emotion": self.active_emotion,
+                    "emotion_intensity": self.active_emotion_intensity,
+                    "bones": bones,
+                    "expressions": expressions,
+                    "hz": 4,
+                }),
+            );
+        }
 
         SampledPose {
             rotations,

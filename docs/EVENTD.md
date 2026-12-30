@@ -29,6 +29,12 @@ Frames are JPEGs under `frames/`. Each stored frame also emits `camera.frame.v1`
 with the relative path and the same clocks, so export can align vision with the
 rest of the log.
 
+ESP32 MQTT `state` is logged with parsed properties, including BH1750 lux.
+Optional `telemetry` messages add ultrasonic range, CSI summaries, and LD2450
+radar targets as `sensor.esp32.telemetry.v1`. Body motion from `siro-os` and the
+Python body adapter is logged as `body.clip.v1`, `body.expression.v1`,
+`body.gaze.v1`, and `body.pose.v1`.
+
 ## Build on Ubuntu
 
 ```bash

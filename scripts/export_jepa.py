@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 from pathlib import Path
 
 
@@ -39,13 +40,18 @@ def export_dataset(src: Path, dest: Path) -> dict[str, int]:
                 if isinstance(payload, dict):
                     rel = payload.get("path")
                     if isinstance(rel, str):
+                        src_frame = src / rel
+                        dest_rel = f"frames/{Path(rel).name}"
+                        if src_frame.is_file():
+                            (dest / "frames").mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src_frame, dest / dest_rel)
                         frames.append(
                             {
                                 "seq": event.get("seq"),
                                 "mono_ns": event.get("mono_ns"),
                                 "wall_time": event.get("wall_time"),
                                 "session_id": event.get("session_id"),
-                                "path": rel,
+                                "path": dest_rel,
                                 "width": payload.get("width"),
                                 "height": payload.get("height"),
                             }

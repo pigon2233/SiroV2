@@ -1,5 +1,12 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-30 — JEPA-LIBTORCH（cursor/jepa-libtorch-trainer-0774）
+
+- 新增 C++/LibTorch 離線 JEPA 訓練器：凍結畫面編碼器、ESP32 感測編碼器（lux、超音波、CSI、毫米波）、身體動作 action token、SIGReg、value head 影子評分。
+- ESP32 既有 BH1750 lux 會寫入事件日誌；超音波／CSI／LD2450 以 firmware 旗標預設關閉，開啟後走 `telemetry` topic。
+- `siro-os` 與 Python body adapter 記錄 clip／表情／視線／低頻姿勢。訓練與驗收見 [docs/JEPA_TRAIN.md](JEPA_TRAIN.md)。交接 [JEPA-LIBTORCH-20261230](collaboration/JEPA-LIBTORCH-20261230.md)。
+- 本機合成資料：predictor 7,297,536 參數；trained MSE 0.0105 < copy-last 0.0170 < random 0.0408；surprise z 視覺 3.76、關燈 3.38、接近 4.19；CPU 單步 1.79 ms。未上板驗證超音波／CSI／雷達，未用真實鏡頭資料訓練。
+
 ## 2026-12-30 — JEPA-EVENTD（cursor/jepa-eventd-camera-0774）
 
 - 新增 C++ `siro-eventd`：統一 append-only JSONL 事件日誌、Unix socket 非阻塞寫入、容量輪替；攝影機預設常開、1 fps、CPU/V4L2、無 dGPU。

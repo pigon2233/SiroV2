@@ -98,6 +98,12 @@ class WebSocketBodyTransport:
                 self._writer = None
 
 
+def _log_body_motion(event_type: str, payload: dict[str, object]) -> None:
+    from siro.eventlog import emit
+
+    emit(event_type, "body.adapter", payload)
+
+
 class MinimalWebBodyAdapter:
     """Maps Core body intents to renderer messages without retaining domain state."""
 
@@ -122,7 +128,17 @@ class MinimalWebBodyAdapter:
         if intent.motion == "server":
             # The reply's gestures already went out as body.gesture / look / emotion.
             message["motion"] = "server"
-        return await self._send(message)
+        ok = await self._send(message)
+        _log_body_motion(
+            "body.speech.v1",
+            {
+                "intent_id": intent.intent_id,
+                "generation_id": intent.generation_id,
+                "motion": intent.motion,
+                "accepted": ok,
+            },
+        )
+        return ok
 
     async def set_emotion(self, intent: EmotionIntent) -> bool:
         message: dict[str, object] = {
@@ -133,10 +149,15 @@ class MinimalWebBodyAdapter:
         }
         if isinstance(self._transport, WebSocketBodyTransport):
             self._transport.remember_emotion(message)
-        return await self._send(message)
+        ok = await self._send(message)
+        _log_body_motion(
+            "body.expression.v1",
+            {"name": intent.name, "intensity": intent.intensity, "accepted": ok},
+        )
+        return ok
 
     async def gesture(self, intent: GestureIntent) -> bool:
-        return await self._send(
+        ok = await self._send(
             {
                 "v": 1,
                 "type": "body.gesture",
@@ -144,14 +165,29 @@ class MinimalWebBodyAdapter:
                 "intensity": intent.intensity,
             }
         )
+        _log_body_motion(
+            "body.gesture.v1",
+            {
+                "name": intent.name,
+                "intensity": intent.intensity,
+                "phase": "start",
+                "accepted": ok,
+            },
+        )
+        return ok
 
     async def look(self, intent: LookIntent) -> bool:
-        return await self._send({"v": 1, "type": "body.look", "x": intent.x, "y": intent.y})
+        ok = await self._send({"v": 1, "type": "body.look", "x": intent.x, "y": intent.y})
+        _log_body_motion(
+            "body.gaze.v1",
+            {"x": intent.x, "y": intent.y, "accepted": ok},
+        )
+        return ok
 
     async def cancel(self, generation_id: str, reason: str = "cancelled") -> bool:
         if not generation_id:
             raise ValueError("generation id cannot be empty")
-        return await self._send(
+        ok = await self._send(
             {
                 "v": 1,
                 "type": "body.cancel",
@@ -159,6 +195,16 @@ class MinimalWebBodyAdapter:
                 "reason": reason,
             }
         )
+        _log_body_motion(
+            "body.gesture.v1",
+            {
+                "generation_id": generation_id,
+                "phase": "interrupted",
+                "reason": reason,
+                "accepted": ok,
+            },
+        )
+        return ok
 
     async def status(self) -> BodyStatus:
         connection = BodyConnection.ONLINE if self._transport.connected else BodyConnection.OFFLINE
