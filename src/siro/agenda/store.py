@@ -44,6 +44,17 @@ def save(data: Path, state: dict[str, Any]) -> None:
     temporary = target.with_suffix(".tmp")
     temporary.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(temporary, target)
+    from siro.eventlog import emit
+
+    emit(
+        "agenda.saved.v1",
+        "agenda.store",
+        {
+            "items": len(state["items"]),
+            "spoken": len(state["spoken"]),
+            "pending": sum(1 for item in state["items"] if item.get("status") == "pending"),
+        },
+    )
 
 
 def new_item(

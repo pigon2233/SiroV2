@@ -109,6 +109,22 @@ def _resolve_device_index(device: str, available: list[str]) -> int | str | None
     return chosen
 
 
+def latest_shared_bgr_frame() -> Any | None:
+    """Read the always-on eventd JPEG if present, so presence does not reopen V4L2."""
+    try:
+        from siro.eventlog.client import eventd_dir
+
+        path = eventd_dir() / "frames" / "latest.jpg"
+        if not path.is_file():
+            return None
+        import cv2  # type: ignore[import-not-found]
+
+        frame = cv2.imread(str(path))
+        return frame
+    except Exception:
+        return None
+
+
 def probe_camera_face(
     device: str = "auto",
     *,
@@ -118,13 +134,14 @@ def probe_camera_face(
     """Capture a single frame in RAM and count faces with MediaPipe (or OpenCV fallback)."""
     found = detect_video_devices() if devices is None else devices
     target = _resolve_device_index(device, found)
-    if target is None:
+    shared = latest_shared_bgr_frame()
+    if target is None and shared is None:
         return CameraProbeResult(
             camera_ok=False, backend="none", detail="未偵測到 /dev/video* 攝影機"
         )
 
     try:
-        import cv2  # type: ignore[import-not-found]
+        import cv2
     except ImportError:
         return CameraProbeResult(
             camera_ok=False,
@@ -132,23 +149,26 @@ def probe_camera_face(
             detail="尚未安裝 opencv-python-headless（請執行 setup-phase5-camera.sh）",
         )
 
-    cap: Any = cv2.VideoCapture(target)
-    if not cap.isOpened():
-        cap.release()
-        return CameraProbeResult(
-            camera_ok=False,
-            backend="opencv",
-            detail=f"無法開啟攝影機 {target}（請確認 siro 已加入 video 群組）",
-        )
-    try:
-        # Discard first frame (auto-exposure warm-up) and read one fresh frame in RAM
-        cap.read()
-        ok, frame = cap.read()
-    finally:
-        cap.release()
-
-    if not ok or frame is None:
-        return CameraProbeResult(camera_ok=False, backend="opencv", detail="無法從攝影機讀取畫面")
+    frame: Any = shared
+    if frame is None:
+        cap: Any = cv2.VideoCapture(target)
+        if not cap.isOpened():
+            cap.release()
+            return CameraProbeResult(
+                camera_ok=False,
+                backend="opencv",
+                detail=f"無法開啟攝影機 {target}（請確認 siro 已加入 video 群組）",
+            )
+        try:
+            # Discard first frame (auto-exposure warm-up) and read one fresh frame in RAM
+            cap.read()
+            ok, frame = cap.read()
+        finally:
+            cap.release()
+        if not ok or frame is None:
+            return CameraProbeResult(
+                camera_ok=False, backend="opencv", detail="無法從攝影機讀取畫面"
+            )
 
     # Prefer MediaPipe Tasks FaceDetector (MediaPipe 1.4+) when model is present
     face_model_candidates = (
@@ -303,6 +323,18 @@ class PresenceMonitor:
                 last_seen_at=self._last_seen_at,
                 absent_seconds=round(absent_sec, 1) if absent_sec is not None else None,
                 detail=probe.detail,
+            )
+            from siro.eventlog import emit
+
+            emit(
+                "presence.sample.v1",
+                "presence.detector",
+                {
+                    "present": self._snapshot.present,
+                    "face_count": self._snapshot.face_count,
+                    "camera_available": self._snapshot.camera_available,
+                    "backend": self._snapshot.backend,
+                },
             )
             return self._snapshot
 

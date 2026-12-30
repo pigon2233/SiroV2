@@ -294,6 +294,14 @@ class LocalEventBus:
                     enqueued += 1
                     if outcome is _EnqueueOutcome.EVICTED:
                         evicted += 1
+            from siro.eventlog import emit
+
+            emit(
+                event.type,
+                event.source,
+                event.model_dump(mode="json"),
+                session_id=event.session_id,
+            )
             return PublishResult(len(subscriptions), enqueued, rejected, evicted)
 
     async def _unsubscribe(self, subscription_id: int) -> None:

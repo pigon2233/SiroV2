@@ -687,6 +687,13 @@ class DecisionLoop:
                     return end("stopped", f"invalid:{action}")
             self.phase = "acting"
             result = await self._bridge.act(action)
+            from siro.eventlog import emit
+
+            emit(
+                "computer_use.action.v1",
+                "computer_use.loop",
+                {"action": str(action), "ok": bool(result.ok), "error": result.error},
+            )
             logged = _history_action(decision, observation, action)
             if not result.ok:
                 if result.error == "rate_limited" and rate_waits < MAX_RATE_WAITS:

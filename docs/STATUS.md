@@ -1,5 +1,13 @@
 # 狀態總覽（2026-10-24 整理；先看這裡，下面是由新到舊的時間序列紀錄）
 
+## 2026-12-30 — JEPA-EVENTD（cursor/jepa-eventd-camera-0774）
+
+- 新增 C++ `siro-eventd`：統一 append-only JSONL 事件日誌、Unix socket 非阻塞寫入、容量輪替；攝影機預設常開、1 fps、CPU/V4L2、無 dGPU。
+- Python `siro.eventlog` 把既有事件來源接入；daemon 不在或佇列滿時丟棄並計數，不阻斷 Siro。
+- 筆電 ESP32 經 loopback 轉送的 live JSON（`src`/`fw`/`lux`/`distance_cm`/`csi_*`/`rssi`/`btn`/`temp_c`/`humidity`）寫入 `sensor.esp32.telemetry.v1`。
+- 操作與匯出見 [docs/EVENTD.md](EVENTD.md)。交接 [JEPA-EVENTD-20261230](collaboration/JEPA-EVENTD-20261230.md)。
+
+
 ## 2026-12-20 — ASTRA-LOCAL-FOLLOWUP（feat/astra-opt，PARTIAL，LOCAL_ONLY / NOT PUSHED）
 
 - 新增選配本機有來源主動接話（`SIRO_AGENDA` + `SIRO_INITIATIVE=1` + `SIRO_INITIATIVE_MODEL=pups`），限 `candidate`、對話還原、本機 Pups 與 `SIRO_PUPS_FOREGROUND_PRIORITY=1` 同時成立時啟用；只取最近一筆已完成、無工具呼叫、未被記憶更正截斷的 `browser` 本機對話，十分鐘內不打斷、超過六小時不追問，發送前重驗在場與狀態，失敗或靜默皆不轉 Claude 也不補播。

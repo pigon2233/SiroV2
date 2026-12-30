@@ -158,6 +158,13 @@ class Esp32MqttSubscriber:
             if kind == "state":
                 if retained:  # Replayed state may be stale; the node republishes every 10 s.
                     return
+                from siro.eventlog import emit
+
+                emit(
+                    "sensor.mqtt.state.v1",
+                    "devices.mqtt",
+                    {"device_id": self._device_id, "bytes": len(payload)},
+                )
                 await self._projector.handle_state(self._device_id, payload)
             elif kind == "diag":
                 self._record_diag(payload)

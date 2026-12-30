@@ -305,16 +305,19 @@ class GestureController:
             if dev_name.startswith("video") and dev_name[5:].isdigit()
             else device_path
         )
-        cap: Any = cv2.VideoCapture(dev_idx)
-        if not cap.isOpened():
-            cap.release()
-            with self._lock:
-                self._enabled = False
-                self._error = f"無法開啟攝影機 {device_path}"
-            return
+        from siro.presence.detector import latest_shared_bgr_frame
 
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 320)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
+        cap: Any = None
+        if latest_shared_bgr_frame() is None:
+            cap = cv2.VideoCapture(dev_idx)
+            if not cap.isOpened():
+                cap.release()
+                with self._lock:
+                    self._enabled = False
+                    self._error = f"無法開啟攝影機 {device_path}"
+                return
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 320)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
 
         options = vision.GestureRecognizerOptions(
             base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
@@ -327,7 +330,13 @@ class GestureController:
             with vision.GestureRecognizer.create_from_options(options) as recognizer:
                 while not self._stop_event.is_set():
                     t0 = time.monotonic()
-                    ok, frame = cap.read()
+                    shared = latest_shared_bgr_frame()
+                    if shared is not None:
+                        ok, frame = True, shared
+                    elif cap is not None:
+                        ok, frame = cap.read()
+                    else:
+                        ok, frame = False, None
                     if ok and frame is not None:
                         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -350,4 +359,12 @@ class GestureController:
                 self._enabled = False
                 self._error = str(exc)[:200]
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()
+            from siro.eventlog import emit
+
+            emit(
+                "gesture.status.v1",
+                "presence.gestures",
+                {"enabled": self._enabled, "error": self._error},
+            )

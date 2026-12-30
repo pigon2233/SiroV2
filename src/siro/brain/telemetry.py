@@ -78,6 +78,19 @@ class Telemetry:
                 "ok": ok,
             }
         )
+        from siro.eventlog import emit
+
+        emit(
+            "brain.telemetry.v1",
+            "brain.telemetry",
+            {
+                "source": source,
+                "kind": kind,
+                "title": redact(title, 60),
+                "detail": redact(detail),
+                "ok": ok,
+            },
+        )
 
     def register(self, source: str) -> None:
         """Show an idle row for a worker before it ever runs."""

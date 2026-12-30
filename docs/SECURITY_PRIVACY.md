@@ -51,6 +51,7 @@ localhost 也不是自動可信；另一個本機程序可能連接 port。正�
 
 - 原始 mic frame：僅 ring buffer，正常結束立即丟棄；使用者明確開啟診斷錄音時另顯示指示與期限。
 - 原始 camera/screen capture：按需或變化觸發，分析完成後清理；不得默認加入 Memory。
+- 例外（2026-12-30，owner 要求 JEPA 訓練資料）：`siro-eventd` 可在本機以低幀率持續保存 JPEG 與事件 JSONL，預設開啟，可用 `SIRO_EVENTD_CAMERA=0` 關閉。這些檔案是 local_only 訓練資料，不寫入 Memory，並受容量輪替限制。
 - transcript/conversation：依 profile 保存；可設定不持久化單次對話。
 - observations：只保存建立 world/memory 所需欄位及 TTL；高頻 raw telemetry 做彙總。
 - memories/identity：直到使用者刪除或匯出後重置；保留 provenance/revision。

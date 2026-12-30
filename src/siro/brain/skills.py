@@ -213,6 +213,9 @@ class SkillLibrary:
         count = (int(prev) if isinstance(prev, int) else 0) + 1
         meta[slug] = {"use_count": count, "last_used_at": time.time()}
         self._save_meta(meta)
+        from siro.eventlog import emit
+
+        emit("skill.used.v1", "brain.skills", {"name": slug, "use_count": count})
 
     def delete_skill(self, name: str) -> bool:
         slug = validate_skill_name(name)

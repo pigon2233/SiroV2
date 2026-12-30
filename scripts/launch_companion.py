@@ -130,6 +130,17 @@ _ALLOWED_ENV_KEYS = frozenset(
         "SIRO_TELEGRAM_ALLOWED_CHAT_IDS",
         "SIRO_GATEWAY_URL",
         "SIRO_GATEWAY_PORT",
+        "SIRO_EVENTLOG",
+        "SIRO_EVENTD_AUTOSTART",
+        "SIRO_EVENTD_CAMERA",
+        "SIRO_EVENTD_CAMERA_FPS",
+        "SIRO_EVENTD_CAMERA_WIDTH",
+        "SIRO_EVENTD_CAMERA_SOURCE",
+        "SIRO_EVENTD_DIR",
+        "SIRO_EVENTD_MAX_BYTES",
+        "SIRO_EVENTD_MAX_FILE_BYTES",
+        "SIRO_CAMERA_DEVICE",
+        "SIRO_CAMERA_PRESENCE",
     }
 )
 
@@ -178,6 +189,9 @@ def main() -> None:
     os.chdir(root)
     selected = _selected_release(root)
     load_host_env(root)
+    from siro.eventlog import ensure_runtime
+
+    ensure_runtime()
     if not (
         os.environ.get("SIRO_OLLAMA_MODEL")
         or os.environ.get("SIRO_GEMINI_API_KEY")

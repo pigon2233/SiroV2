@@ -35,6 +35,20 @@ def record_event(
     sequence = int(cursor.lastrowid or 0)
     if sequence % 100 == 0:
         prune(connection)
+    from siro.eventlog import emit
+
+    emit(
+        "activity.change.v1",
+        "persistence.activity_events",
+        {
+            "seq": sequence,
+            "entity": entity,
+            "entity_id": entity_id,
+            "state": state,
+            "phase": phase,
+        },
+        session_id=session_id,
+    )
     return sequence
 
 

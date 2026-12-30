@@ -87,7 +87,19 @@ class LocalWhisper:
             ):
                 raise ValueError("invalid local speech response")
             self._idle.touch()
-            return Transcript(result["text"].strip(), result["language"], True)
+            transcript = Transcript(result["text"].strip(), result["language"], True)
+            from siro.eventlog import emit
+
+            emit(
+                "stt.transcript.v1",
+                "audio.stt.local",
+                {
+                    "text": transcript.text,
+                    "language": transcript.language,
+                    "wav_bytes": len(wav),
+                },
+            )
+            return transcript
 
     async def _owned(self, work: Coroutine[Any, Any, _T], timeout: float) -> _T:
         """Run one worker exchange; cancellation or timeout retires the worker it used."""

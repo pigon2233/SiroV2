@@ -118,7 +118,13 @@ pub fn validate_tag(tag: &str) -> Result<(), String> {
 pub fn verify_tag_in_repo(repo: &str, tag: &str) -> Result<(), String> {
     validate_tag(tag)?;
     let out = Command::new("git")
-        .args(["ls-remote", "--tags", "--refs", repo, &format!("refs/tags/{tag}")])
+        .args([
+            "ls-remote",
+            "--tags",
+            "--refs",
+            repo,
+            &format!("refs/tags/{tag}"),
+        ])
         .output()
         .map_err(|e| format!("failed to run git ls-remote against '{repo}': {e}"))?;
     if !out.status.success() {
@@ -730,15 +736,75 @@ mod tests {
         let repo = base.join("origin.git");
         let work = base.join("work");
         fs::create_dir_all(&work).unwrap();
-        assert!(Command::new("git").args(["init", "--bare", repo.to_str().unwrap()]).status().unwrap().success());
-        assert!(Command::new("git").args(["init"]).current_dir(&work).status().unwrap().success());
-        assert!(Command::new("git").args(["config", "user.email", "t@t"]).current_dir(&work).status().unwrap().success());
-        assert!(Command::new("git").args(["config", "user.name", "t"]).current_dir(&work).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", repo.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["init"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["config", "user.email", "t@t"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["config", "user.name", "t"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::write(work.join("README"), "hi").unwrap();
-        assert!(Command::new("git").args(["add", "."]).current_dir(&work).status().unwrap().success());
-        assert!(Command::new("git").args(["commit", "-m", "init"]).current_dir(&work).status().unwrap().success());
-        assert!(Command::new("git").args(["tag", "v0.1.99-laptop"]).current_dir(&work).status().unwrap().success());
-        assert!(Command::new("git").args(["push", repo.to_str().unwrap(), "HEAD:refs/heads/main", "refs/tags/v0.1.99-laptop"]).current_dir(&work).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .args(["add", "."])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["tag", "v0.1.99-laptop"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "push",
+                    repo.to_str().unwrap(),
+                    "HEAD:refs/heads/main",
+                    "refs/tags/v0.1.99-laptop"
+                ])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
 
         assert!(verify_tag_in_repo(repo.to_str().unwrap(), "v0.1.99-laptop").is_ok());
         assert!(verify_tag_in_repo(repo.to_str().unwrap(), "v0.1.404-laptop").is_err());
@@ -754,13 +820,21 @@ mod tests {
         fs::create_dir_all(r1.join("src")).unwrap();
         fs::write(r1.join("src/app.py"), "print('v1')").unwrap();
         fs::create_dir_all(r1.join("config/body-assets/siro-vrm")).unwrap();
-        fs::write(r1.join("config/body-assets/siro-vrm/model.vrm"), b"vrm-data").unwrap();
+        fs::write(
+            r1.join("config/body-assets/siro-vrm/model.vrm"),
+            b"vrm-data",
+        )
+        .unwrap();
         fs::create_dir_all(r1.join("models/vrm-renderer")).unwrap();
         fs::write(r1.join("models/vrm-renderer/index.html"), "<html>ok</html>").unwrap();
 
         make_release_readonly(&r1).unwrap();
         assert_eq!(
-            fs::metadata(r1.join("src/app.py")).unwrap().permissions().mode() & 0o222,
+            fs::metadata(r1.join("src/app.py"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o222,
             0
         );
         assert_eq!(

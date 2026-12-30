@@ -429,6 +429,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         owner_approved=args.owner_approved,
         stop_on_failure=args.stop_on_failure,
     )
+    from siro.eventlog import emit
+
+    emit(
+        "self_upgrade.gate.v1",
+        "self_upgrade.gate",
+        {"exit_code": report.exit_code, "ok": report.exit_code == EXIT_OK},
+    )
     payload = report.to_json()
     if args.report is not None:
         args.report.parent.mkdir(parents=True, exist_ok=True)

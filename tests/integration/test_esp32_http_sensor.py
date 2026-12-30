@@ -53,6 +53,17 @@ async def test_existing_http_events_project_with_source_and_expiry(tmp_path: Pat
     presence = await registry.room_presence("lab", now=now + timedelta(seconds=3))
     assert presence.status is WorldStatus.UNKNOWN and presence.present is None
 
+    live_at = now + timedelta(seconds=4)
+    await projector.handle(
+        b'{"src":"esp32","fw":"1.1.0","lux":40.0,"distance_cm":90.0,"csi_ready":true,'
+        b'"csi_motion":true,"csi_score":0.2,"rssi":-60,"btn":0,"temp_c":25.0,"humidity":48.0}',
+        now=live_at,
+    )
+    lux = await world.current("siro-node-01", "illuminance", now=live_at + timedelta(seconds=1))
+    motion = await world.current("siro-node-01", "motion", now=live_at + timedelta(seconds=1))
+    assert lux.observation is not None and lux.observation.value == 40.0
+    assert motion.observation is not None and motion.observation.value is True
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

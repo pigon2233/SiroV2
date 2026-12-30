@@ -1939,7 +1939,9 @@ def _run_gateway(
         Esp32HttpSensorProjector,
         http_sensor_descriptor,
         http_sensor_state_snapshot,
+        looks_like_live_esp32_telemetry,
         parse_http_sensor_event,
+        parse_live_esp32_telemetry,
     )
     from siro.services.devices.mqtt_subscriber import (
         Esp32MqttSubscriber,
@@ -2292,6 +2294,20 @@ def _run_gateway(
 
         async def project_and_recap(payload: bytes, *, now: datetime) -> None:
             await projector.handle(payload, now=now)
+            if looks_like_live_esp32_telemetry(payload):
+                parsed = parse_live_esp32_telemetry(payload)
+                lux = parsed.get("lux")
+                if (
+                    bedtime is not None
+                    and isinstance(lux, float)
+                    and bedtime.observe("light_update", lux, now)
+                ):
+
+                    async def recap() -> None:
+                        await controller.daily_recap()
+
+                    recap_tasks.append(asyncio.create_task(recap()))
+                return
             event, lux = parse_http_sensor_event(payload, device_id=device_id)
             if bedtime is not None and bedtime.observe(event, lux, now):
 
