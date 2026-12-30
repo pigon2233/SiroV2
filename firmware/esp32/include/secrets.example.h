@@ -29,3 +29,16 @@
 // This is a sensor-only node by default. Enable only after an LED is wired
 // and its GPIO is verified for the exact board variant.
 #define SIRO_HAS_LED 0
+
+// Optional JEPA training telemetry. Defaults keep the current PIR/BH1750/button
+// firmware unchanged. Enable only after the extra sensors are wired.
+// SIRO_RICH_TELEMETRY publishes siro/devices/<id>/telemetry at 2 Hz, including
+// BH1750 lux (sampled at 2 Hz instead of 10 s) plus any enabled extra sensors.
+#define SIRO_RICH_TELEMETRY 0
+#define SIRO_HAS_ULTRASONIC 0
+#define SIRO_ULTRASONIC_TRIG_PIN 6
+#define SIRO_ULTRASONIC_ECHO_PIN 7
+#define SIRO_HAS_LD2450 0
+#define SIRO_LD2450_RX_PIN 18
+#define SIRO_LD2450_TX_PIN 17
+#define SIRO_HAS_CSI 0

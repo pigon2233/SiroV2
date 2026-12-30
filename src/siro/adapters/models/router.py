@@ -437,7 +437,25 @@ class ModelRouter:
         cloud_open = request.privacy is Privacy.CLOUD_ALLOWED and self._cloud_enabled()
         secret = bool(_SENSITIVE.search(user_text(request)))
         chain, skip_reason, _reserved = await self._chain(decision, cloud_open, secret)
+        from siro.eventlog.routing import RouteTimer, shadow_consult
+
+        timer = RouteTimer()
+        utterance = user_text(request)
+        planned = chain[0].kind if chain else "none"
+        shadow = shadow_consult(utterance, planned)
         if not chain:
+            from siro.eventlog.routing import log_decision, log_outcome
+
+            log_decision(
+                utterance=utterance,
+                handler="none",
+                decision=decision,
+                latency_ms=timer.ms(),
+                quota_cost=0.0,
+                skip_reason=skip_reason,
+                shadow_handler=shadow,
+            )
+            log_outcome(handler="none", success=False, latency_ms=timer.ms())
             notice = self._no_provider_notice(secret, skip_reason)
             if notice:
                 await self._announce_text(request, notice)
@@ -467,6 +485,18 @@ class ModelRouter:
                     yield chunk
                 if not announced:
                     await self._announce(request, provider, skip_reason, groq_failed)
+                from siro.eventlog.routing import log_decision, log_outcome
+
+                log_decision(
+                    utterance=utterance,
+                    handler=provider.kind,
+                    decision=decision,
+                    latency_ms=timer.ms(),
+                    quota_cost=1.0 if provider.kind == "claude" else 0.0,
+                    skip_reason=skip_reason,
+                    shadow_handler=shadow,
+                )
+                log_outcome(handler=provider.kind, success=True, latency_ms=timer.ms())
                 return
             except PermissionError:
                 raise
@@ -486,6 +516,23 @@ class ModelRouter:
                 last_error = error
                 _LOG.warning("model provider %s failed before output", provider.kind)
         if last_error is not None:
+            from siro.eventlog.routing import log_decision, log_outcome
+
+            log_decision(
+                utterance=utterance,
+                handler=chain[-1].kind if chain else "none",
+                decision=decision,
+                latency_ms=timer.ms(),
+                quota_cost=0.0,
+                skip_reason=skip_reason,
+                shadow_handler=shadow,
+            )
+            log_outcome(
+                handler=chain[-1].kind if chain else "none",
+                success=False,
+                tool_error=True,
+                latency_ms=timer.ms(),
+            )
             raise last_error
         raise PermissionError("cloud egress requires cloud_allowed privacy")
 

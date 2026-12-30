@@ -705,6 +705,16 @@ impl VrmRenderer {
         self.look_target_yaw = dx * 0.42; // up to ~24 deg combined head+neck+eyes
         self.look_target_pitch = dy * 0.30; // positive = look UP
         self.look_last_active = now;
+        crate::eventlog::emit(
+            "body.gaze.v1",
+            "siro-os.vrm",
+            serde_json::json!({
+                "x": dx,
+                "y": dy,
+                "yaw": self.look_target_yaw,
+                "pitch": self.look_target_pitch,
+            }),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

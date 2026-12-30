@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+build="$root/native/siro-jepa/build"
+cmake -S "$root/native/siro-jepa" -B "$build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$build" --config Release -j"$(nproc 2>/dev/null || echo 2)"
+"$build/siro-jepa-test"

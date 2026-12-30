@@ -40,6 +40,13 @@ def mqtt_sensor_descriptor(device_id: str, *, location: str | None = None) -> De
             "illuminance": DeviceProperty(type="number", unit="lx"),
             "button_down": DeviceProperty(type="boolean"),
             "button_press_count": DeviceProperty(type="number"),
+            "range_cm": DeviceProperty(type="number", unit="cm"),
+            "csi_energy": DeviceProperty(type="number"),
+            "csi_variance": DeviceProperty(type="number"),
+            "radar_present": DeviceProperty(type="boolean"),
+            "radar_x": DeviceProperty(type="number", unit="cm"),
+            "radar_y": DeviceProperty(type="number", unit="cm"),
+            "radar_speed": DeviceProperty(type="number", unit="cm/s"),
         },
         actions={},
         availability_ttl_ms=_TTL_MS,
@@ -47,7 +54,20 @@ def mqtt_sensor_descriptor(device_id: str, *, location: str | None = None) -> De
     )
 
 
-_STATE_PROPERTIES = ("illuminance", "motion", "button_down", "button_press_count")
+_STATE_PROPERTIES = (
+    "illuminance",
+    "motion",
+    "button_down",
+    "button_press_count",
+    "range_cm",
+    "csi_energy",
+    "csi_variance",
+    "radar_present",
+    "radar_x",
+    "radar_y",
+    "radar_speed",
+)
+_TELEMETRY_MAX_BYTES = 4096
 
 
 async def mqtt_sensor_state_snapshot(
@@ -131,7 +151,11 @@ class Esp32MqttSubscriber:
                     self._host, self._port, username=self._username, password=self._password
                 ) as client:
                     prefix = f"siro/devices/{self._device_id}/"
-                    topics = [(prefix + "state", 1), (prefix + "availability", 1)]
+                    topics = [
+                        (prefix + "state", 1),
+                        (prefix + "availability", 1),
+                        (prefix + "telemetry", 0),
+                    ]
                     if self._diag_log is not None:
                         topics.append((prefix + "diag", 0))
                     await client.subscribe(topics)
@@ -160,12 +184,20 @@ class Esp32MqttSubscriber:
                     return
                 from siro.eventlog import emit
 
+                parsed_state = _parse_mqtt_object(payload)
+                properties = parsed_state.get("properties")
                 emit(
                     "sensor.mqtt.state.v1",
                     "devices.mqtt",
-                    {"device_id": self._device_id, "bytes": len(payload)},
+                    {
+                        "device_id": self._device_id,
+                        "bytes": len(payload),
+                        "properties": properties if isinstance(properties, dict) else {},
+                    },
                 )
                 await self._projector.handle_state(self._device_id, payload)
+            elif kind == "telemetry":
+                await self._handle_telemetry(payload, now=now)
             elif kind == "diag":
                 self._record_diag(payload)
             elif kind == "availability":
@@ -179,8 +211,38 @@ class Esp32MqttSubscriber:
                 await self._registry.set_availability(
                     self._device_id, availability, observed_at=now
                 )
-        except (ValueError, KeyError) as error:
+        except (ValueError, KeyError, json.JSONDecodeError) as error:
             _LOGGER.warning("ESP32 MQTT message rejected: %s", type(error).__name__)
+
+    async def _handle_telemetry(self, payload: bytes, *, now: datetime) -> None:
+        parsed = parse_esp32_telemetry(payload)
+        from siro.eventlog import emit
+
+        emit(
+            "sensor.esp32.telemetry.v1",
+            "devices.mqtt",
+            {"device_id": self._device_id, **parsed},
+        )
+        mapping = {
+            "lux": "illuminance",
+            "range_cm": "range_cm",
+            "csi_energy": "csi_energy",
+            "csi_variance": "csi_variance",
+            "radar_present": "radar_present",
+            "radar_x": "radar_x",
+            "radar_y": "radar_y",
+            "radar_speed": "radar_speed",
+            "motion": "motion",
+        }
+        for src, dest in mapping.items():
+            if src not in parsed:
+                continue
+            try:
+                await self._registry.record_property(
+                    self._device_id, dest, parsed[src], observed_at=now
+                )
+            except (KeyError, ValueError):
+                continue
 
     def _record_diag(self, payload: bytes) -> None:
         """Append one node diagnostics line (numbers/strings only) to a size-capped JSONL file."""
@@ -206,9 +268,99 @@ class Esp32MqttSubscriber:
             stream.write(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
+def _parse_mqtt_object(payload: bytes) -> dict[str, Any]:
+    if not payload or len(payload) > _TELEMETRY_MAX_BYTES:
+        raise ValueError("MQTT payload size is invalid")
+    parsed = json.loads(payload)
+    if not isinstance(parsed, dict):
+        raise ValueError("MQTT payload must be an object")
+    return parsed
+
+
+def _finite_number(value: object, *, lo: float, hi: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("expected a finite number")
+    measured = float(value)
+    if measured != measured or measured in (float("inf"), float("-inf")):
+        raise ValueError("expected a finite number")
+    if not lo <= measured <= hi:
+        raise ValueError("number out of range")
+    return measured
+
+
+def parse_esp32_telemetry(payload: bytes) -> dict[str, Any]:
+    """Validate a compact ESP32 telemetry object for the event log and World State."""
+
+    parsed = _parse_mqtt_object(payload)
+    out: dict[str, Any] = {}
+    if "lux" in parsed:
+        out["lux"] = _finite_number(parsed["lux"], lo=0.0, hi=65535 / 1.2)
+    if "range_cm" in parsed:
+        out["range_cm"] = _finite_number(parsed["range_cm"], lo=0.0, hi=800.0)
+    if "distance_cm" in parsed:
+        out["distance_cm"] = _finite_number(parsed["distance_cm"], lo=0.0, hi=800.0)
+        out["range_cm"] = out["distance_cm"]
+    if "motion" in parsed:
+        if type(parsed["motion"]) is not bool:
+            raise ValueError("motion must be boolean")
+        out["motion"] = parsed["motion"]
+    if "csi_motion" in parsed:
+        if type(parsed["csi_motion"]) is not bool:
+            raise ValueError("csi_motion must be boolean")
+        out["csi_motion"] = parsed["csi_motion"]
+        out["motion"] = parsed["csi_motion"]
+    if "csi_score" in parsed:
+        out["csi_score"] = _finite_number(parsed["csi_score"], lo=0.0, hi=1_000_000.0)
+        out["csi_energy"] = out["csi_score"]
+    if "csi_ready" in parsed:
+        if type(parsed["csi_ready"]) is not bool:
+            raise ValueError("csi_ready must be boolean")
+        out["csi_ready"] = parsed["csi_ready"]
+    if "rssi" in parsed:
+        out["rssi"] = _finite_number(parsed["rssi"], lo=-120.0, hi=0.0)
+    if "temp_c" in parsed:
+        out["temp_c"] = _finite_number(parsed["temp_c"], lo=-40.0, hi=85.0)
+    if "humidity" in parsed:
+        out["humidity"] = _finite_number(parsed["humidity"], lo=0.0, hi=100.0)
+    if "src" in parsed:
+        if parsed["src"] != "esp32":
+            raise ValueError("unknown telemetry source")
+        out["src"] = "esp32"
+    if "fw" in parsed:
+        fw = parsed["fw"]
+        if not isinstance(fw, str) or not fw or len(fw) > 32:
+            raise ValueError("invalid firmware version")
+        out["fw"] = fw
+    csi = parsed.get("csi")
+    if isinstance(csi, dict):
+        if "motion_energy" in csi:
+            out["csi_energy"] = _finite_number(csi["motion_energy"], lo=0.0, hi=1_000_000.0)
+        if "amp_var" in csi:
+            out["csi_variance"] = _finite_number(csi["amp_var"], lo=0.0, hi=1_000_000.0)
+        if "amp_mean" in csi:
+            out["csi_amp_mean"] = _finite_number(csi["amp_mean"], lo=0.0, hi=1_000_000.0)
+        bins = csi.get("bins")
+        if isinstance(bins, list):
+            out["csi_bins"] = [_finite_number(item, lo=0.0, hi=1_000_000.0) for item in bins[:16]]
+    radar = parsed.get("radar")
+    if isinstance(radar, list) and radar:
+        first = radar[0] if isinstance(radar[0], dict) else {}
+        present = bool(first.get("present"))
+        out["radar_present"] = present
+        if present:
+            out["radar_x"] = _finite_number(first.get("x_cm", 0.0), lo=-1000.0, hi=1000.0)
+            out["radar_y"] = _finite_number(first.get("y_cm", 0.0), lo=-1000.0, hi=1000.0)
+            out["radar_speed"] = _finite_number(first.get("speed_cms", 0.0), lo=-1000.0, hi=1000.0)
+        out["radar"] = radar[:3]
+    if not out:
+        raise ValueError("telemetry payload has no usable fields")
+    return out
+
+
 __all__ = [
     "Esp32MqttSubscriber",
     "ensure_mqtt_sensor",
     "mqtt_sensor_descriptor",
     "mqtt_sensor_state_snapshot",
+    "parse_esp32_telemetry",
 ]

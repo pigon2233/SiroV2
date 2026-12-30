@@ -62,3 +62,5 @@ rust/siro-companion/target/
 rust/siro-os/target/
 native/siro-eventd/build/
 native/siro-eventd/src/*.o
+native/siro-jepa/build/
+

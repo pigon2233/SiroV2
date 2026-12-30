@@ -29,10 +29,21 @@ Frames are JPEGs under `frames/`. Each stored frame also emits `camera.frame.v1`
 with the relative path and the same clocks, so export can align vision with the
 rest of the log.
 
-The laptop ESP32 relay posts loopback JSON to `/v1/devices/esp32/events`. Besides
-the legacy `{device, event, lux}` contract, the event log accepts the live
-firmware object `{src, fw, lux, distance_cm, csi_ready, csi_motion, csi_score,
-rssi, btn, temp_c, humidity}` as `sensor.esp32.telemetry.v1`.
+ESP32 MQTT `state` is logged with parsed properties, including BH1750 lux.
+Optional `telemetry` messages add ultrasonic range, CSI summaries, and LD2450
+radar targets as `sensor.esp32.telemetry.v1`. The laptop ESP32 relay posts
+loopback JSON to `/v1/devices/esp32/events`. Besides the legacy
+`{device, event, lux}` contract, the event log accepts the live firmware object
+`{src, fw, lux, distance_cm, csi_ready, csi_motion, csi_score, rssi, btn,
+temp_c, humidity}` as the same telemetry event. Body motion from `siro-os` and
+the Python body adapter is logged as `body.clip.v1`, `body.expression.v1`,
+`body.gaze.v1`, and `body.pose.v1`.
+
+Routing decisions are logged as `route.decision.v1` with the utterance,
+chosen handler, latency, and quota cost. Outcomes and the owner's next
+follow-up (`correction`, `repeat`, `thanks`, `silence`) are
+`route.outcome.v1` and `route.followup.v1`. `SIRO_ROUTE_SHADOW=1` logs
+what the decision head would choose without changing the live route.
 
 ## Build on Ubuntu
 

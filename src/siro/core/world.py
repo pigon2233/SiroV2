@@ -74,6 +74,7 @@ class WorldModel:
                 "confidence": observation.confidence,
                 "source_id": observation.source_id,
                 "became_current": recorded,
+                "value": observation.value,
             },
         )
         return recorded

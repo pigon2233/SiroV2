@@ -45,6 +45,9 @@ class SQLiteConversationRepository:
             {"turn_id": turn_id, "generation_id": generation_id, "text": user_text},
             session_id=session_id,
         )
+        from siro.eventlog.routing import log_followup
+
+        log_followup(user_text)
 
     async def finish_turn(self, result: TurnResult) -> None:
         def write(connection: sqlite3.Connection) -> None:

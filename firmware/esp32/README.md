@@ -12,7 +12,7 @@
 
 （以下為較早版本的說明，與本節衝突之處以本節為準。）
 
-使用者現有設備是 ESP32-S3 N16R8，接有 BH1750 光度感測器、PIR 人體動作感測器與一顆按鈕；**沒有 LED**。此版預設 `SIRO_HAS_LED 0`，因此不初始化 LED GPIO、不訂閱 `command`、不發布 `power`／`ack`。超音波感測器尚未安裝，不在本版讀取或宣稱驗收。
+使用者現有設備是 ESP32-S3 N16R8，接有 BH1750 光度感測器、PIR 人體動作感測器與一顆按鈕；**沒有 LED**。此版預設 `SIRO_HAS_LED 0`，因此不初始化 LED GPIO、不訂閱 `command`、不發布 `power`／`ack`。超音波、LD2450、CSI 預設關閉；在 `secrets.h` 設 `SIRO_HAS_ULTRASONIC`／`SIRO_HAS_LD2450`／`SIRO_HAS_CSI` 與 `SIRO_RICH_TELEMETRY` 後才會上報，供 JEPA 訓練對齊鏡頭與對話。未上板前不宣稱這些感測已驗收。
 
 複製 `include/secrets.example.h` 為被 Git 忽略的 `include/secrets.h`，填入每台裝置專用 Wi-Fi／MQTT 設定。範例依使用者先前 HTTP 草稿列出 PIR GPIO 5、按鈕 GPIO 4、BH1750 SDA GPIO 8／SCL GPIO 9、I²C 位址 `0x23`；刷機前核對實際板上標示與接線。這些 GPIO 在 [Espressif ESP32-S3 GPIO 文件](https://docs.espressif.com/projects/esp-idf/en/v6.0/esp32s3/api-reference/peripherals/gpio.html)中不是 S3 strapping pins。N16R8 為 16 MB QSPI flash／8 MB OPI PSRAM，依 [Espressif Arduino 模組表](https://docs.espressif.com/projects/arduino-esp32/en/latest/troubleshooting.html)設定專用編譯環境；仍須核實模組是 WROOM-1 N16R8 而非其他變體。
 
@@ -28,7 +28,7 @@ pio device monitor
 | 屬性 | 行為 |
 | --- | --- |
 | `motion` | PIR 暖機 60 秒後上報；以窗口內脈衝數／占空比判定並保持（見「目前狀態」）。`false` 僅表示目前未偵測動作，不表示無人。 |
-| `illuminance` | BH1750 每 10 秒讀取，原始值除以 1.2 得 lx；讀取失敗就省略。 |
+| `illuminance` | BH1750 每 10 秒讀取，原始值除以 1.2 得 lx；讀取失敗就省略。`SIRO_RICH_TELEMETRY=1` 時改 2 Hz，並另發 `telemetry` topic。 |
 | `button_down` | `INPUT_PULLUP`，按下為 true；穩定 50 ms 的變化即時上報。 |
 | `button_press_count` | 每次穩定按下加一；開機歸零，不能用它跨重啟計數，也不觸發動作或授權。 |
 
