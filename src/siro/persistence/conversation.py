@@ -37,6 +37,14 @@ class SQLiteConversationRepository:
             )
 
         await self._store.run_transaction(write)
+        from siro.eventlog import emit
+
+        emit(
+            "conversation.user_text.v1",
+            "persistence.conversation",
+            {"turn_id": turn_id, "generation_id": generation_id, "text": user_text},
+            session_id=session_id,
+        )
 
     async def finish_turn(self, result: TurnResult) -> None:
         def write(connection: sqlite3.Connection) -> None:
@@ -53,3 +61,10 @@ class SQLiteConversationRepository:
                 )
 
         await self._store.run_transaction(write)
+        from siro.eventlog import emit
+
+        emit(
+            "conversation.turn_finished.v1",
+            "persistence.conversation",
+            {"turn_id": result.turn_id, "state": result.state, "text": result.text},
+        )

@@ -82,6 +82,13 @@ class Esp32HttpSensorProjector:
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("sensor observation time must include a timezone")
         event, lux = parse_http_sensor_event(payload, device_id=self._device_id)
+        from siro.eventlog import emit
+
+        emit(
+            "sensor.http.event.v1",
+            "devices.http",
+            {"device_id": self._device_id, "event": event, "lux": lux},
+        )
         if event == "light_update":
             assert lux is not None
             await self._registry.record_property(

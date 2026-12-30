@@ -62,7 +62,21 @@ class WorldModel:
     async def observe(self, observation: WorldObservation) -> bool:
         """Record history; return whether this observation became current."""
 
-        return await self._repository.record(observation)
+        from siro.eventlog import emit
+
+        recorded = await self._repository.record(observation)
+        emit(
+            "world.observed.v1",
+            "core.world",
+            {
+                "entity_id": observation.entity_id,
+                "property": observation.property,
+                "confidence": observation.confidence,
+                "source_id": observation.source_id,
+                "became_current": recorded,
+            },
+        )
+        return recorded
 
     async def current(
         self,

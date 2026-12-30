@@ -24,12 +24,18 @@ class AudioSession:
             self.generation += 1
             self.active = playback
             self._hooks = list(cancel_hooks)
+            from siro.eventlog import emit
+
+            emit("tts.playback_started.v1", "audio.session", {"generation": self.generation})
             return self.generation
 
     async def barge_in(self) -> int:
         async with self._lock:
             await self._cancel_locked()
             self.generation += 1
+            from siro.eventlog import emit
+
+            emit("tts.barge_in.v1", "audio.session", {"generation": self.generation})
             return self.generation
 
     async def accept_audio(self, generation: int, chunk: bytes) -> bool:

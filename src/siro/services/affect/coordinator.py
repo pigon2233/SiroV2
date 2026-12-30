@@ -54,6 +54,14 @@ class AffectCoordinator:
         if event.session_id is None:
             raise ValueError("affect outcome events require a session")
         await self._store.record_event(event)
+        from siro.eventlog import emit
+
+        emit(
+            event.type,
+            "affect.coordinator",
+            event.model_dump(mode="json"),
+            session_id=event.session_id,
+        )
         if self._core_stance_enabled():
             return AffectResult(
                 state=AffectState("neutral", 0.0, 0.0, 0.0, "core_stance_active"),
@@ -110,6 +118,20 @@ class AffectCoordinator:
             result,
             source_id,
             algorithm_config=self._system.configuration(),
+        )
+        from dataclasses import asdict
+
+        from siro.eventlog import emit
+
+        emit(
+            "affect.state.v1",
+            "core.affect",
+            {
+                "emotion": result.state.emotion,
+                "mood": asdict(result.mood),
+                "drives": asdict(result.drives),
+            },
+            session_id=event.session_id,
         )
         return result
 

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bin="$root/native/siro-eventd/build/siro-eventd"
+if [[ ! -x "$bin" ]]; then
+  "$root/scripts/build-eventd"
+fi
+data_dir="${SIRO_EVENTD_DIR:-${SIRO_DATA_DIR:-$root/.siro-data}/eventd}"
+mkdir -p "$data_dir"
+exec "$bin" --data-dir "$data_dir" --socket "${SIRO_EVENTD_SOCKET:-$data_dir/eventd.sock}" "$@"

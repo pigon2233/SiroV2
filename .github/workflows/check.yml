@@ -20,7 +20,7 @@ jobs:
       - name: Install supported Linux sandbox prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends python3.14 bubblewrap libseccomp2 apparmor
+          sudo apt-get install --yes --no-install-recommends python3.14 bubblewrap libseccomp2 apparmor g++ make pkg-config libjpeg-dev
           sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
           /usr/bin/python3.14 -I -S -c 'import ctypes,sys; assert sys.version_info[:2] == (3,14); ctypes.CDLL("/usr/lib/x86_64-linux-gnu/libseccomp.so.2")'
           bwrap --unshare-all --die-with-parent --ro-bind / / --proc /proc --dev /dev /bin/true
@@ -53,6 +53,8 @@ jobs:
           export SIRO_RUNTIME_PROFILE=candidate
           export SIRO_OLLAMA_MODEL=synthetic-smoke
           export SIRO_WORKSPACE_ENABLED=0
+          export SIRO_EVENTD_AUTOSTART=0
+          export SIRO_EVENTD_CAMERA=0
           export SIRO_CONTEXT_SUMMARY_ENABLED=0
           export SIRO_MEMORY_ORGANIZATION_ENABLED=0
           uv run python -c "from siro.services.presentation.gateway import main; main()" &

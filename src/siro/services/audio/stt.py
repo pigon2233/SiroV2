@@ -57,11 +57,19 @@ class GroqWhisper:
             )
         response.raise_for_status()
         payload = response.json()
-        return Transcript(
+        transcript = Transcript(
             text=_trusted_text(payload),
             language=str(payload["language"]) if payload.get("language") else language,
             final=True,
         )
+        from siro.eventlog import emit
+
+        emit(
+            "stt.transcript.v1",
+            "audio.stt.groq",
+            {"text": transcript.text, "language": transcript.language, "wav_bytes": len(wav)},
+        )
+        return transcript
 
 
 def _trusted_text(payload: dict[str, object]) -> str:
@@ -93,4 +101,12 @@ class MockSpeechToText:
     async def transcribe(self, wav: bytes, *, language: str | None = None) -> Transcript:
         del wav
         self.calls += 1
-        return Transcript(self.text, language or self.language, True)
+        transcript = Transcript(self.text, language or self.language, True)
+        from siro.eventlog import emit
+
+        emit(
+            "stt.transcript.v1",
+            "audio.stt.mock",
+            {"text": transcript.text, "language": transcript.language},
+        )
+        return transcript

@@ -19,6 +19,7 @@ Windows／E 槽 WSL 的本機啟動方式見 [WSL 操作說明](docs/WSL_SETUP.m
 | [使用體驗與設定](docs/EXPERIENCE.md) | 首次設定、日常流程、畫面、錯誤與使用者控制 |
 | [安全與隱私](docs/SECURITY_PRIVACY.md) | 信任區、威脅模型、資料生命週期與 kill switches |
 | [目前進度](docs/STATUS.md) | 已完成內容、待辦與下次起點 |
+| [事件日誌與常開鏡頭](docs/EVENTD.md) | JEPA 訓練用 native eventd、建置、磁碟與匯出 |
 | [本機操作手冊](docs/OPERATIONS.md) | locked 安裝、user service、診斷、啟停、log retention、備份還原 |
 | [決策紀錄](docs/DECISIONS.md) | 暫定技術基線與變更歷史 |
 | [規劃完成度稽核](docs/PLANNING_AUDIT.md) | 逐項核對規劃需求與證據，區分規劃和產品狀態 |

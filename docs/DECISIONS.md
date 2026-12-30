@@ -1,5 +1,20 @@
 # 決策紀錄
 
+## JEPA-EVENTD / 2026-12-30 / accepted / append-only native event log + always-on camera
+
+Owner requested C/C++ collection of all Siro events and continuous low-rate camera
+frames for offline JEPA training. A native `siro-eventd` owns the append-only
+JSONL log and V4L2 capture. Python producers enqueue over a Unix socket and never
+block. Schema fields (`type`, `source`, `session_id`, optional `intent_id`,
+`mono_ns`, `wall_time`, `payload`) stay stable so later `core_state_ticks`,
+`intent_log`, and `autobiographical_events` can reuse the same envelope.
+
+Camera default is on at 1 fps, 320 px wide, CPU JPEG, kill switch
+`SIRO_EVENTD_CAMERA=0`. Frames stay local training artifacts and are not written
+into Memory. Presence/gestures read the daemon's latest JPEG while it holds the
+device. This is an owner-authorized exception to the previous on-demand camera
+rule in `docs/SECURITY_PRIVACY.md`.
+
 ## ASTRA-LOCAL-FOLLOWUP / 2026-12-20 / T20 本機主動接話
 
 沿用 `SIRO_AGENDA`、`SIRO_INITIATIVE=1`，明選 `SIRO_INITIATIVE_MODEL=pups` 時

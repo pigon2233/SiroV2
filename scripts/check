@@ -33,6 +33,12 @@ if [[ -f Cargo.toml ]]; then
   "$cargo_command" clippy --workspace --all-targets --locked -- -D warnings
 fi
 
+if ! pkg-config --exists libjpeg; then
+  echo "libjpeg development files are required to build siro-eventd" >&2
+  exit 2
+fi
+"$project_root/scripts/build-eventd"
+
 "$uv_command" run ruff format --check .
 "$uv_command" run ruff check .
 "$uv_command" run mypy

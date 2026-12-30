@@ -247,6 +247,9 @@ class GatewayHub:
         self._closing_tasks: set[asyncio.Task[None]] = set()
         self._terminal_fencing = False
         self._proposal_streams: dict[str, str] = {}
+        from siro.eventlog import ensure_runtime
+
+        ensure_runtime()
 
     def enable_terminal_fencing(self) -> None:
         self._terminal_fencing = True
@@ -293,6 +296,15 @@ class GatewayHub:
         await self.broadcast({"type": "speech_owner", "owner": self.speech_owner}, urgent=True)
 
     async def broadcast(self, message: dict[str, object], *, urgent: bool = False) -> None:
+        from siro.eventlog import emit
+
+        session = message.get("session_id")
+        emit(
+            f"presentation.{message.get('type', 'unknown')}.v1",
+            "gateway.hub",
+            dict(message),
+            session_id=session if isinstance(session, str) else None,
+        )
         if self._terminal_fencing:
             stream_id, proposal_id = message.get("stream_id"), message.get("proposal_id")
             if not isinstance(stream_id, str) and isinstance(proposal_id, str):
