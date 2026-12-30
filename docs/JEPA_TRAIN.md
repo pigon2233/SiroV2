@@ -1,47 +1,49 @@
-# C++ JEPA trainer
+# Hand-built C++ JEPA trainer
 
-Offline trainer for Siro's world model. Python is used only to export a frozen
-frame encoder. Training, evaluation, and laptop CPU inference run in
-`native/siro-jepa` with LibTorch.
+Offline trainer for Siro's world model. The core is our own C++ code: tensors,
+forward/backward passes, AdamW, EMA target encoder, and VICReg anti-collapse.
+LibTorch and PyTorch are not dependencies.
 
-The first data PR (`siro-eventd`) writes the append-only log. This trainer reads
-the exported dataset: JPEG frames, ESP32 telemetry, dialogue events, and Siro's
-own body-motion actions.
+Meta V-JEPA weights are optional and only a comparison baseline. If used, they
+go through `scripts/export_vjepa.py` as a one-off check, never as a training
+requirement.
 
 ## What is trained
 
-- Frozen frame encoder: V-JEPA 2 / 2.1 ViT-B when `scripts/export_vjepa.py` can
-  load the checkpoint; otherwise a tiny stand-in CNN.
-- Hand-written sensor encoder for the ESP32 modality: BH1750 lux, HC-SR04 range
-  in cm, Wi-Fi CSI summaries (amplitude mean/variance, motion energy, 8 bins),
-  HLK-LD2450 radar X/Y/speed.
-- Action encoder for Siro's body: VRMA clip name, start/end/interrupted,
-  expression, gaze, and a 4 Hz pose summary.
-- Action-conditioned predictor, about 8M parameters, latent size 256.
-- SIGReg anti-collapse loss (LeJEPA / LeWorldModel).
-- Value head that scores `(state, candidate motion)`. After training it writes
-  `shadow_values.jsonl` and does not execute motions.
+- Tiny conv encoder for low-res frames.
+- Small encoders for ESP32 sensors (lux, ultrasonic range, CSI summaries, radar)
+  and discrete events.
+- Action encoder for Siro body motion (clip, expression, gaze, pose features).
+- Action-conditioned predictor.
+- EMA target encoder. The online encoder predicts the target latent.
+- VICReg variance/covariance regularizer against collapse.
+- Value head that scores `(state, candidate motion)` in shadow mode only.
+
+Total size is a few million parameters, well under 15M, and far below 1–2GB
+VRAM on an RTX 3050.
 
 ## Build
 
 Ubuntu:
 
 ```bash
-sudo apt-get install --yes g++ cmake pkg-config libjpeg-dev libstdc++-12-dev unzip
+sudo apt-get install --yes g++ cmake pkg-config libjpeg-dev
 scripts/build-jepa
 ```
 
-Windows (MSVC, from a Developer prompt):
+Windows (MSVC):
 
 ```bat
-scripts\fetch-libtorch
-cmake -S native/siro-jepa -B native/siro-jepa/build -DCMAKE_PREFIX_PATH=%USERPROFILE%\.cache\siro-libtorch\libtorch
+cmake -S native/siro-jepa -B native/siro-jepa/build
 cmake --build native/siro-jepa/build --config Release
+native\siro-jepa\build\Release\siro-jepa-test.exe
 ```
 
-`scripts/fetch-libtorch` downloads the CPU LibTorch 2.5.1 cxx11 ABI build. CUDA
-is used automatically when `torch::cuda::is_available()` is true. The desktop
-target is an RTX 3050 8GB; this model is sized to fit in 1–2GB VRAM.
+CPU GEMM is hand-written, with AVX2 when the compiler enables it. CUDA + cuBLAS
+is optional: `-DSIRO_JEPA_CUDA=ON`. CI builds the CPU path only.
+
+`scripts/build-jepa` also runs finite-difference gradient checks for Linear and
+Conv2d.
 
 ## Dataset
 
@@ -49,9 +51,7 @@ target is an RTX 3050 8GB; this model is sized to fit in 1–2GB VRAM.
 uv run python scripts/export_jepa.py \
   --src "${SIRO_DATA_DIR:-.siro-data}/eventd" \
   --dest /tmp/siro-jepa-dataset
-uv run python scripts/export_vjepa.py --out /tmp/vjepa_encoder.pt --image-size 32
-scripts/train-jepa train --dataset /tmp/siro-jepa-dataset --out /tmp/siro-jepa-out \
-  --encoder /tmp/vjepa_encoder.pt --epochs 8
+scripts/train-jepa train --dataset /tmp/siro-jepa-dataset --out /tmp/siro-jepa-out --epochs 8
 ```
 
 Synthetic smoke set:
@@ -64,42 +64,28 @@ scripts/train-jepa train --dataset /tmp/siro-jepa-synth --out /tmp/siro-jepa-out
 ## Evaluation
 
 `metrics.json` reports copy-last-state, linear predictor, randomly initialized
-predictor, trained predictor, surprise z-scores, CPU step latency, and predictor
-parameter count. Surprise should rise when:
+predictor, trained predictor, surprise z-scores, CPU step latency, and parameter
+counts. Surprise should rise when lights switch off, someone approaches, or a
+visual anomaly is injected.
 
-- lights switch off (lux drop)
-- someone approaches (ultrasonic range / radar)
-- a visual anomaly is injected
-
-Laptop runtime loads `predictor.pt` on CPU with one thread. Batch-1 matmuls are
-faster without extra thread handoff. The acceptance budget is under 5 ms per
-step.
+Laptop inference uses the exported `predictor.sjep` on CPU. The acceptance
+budget is under 5 ms per predictor step.
 
 ## ESP32 telemetry flags
 
 Existing firmware still publishes BH1750 `illuminance` on
-`siro/devices/<id>/state` every 10 s. Rich training telemetry is off until
-`secrets.h` sets:
-
-| Flag | Default | Rate / notes |
-|---|---|---|
-| `SIRO_RICH_TELEMETRY` | 0 | `.../telemetry` at 2 Hz, lux sampled at 2 Hz |
-| `SIRO_HAS_ULTRASONIC` | 0 | HC-SR04, 5 Hz, TRIG/ECHO pins |
-| `SIRO_HAS_LD2450` | 0 | UART 256000, 10 Hz 30-byte frames |
-| `SIRO_HAS_CSI` | 0 | ESP-IDF CSI callback, summarised on device |
-
-The MQTT subscriber logs `sensor.esp32.telemetry.v1` with the same clocks as
-camera frames.
+`siro/devices/<id>/state` every 10 s. Rich training telemetry stays off until
+`secrets.h` sets `SIRO_RICH_TELEMETRY`, and optionally `SIRO_HAS_ULTRASONIC`,
+`SIRO_HAS_LD2450`, and `SIRO_HAS_CSI`.
 
 ## Body motion
 
 `rust/siro-os` logs `body.clip.v1`, `body.expression.v1`, `body.gaze.v1`, and
-`body.pose.v1`. The Python body adapter logs the same action family. Logging
-never blocks the renderer or Core.
+`body.pose.v1`. The Python body adapter logs the same action family.
 
 ## Papers used
 
-- Balestriero & LeCun, LeJEPA, arXiv:2511.08544 (SIGReg).
-- Maes, Le Lidec, Scieur, LeCun, Balestriero, LeWorldModel, arXiv:2603.19312.
-- Assran et al., V-JEPA 2, for frozen video encoders and action-conditioned prediction.
-- Kim et al., WiFi-JEPA, arXiv:2607.11064, for CSI as a latent modality rather than pixel/CSI reconstruction.
+- Bardes, Ponce, LeCun, VICReg, arXiv:2105.04906.
+- Balestriero & LeCun, LeJEPA / SIGReg, arXiv:2511.08544, as the anti-collapse reference.
+- Assran et al., V-JEPA 2, only as an optional comparison encoder.
+- Kim et al., WiFi-JEPA, arXiv:2607.11064, for CSI as a latent modality.

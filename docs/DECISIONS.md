@@ -1,12 +1,13 @@
 # 決策紀錄
 
-## JEPA-LIBTORCH / 2026-12-30 / accepted / C++ LibTorch world-model trainer
+## JEPA-HAND / 2026-12-30 / accepted / hand-built C++ world-model trainer
 
-Owner requested C++ JEPA training with LibTorch. The trainer keeps a frozen
-frame encoder, a hand-written ESP32 sensor encoder (lux, ultrasonic, CSI, radar),
-and action tokens for Siro's own body motion. SIGReg is the anti-collapse term.
-The value head scores candidate motions in shadow mode only. Training stays
-offline; laptop inference is CPU and must stay under 5 ms per predictor step.
+Owner compute is limited, so the trainer is a hand-built C++ JEPA rather than
+LibTorch or a copied Meta V-JEPA stack. It owns the tiny frame/sensor/action
+encoders, action-conditioned predictor, EMA target encoder, VICReg regularizer,
+AdamW loop, and finite-difference gradient checks. CUDA + cuBLAS is optional.
+V-JEPA weights may be used only as a separate comparison baseline. The value
+head scores candidate motions in shadow mode only.
 
 ## JEPA-EVENTD / 2026-12-30 / accepted / append-only native event log + always-on camera
 

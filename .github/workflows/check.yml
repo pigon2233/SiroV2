@@ -20,7 +20,7 @@ jobs:
       - name: Install supported Linux sandbox prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends python3.14 bubblewrap libseccomp2 apparmor g++ make cmake pkg-config libjpeg-dev libstdc++-12-dev unzip
+          sudo apt-get install --yes --no-install-recommends python3.14 bubblewrap libseccomp2 apparmor g++ make cmake pkg-config libjpeg-dev
           sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
           /usr/bin/python3.14 -I -S -c 'import ctypes,sys; assert sys.version_info[:2] == (3,14); ctypes.CDLL("/usr/lib/x86_64-linux-gnu/libseccomp.so.2")'
           bwrap --unshare-all --die-with-parent --ro-bind / / --proc /proc --dev /dev /bin/true

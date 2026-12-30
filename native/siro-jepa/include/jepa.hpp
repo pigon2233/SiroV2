@@ -1,7 +1,6 @@
 #pragma once
 
-#include <torch/script.h>
-#include <torch/torch.h>
+#include "nn.hpp"
 
 #include <cstdint>
 #include <string>
@@ -15,109 +14,108 @@ constexpr int kFrameEmb = 128;
 constexpr int kEventBuckets = 256;
 constexpr int kSensor = 24;
 constexpr int kActionFeat = 16;
-
-struct FrameRow {
-    std::int64_t mono_ns = 0;
-    std::string path;
-};
-
-struct EventRow {
-    std::int64_t mono_ns = 0;
-    std::string type;
-    std::string source;
-    std::string raw;
-};
+constexpr int kHidden = 1024;
 
 struct Step {
-    torch::Tensor frame;        // [3,H,W] float 0-1
-    torch::Tensor sensor;       // [kSensor]
-    torch::Tensor action_feat;  // [kActionFeat]
+    std::vector<float> frame;  // [3*H*W]
+    std::vector<float> sensor;
+    std::vector<float> action_feat;
     int event_id = 0;
     int action_id = 0;
     float outcome = 0.f;
-    int anomaly = 0;  // 1 visual, 2 lights-off, 3 approach, 4 motion-reaction
+    int anomaly = 0;
 };
 
 struct Dataset {
+    int image_size = 32;
     std::vector<Step> steps;
 };
 
 Dataset load_dataset(const std::string& dir, int image_size);
 Dataset make_synthetic(int steps, int image_size, int anomaly_at);
 bool write_synthetic_dataset(const std::string& dir, int steps, int image_size, int anomaly_at);
-
 int hash_bucket(const std::string& text, int buckets);
 
-struct TinyEncoderImpl : torch::nn::Module {
-    torch::nn::Conv2d conv1{nullptr}, conv2{nullptr};
-    torch::nn::Linear fc{nullptr};
-    explicit TinyEncoderImpl(int image_size);
-    torch::Tensor forward(torch::Tensor x);
-};
-TORCH_MODULE(TinyEncoder);
-
-struct SensorEncoderImpl : torch::nn::Module {
-    torch::nn::Linear fc1{nullptr}, fc2{nullptr};
-    SensorEncoderImpl();
-    torch::Tensor forward(torch::Tensor x);
-};
-TORCH_MODULE(SensorEncoder);
-
-struct ActionEncoderImpl : torch::nn::Module {
-    torch::nn::Embedding ids{nullptr};
-    torch::nn::Linear feat{nullptr};
-    torch::nn::Linear fuse{nullptr};
-    ActionEncoderImpl();
-    torch::Tensor forward(torch::Tensor action_id, torch::Tensor feat);
-};
-TORCH_MODULE(ActionEncoder);
-
-struct PredictorImpl : torch::nn::Module {
-    torch::nn::Linear input{nullptr}, h1{nullptr}, h2{nullptr}, h3{nullptr}, h4{nullptr}, output{nullptr};
-    PredictorImpl();
-    torch::Tensor forward(torch::Tensor state, torch::Tensor action);
+struct Encoder {
+    Conv2d conv1, conv2;
+    Linear frame_fc;
+    Linear sensor1, sensor2;
+    Embedding events;
+    Linear event_fc;
+    Linear fuse;
+    int image_size = 32;
+    Tensor frames, c1_pre, c1, c2_pre, c2, flat, f_pre, f;
+    Tensor sensors, s1_pre, s1, s2_pre, s2;
+    Tensor e_emb, e, cat, fused, z;
+    Encoder() = default;
+    Encoder(int image_size_, std::uint32_t* rng);
+    Tensor forward(const Tensor& frames, const std::vector<int>& event_ids, const Tensor& sensors);
+    void backward(const Tensor& grad_z);
+    void zero_grad();
+    void add_params(AdamW* opt);
     std::int64_t param_count() const;
+    void ema_from(const Encoder& src, float tau);
+    void copy_from(const Encoder& src);
+    std::vector<Tensor*> tensors();
 };
-TORCH_MODULE(Predictor);
 
-struct LinearPredictorImpl : torch::nn::Module {
-    torch::nn::Linear lin{nullptr};
-    LinearPredictorImpl();
-    torch::Tensor forward(torch::Tensor state, torch::Tensor action);
+struct Predictor {
+    Linear in, h1, h2, h3, out;
+    Tensor x, a1, a2, a3;
+    Predictor() = default;
+    explicit Predictor(std::uint32_t* rng);
+    Tensor forward(const Tensor& state, const Tensor& action);
+    void backward(const Tensor& grad_out, Tensor* grad_state, Tensor* grad_action);
+    void zero_grad();
+    void add_params(AdamW* opt);
+    std::int64_t param_count() const;
+    std::vector<Tensor*> tensors();
 };
-TORCH_MODULE(LinearPredictor);
 
-struct ValueHeadImpl : torch::nn::Module {
-    torch::nn::Linear h{nullptr}, out{nullptr};
-    ValueHeadImpl();
-    torch::Tensor forward(torch::Tensor state, torch::Tensor action);
+struct ActionEncoder {
+    Embedding ids;
+    Linear feat;
+    Linear fuse;
+    ActionEncoder() = default;
+    explicit ActionEncoder(std::uint32_t* rng);
+    Tensor forward(const std::vector<int>& action_ids, const Tensor& feat_in);
+    void backward(const Tensor& grad_out);
+    void zero_grad();
+    void add_params(AdamW* opt);
 };
-TORCH_MODULE(ValueHead);
 
-struct WorldModelImpl : torch::nn::Module {
-    torch::nn::Embedding events{nullptr};
-    torch::nn::Linear frame_proj{nullptr};
-    torch::nn::Linear event_proj{nullptr};
-    torch::nn::Linear fuse{nullptr};
-    SensorEncoder sensor{nullptr};
-    ActionEncoder action{nullptr};
-    Predictor predictor{nullptr};
-    ValueHead value{nullptr};
-    WorldModelImpl();
-    torch::Tensor encode_step(torch::Tensor frame_emb, torch::Tensor event_id, torch::Tensor sensor);
-    torch::Tensor action_vec(torch::Tensor action_id, torch::Tensor feat);
+struct ValueHead {
+    Linear h, out;
+    Tensor hidden;
+    ValueHead() = default;
+    explicit ValueHead(std::uint32_t* rng);
+    Tensor forward(const Tensor& state, const Tensor& action);
+    void backward(const Tensor& grad_out);
+    void zero_grad();
+    void add_params(AdamW* opt);
 };
-TORCH_MODULE(WorldModel);
 
-torch::Tensor sigreg(const torch::Tensor& z, int projections = 64);
-torch::Device pick_device();
+struct WorldModel {
+    Encoder online;
+    Encoder target;
+    Predictor predictor;
+    ActionEncoder action;
+    ValueHead value;
+    WorldModel() = default;
+    WorldModel(int image_size, std::uint32_t* rng);
+    void ema_update(float tau);
+    void zero_grad();
+    void add_params(AdamW* opt);
+    bool save(const std::string& dir) const;
+    bool load(const std::string& dir);
+};
 
 struct TrainConfig {
     int epochs = 8;
-    int batch = 32;
+    int batch = 16;
     float lr = 1e-3f;
-    float sigreg_lambda = 0.1f;
-    std::string encoder_path;
+    float vicreg_lambda = 0.1f;
+    float ema = 0.99f;
     std::string out_dir;
 };
 
@@ -132,11 +130,11 @@ struct EvalReport {
     double surprise_approach = 0;
     double cpu_step_ms = 0;
     std::int64_t predictor_params = 0;
+    std::int64_t total_params = 0;
     int shadow_candidates = 0;
 };
 
 EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg);
-bool save_tiny_encoder(const std::string& path, int image_size);
-torch::jit::Module load_encoder(const std::string& path, torch::Device device);
+bool run_grad_checks();
 
 }  // namespace siro_jepa

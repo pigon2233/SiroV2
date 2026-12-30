@@ -5,7 +5,7 @@
 
 static void usage() {
     std::cerr << "siro-jepa synth --out DIR [--steps N]\n"
-              << "siro-jepa train --dataset DIR --out DIR [--encoder PATH] [--epochs N]\n"
+              << "siro-jepa train --dataset DIR --out DIR [--epochs N]\n"
               << "siro-jepa eval --dataset DIR --out DIR\n";
 }
 
@@ -17,7 +17,6 @@ int main(int argc, char** argv) {
     std::string cmd = argv[1];
     std::string dataset;
     std::string out = "jepa-out";
-    std::string encoder;
     int epochs = 8;
     int steps = 64;
     for (int i = 2; i < argc; ++i) {
@@ -26,8 +25,6 @@ int main(int argc, char** argv) {
             dataset = argv[++i];
         } else if (arg == "--out" && i + 1 < argc) {
             out = argv[++i];
-        } else if (arg == "--encoder" && i + 1 < argc) {
-            encoder = argv[++i];
         } else if (arg == "--epochs" && i + 1 < argc) {
             epochs = std::stoi(argv[++i]);
         } else if (arg == "--steps" && i + 1 < argc) {
@@ -43,11 +40,9 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
-    torch::set_num_threads(1);
     auto data = siro_jepa::load_dataset(dataset, 32);
     siro_jepa::TrainConfig cfg;
     cfg.epochs = epochs;
-    cfg.encoder_path = encoder;
     cfg.out_dir = out;
     auto report = siro_jepa::train_and_eval(data, cfg);
     std::cout << "params=" << report.predictor_params << " copy_last=" << report.copy_last

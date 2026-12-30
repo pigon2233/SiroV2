@@ -1,5 +1,6 @@
 #include "jepa.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -10,52 +11,111 @@ namespace fs = std::filesystem;
 
 namespace siro_jepa {
 
-static torch::Tensor encode_frames(
-    TinyEncoder& tiny,
-    bool use_script,
-    torch::jit::Module* script,
-    const Dataset& data
-) {
-    std::vector<torch::Tensor> rows;
-    torch::NoGradGuard guard;
-    for (const auto& step : data.steps) {
-        auto input = step.frame.unsqueeze(0);
-        torch::Tensor out;
-        if (use_script && script != nullptr) {
-            out = script->forward({input}).toTensor().to(torch::kCPU);
-        } else {
-            out = tiny(input).to(torch::kCPU);
+static Tensor frames_batch(const Dataset& data, int start, int batch) {
+    int size = data.image_size;
+    Tensor t({batch, 3, size, size});
+    int n = 3 * size * size;
+    for (int b = 0; b < batch; ++b) {
+        const auto& frame = data.steps[static_cast<std::size_t>(start + b)].frame;
+        for (int i = 0; i < n; ++i) {
+            t.data[static_cast<std::size_t>(b * n + i)] = frame[static_cast<std::size_t>(i)];
         }
-        if (out.dim() > 2) {
-            out = out.flatten(1);
-        }
-        if (out.size(1) != kFrameEmb) {
-            auto padded = torch::zeros({1, kFrameEmb});
-            int n = std::min(static_cast<int>(out.size(1)), kFrameEmb);
-            padded.slice(1, 0, n) = out.slice(1, 0, n);
-            out = padded;
-        }
-        rows.push_back(out.squeeze(0));
     }
-    return torch::stack(rows);
+    return t;
 }
 
-static double mse_of(const torch::Tensor& pred, const torch::Tensor& target) {
-    return torch::mse_loss(pred, target).item<double>();
+static Tensor sensors_batch(const Dataset& data, int start, int batch) {
+    Tensor t({batch, kSensor});
+    for (int b = 0; b < batch; ++b) {
+        const auto& s = data.steps[static_cast<std::size_t>(start + b)].sensor;
+        for (int i = 0; i < kSensor; ++i) {
+            t.data[static_cast<std::size_t>(b * kSensor + i)] = i < static_cast<int>(s.size()) ? s[static_cast<std::size_t>(i)] : 0.f;
+        }
+    }
+    return t;
 }
 
-static torch::Tensor feat_of(const Step& step) {
-    if (step.action_feat.defined() && step.action_feat.numel() == kActionFeat) {
-        return step.action_feat;
+static Tensor feat_batch(const Dataset& data, int start, int batch) {
+    Tensor t({batch, kActionFeat});
+    for (int b = 0; b < batch; ++b) {
+        const auto& s = data.steps[static_cast<std::size_t>(start + b)].action_feat;
+        for (int i = 0; i < kActionFeat; ++i) {
+            t.data[static_cast<std::size_t>(b * kActionFeat + i)] =
+                i < static_cast<int>(s.size()) ? s[static_cast<std::size_t>(i)] : 0.f;
+        }
     }
-    return torch::zeros({kActionFeat});
+    return t;
 }
 
-static torch::Tensor sensor_of(const Step& step) {
-    if (step.sensor.defined() && step.sensor.numel() == kSensor) {
-        return step.sensor;
+static std::vector<int> ids_batch(const Dataset& data, int start, int batch, bool action) {
+    std::vector<int> ids(static_cast<std::size_t>(batch));
+    for (int b = 0; b < batch; ++b) {
+        ids[static_cast<std::size_t>(b)] =
+            action ? data.steps[static_cast<std::size_t>(start + b)].action_id
+                   : data.steps[static_cast<std::size_t>(start + b)].event_id;
     }
-    return torch::zeros({kSensor});
+    return ids;
+}
+
+static double mse_rows(const Tensor& a, const Tensor& b) {
+    return mse_loss(a, b);
+}
+
+bool run_grad_checks() {
+    std::uint32_t rng = 7;
+    Linear lin(4, 3, &rng);
+    Tensor x = randn({2, 4}, 0.3f, &rng);
+    Tensor y = lin.forward(x);
+    Tensor target = randn({2, 3}, 0.3f, &rng);
+    Tensor gy;
+    mse_backward(y, target, &gy);
+    lin.zero_grad();
+    lin.backward(gy);
+    const float eps = 1e-3f;
+    float max_rel = 0.f;
+    for (int i = 0; i < lin.weight.numel(); ++i) {
+        float orig = lin.weight.data[static_cast<std::size_t>(i)];
+        lin.weight.data[static_cast<std::size_t>(i)] = orig + eps;
+        float lp = mse_loss(lin.forward(x), target);
+        lin.weight.data[static_cast<std::size_t>(i)] = orig - eps;
+        float lm = mse_loss(lin.forward(x), target);
+        lin.weight.data[static_cast<std::size_t>(i)] = orig;
+        float num = (lp - lm) / (2.f * eps);
+        float ana = lin.weight.grad[static_cast<std::size_t>(i)];
+        float rel = std::fabs(num - ana) / (1e-4f + std::fabs(num) + std::fabs(ana));
+        max_rel = std::max(max_rel, rel);
+    }
+    if (max_rel > 0.05f) {
+        std::cerr << "linear grad check failed rel=" << max_rel << "\n";
+        return false;
+    }
+
+    Conv2d conv(2, 3, 3, 1, &rng);
+    Tensor img = randn({1, 2, 6, 6}, 0.2f, &rng);
+    Tensor cy = conv.forward(img);
+    Tensor ct = randn(cy.shape, 0.2f, &rng);
+    Tensor cg;
+    mse_backward(cy, ct, &cg);
+    conv.zero_grad();
+    conv.backward(cg);
+    max_rel = 0.f;
+    for (int i = 0; i < conv.weight.numel(); ++i) {
+        float orig = conv.weight.data[static_cast<std::size_t>(i)];
+        conv.weight.data[static_cast<std::size_t>(i)] = orig + eps;
+        float lp = mse_loss(conv.forward(img), ct);
+        conv.weight.data[static_cast<std::size_t>(i)] = orig - eps;
+        float lm = mse_loss(conv.forward(img), ct);
+        conv.weight.data[static_cast<std::size_t>(i)] = orig;
+        float num = (lp - lm) / (2.f * eps);
+        float ana = conv.weight.grad[static_cast<std::size_t>(i)];
+        float rel = std::fabs(num - ana) / (1e-4f + std::fabs(num) + std::fabs(ana));
+        max_rel = std::max(max_rel, rel);
+    }
+    if (max_rel > 0.08f) {
+        std::cerr << "conv grad check failed rel=" << max_rel << "\n";
+        return false;
+    }
+    return true;
 }
 
 EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg) {
@@ -63,123 +123,143 @@ EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg) {
     if (data.steps.size() < 8) {
         return report;
     }
-    auto device = pick_device();
     fs::create_directories(cfg.out_dir);
-    int image_size = static_cast<int>(data.steps.front().frame.size(1));
-    TinyEncoder tiny(image_size);
-    tiny->eval();
-    bool use_script = false;
-    torch::jit::Module script;
-    std::string encoder_path = cfg.encoder_path;
-    if (!encoder_path.empty()) {
-        try {
-            script = load_encoder(encoder_path, torch::kCPU);
-            use_script = true;
-        } catch (const std::exception&) {
-            torch::load(tiny, encoder_path);
-            tiny->eval();
-        }
-    } else {
-        save_tiny_encoder(cfg.out_dir + "/tiny_encoder.pt", image_size);
-    }
-    auto frames = encode_frames(tiny, use_script, use_script ? &script : nullptr, data);
+    std::uint32_t rng = 42;
+    WorldModel model(data.image_size, &rng);
+    report.predictor_params = model.predictor.param_count();
+    report.total_params = model.online.param_count() + model.predictor.param_count();
 
-    WorldModel model;
-    model->to(device);
-    report.predictor_params = model->predictor->param_count();
-
-    std::vector<torch::Tensor> params;
-    for (auto& p : model->parameters()) {
-        params.push_back(p);
-    }
-    torch::optim::Adam opt(params, torch::optim::AdamOptions(cfg.lr));
+    AdamW opt;
+    opt.lr = cfg.lr;
+    model.add_params(&opt);
 
     int n = static_cast<int>(data.steps.size()) - 1;
     for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
         for (int i = 0; i < n; i += cfg.batch) {
             int b = std::min(cfg.batch, n - i);
-            std::vector<torch::Tensor> states, nexts, actions, values;
+            Tensor frames = frames_batch(data, i, b);
+            Tensor next_frames = frames_batch(data, i + 1, b);
+            Tensor sensors = sensors_batch(data, i, b);
+            Tensor next_sensors = sensors_batch(data, i + 1, b);
+            Tensor feats = feat_batch(data, i, b);
+            auto ev = ids_batch(data, i, b, false);
+            auto evn = ids_batch(data, i + 1, b, false);
+            auto act_ids = ids_batch(data, i, b, true);
+
+            Tensor z = model.online.forward(frames, ev, sensors);
+            Tensor z_next = model.target.forward(next_frames, evn, next_sensors);
+            Tensor a = model.action.forward(act_ids, feats);
+            Tensor pred = model.predictor.forward(z, a);
+            Tensor value = model.value.forward(z, a);
+
+            Tensor gpred;
+            mse_backward(pred, z_next, &gpred);
+            Tensor gz_vic({b, kLatent});
+            vicreg_backward(z, 1.f, 0.04f, &gz_vic);
+
+            Tensor gv({b, 1});
+            gv.grad.assign(static_cast<std::size_t>(b), 0.f);
             for (int j = 0; j < b; ++j) {
-                auto ev = torch::tensor({data.steps[i + j].event_id}, torch::kLong);
-                auto evn = torch::tensor({data.steps[i + j + 1].event_id}, torch::kLong);
-                auto act = torch::tensor({data.steps[i + j].action_id}, torch::kLong);
-                auto sens = sensor_of(data.steps[i + j]).unsqueeze(0).to(device);
-                auto sensn = sensor_of(data.steps[i + j + 1]).unsqueeze(0).to(device);
-                auto feat = feat_of(data.steps[i + j]).unsqueeze(0).to(device);
-                states.push_back(model->encode_step(frames[i + j].unsqueeze(0).to(device), ev.to(device), sens));
-                nexts.push_back(
-                    model->encode_step(frames[i + j + 1].unsqueeze(0).to(device), evn.to(device), sensn)
-                );
-                actions.push_back(model->action_vec(act.to(device), feat));
-                values.push_back(torch::tensor({data.steps[i + j].outcome}, device));
+                float target = data.steps[static_cast<std::size_t>(i + j)].outcome;
+                gv.grad[static_cast<std::size_t>(j)] = 2.f * (value.data[static_cast<std::size_t>(j)] - target) / static_cast<float>(b);
             }
-            auto z = torch::cat(states, 0);
-            auto z_next = torch::cat(nexts, 0);
-            auto a = torch::cat(actions, 0);
-            auto pred = model->predictor(z, a);
-            auto loss_pred = torch::mse_loss(pred, z_next.detach());
-            auto loss_sig = sigreg(z) + sigreg(pred);
-            auto v = model->value(z, a).squeeze(1);
-            auto loss_v = torch::mse_loss(v, torch::stack(values));
-            auto loss = loss_pred + cfg.sigreg_lambda * loss_sig + 0.05 * loss_v;
-            opt.zero_grad();
-            loss.backward();
-            opt.step();
+
+            model.zero_grad();
+            Tensor gs, ga;
+            model.predictor.backward(gpred, &gs, &ga);
+            model.value.backward(gv);
+            // action encoder backward from predictor action grad; tanh handled approximately by passing ga
+            Tensor ga_tanh = a;
+            ga_tanh.grad = ga.grad;
+            Tensor gfuse = model.action.fuse.forward(model.action.fuse.input);
+            // apply tanh derivative using stored action output
+            Tensor gact_in = a;
+            tanh_backward(a, ga_tanh, &gact_in);
+            model.action.backward(gact_in);
+
+            Tensor gz = z;
+            gz.grad.assign(z.data.size(), 0.f);
+            for (std::size_t k = 0; k < z.data.size(); ++k) {
+                gz.grad[k] = gs.grad[k] + cfg.vicreg_lambda * gz_vic.grad[k];
+            }
+            model.online.backward(gz);
+            opt.step_once();
+            model.ema_update(cfg.ema);
         }
     }
 
-    model->to(torch::kCPU);
-    model->eval();
-    std::vector<torch::Tensor> z_all, a_all, z_next_all;
-    {
-        torch::NoGradGuard encode_guard;
-        for (int i = 0; i < n; ++i) {
-            auto ev = torch::tensor({data.steps[i].event_id}, torch::kLong);
-            auto evn = torch::tensor({data.steps[i + 1].event_id}, torch::kLong);
-            auto act = torch::tensor({data.steps[i].action_id}, torch::kLong);
-            z_all.push_back(model->encode_step(
-                frames[i].unsqueeze(0), ev, sensor_of(data.steps[i]).unsqueeze(0)
-            ));
-            z_next_all.push_back(model->encode_step(
-                frames[i + 1].unsqueeze(0), evn, sensor_of(data.steps[i + 1]).unsqueeze(0)
-            ));
-            a_all.push_back(model->action_vec(act, feat_of(data.steps[i]).unsqueeze(0)));
-        }
-    }
-    auto z = torch::cat(z_all, 0).detach();
-    auto zn = torch::cat(z_next_all, 0).detach();
-    auto a = torch::cat(a_all, 0).detach();
-
-    LinearPredictor linear;
-    torch::optim::Adam lopt(linear->parameters(), torch::optim::AdamOptions(1e-2));
-    for (int e = 0; e < 40; ++e) {
-        auto pred = linear(z, a);
-        auto loss = torch::mse_loss(pred, zn);
-        lopt.zero_grad();
-        loss.backward();
-        lopt.step();
-    }
-    linear->eval();
-
-    torch::NoGradGuard guard;
-    report.copy_last = mse_of(z, zn);
-    report.trained = mse_of(model->predictor(z, a), zn);
-
-    Predictor random;
-    random->eval();
-    report.random_pred = mse_of(random(z, a), zn);
-    report.linear = mse_of(linear(z, a), zn);
-
-    auto err = (model->predictor(z, a) - zn).pow(2).mean(1);
-    auto mean = err.mean();
-    auto std = err.std().clamp_min(1e-6);
-    auto zscore = (err - mean) / std;
-    report.surprise_normal = zscore.mean().item<double>();
-    int anomaly = -1;
-    int lights = -1;
-    int approach = -1;
+    // Encode all steps with the target encoder for eval.
+    std::vector<Tensor> z_all, zn_all, a_all;
     for (int i = 0; i < n; ++i) {
-        int kind = data.steps[i + 1].anomaly;
+        Tensor frames = frames_batch(data, i, 1);
+        Tensor next_frames = frames_batch(data, i + 1, 1);
+        Tensor sensors = sensors_batch(data, i, 1);
+        Tensor next_sensors = sensors_batch(data, i + 1, 1);
+        Tensor feats = feat_batch(data, i, 1);
+        z_all.push_back(model.online.forward(frames, ids_batch(data, i, 1, false), sensors));
+        zn_all.push_back(model.target.forward(next_frames, ids_batch(data, i + 1, 1, false), next_sensors));
+        a_all.push_back(model.action.forward(ids_batch(data, i, 1, true), feats));
+    }
+    Tensor z({n, kLatent});
+    Tensor zn({n, kLatent});
+    Tensor a({n, kAction});
+    for (int i = 0; i < n; ++i) {
+        for (int d = 0; d < kLatent; ++d) {
+            z.data[static_cast<std::size_t>(i * kLatent + d)] = z_all[static_cast<std::size_t>(i)].data[static_cast<std::size_t>(d)];
+            zn.data[static_cast<std::size_t>(i * kLatent + d)] = zn_all[static_cast<std::size_t>(i)].data[static_cast<std::size_t>(d)];
+        }
+        for (int d = 0; d < kAction; ++d) {
+            a.data[static_cast<std::size_t>(i * kAction + d)] = a_all[static_cast<std::size_t>(i)].data[static_cast<std::size_t>(d)];
+        }
+    }
+
+    report.copy_last = mse_rows(z, zn);
+    Tensor trained_pred = model.predictor.forward(z, a);
+    report.trained = mse_rows(trained_pred, zn);
+
+    std::uint32_t rng2 = 99;
+    Predictor random( &rng2);
+    report.random_pred = mse_rows(random.forward(z, a), zn);
+
+    Linear linear(kLatent + kAction, kLatent, &rng2);
+    AdamW lopt;
+    lopt.lr = 1e-2f;
+    lopt.add(&linear.weight);
+    lopt.add(&linear.bias);
+    Tensor cat = concat_cols(z, a);
+    for (int e = 0; e < 80; ++e) {
+        Tensor lp = linear.forward(cat);
+        Tensor lg;
+        mse_backward(lp, zn, &lg);
+        lopt.zero_grad();
+        linear.backward(lg);
+        lopt.step_once();
+    }
+    report.linear = mse_rows(linear.forward(cat), zn);
+
+    std::vector<double> err(static_cast<std::size_t>(n), 0.0);
+    double mean = 0;
+    for (int i = 0; i < n; ++i) {
+        double s = 0;
+        for (int d = 0; d < kLatent; ++d) {
+            double diff = trained_pred.data[static_cast<std::size_t>(i * kLatent + d)] -
+                          zn.data[static_cast<std::size_t>(i * kLatent + d)];
+            s += diff * diff;
+        }
+        err[static_cast<std::size_t>(i)] = s / kLatent;
+        mean += err[static_cast<std::size_t>(i)];
+    }
+    mean /= n;
+    double var = 0;
+    for (double e : err) {
+        var += (e - mean) * (e - mean);
+    }
+    double std = std::sqrt(var / std::max(1, n - 1) + 1e-12);
+    auto zscore = [&](int idx) { return idx >= 0 ? (err[static_cast<std::size_t>(idx)] - mean) / std : 0.0; };
+    int anomaly = -1, lights = -1, approach = -1;
+    double normal_sum = 0;
+    for (int i = 0; i < n; ++i) {
+        int kind = data.steps[static_cast<std::size_t>(i + 1)].anomaly;
         if (kind == 1 && anomaly < 0) {
             anomaly = i;
         } else if (kind == 2 && lights < 0) {
@@ -187,51 +267,53 @@ EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg) {
         } else if (kind == 3 && approach < 0) {
             approach = i;
         }
+        normal_sum += (err[static_cast<std::size_t>(i)] - mean) / std;
     }
-    report.surprise_anomaly = anomaly >= 0 ? zscore[anomaly].item<double>() : 0;
-    report.surprise_lights = lights >= 0 ? zscore[lights].item<double>() : 0;
-    report.surprise_approach = approach >= 0 ? zscore[approach].item<double>() : 0;
+    report.surprise_normal = normal_sum / n;
+    report.surprise_anomaly = zscore(anomaly);
+    report.surprise_lights = zscore(lights);
+    report.surprise_approach = zscore(approach);
 
-    // Shadow mode: score candidate motions; do not execute them.
     const char* candidates[] = {"idle", "wave", "nod", "look"};
     report.shadow_candidates = 4;
     std::ofstream shadow(cfg.out_dir + "/shadow_values.jsonl");
     for (int i = 0; i < n; ++i) {
         shadow << "{\"t\":" << i;
+        Tensor zi({1, kLatent});
+        for (int d = 0; d < kLatent; ++d) {
+            zi.data[static_cast<std::size_t>(d)] = z.data[static_cast<std::size_t>(i * kLatent + d)];
+        }
         for (const char* name : candidates) {
             int id = hash_bucket(name, kEventBuckets);
-            auto feat = torch::zeros({1, kActionFeat});
-            feat[0][0] = static_cast<float>(id) / static_cast<float>(kEventBuckets);
-            auto avec = model->action_vec(torch::tensor({id}, torch::kLong), feat);
-            auto score = model->value(z[i].unsqueeze(0), avec).item<double>();
-            shadow << ",\"" << name << "\":" << score;
+            Tensor feat({1, kActionFeat});
+            feat.data[0] = static_cast<float>(id) / static_cast<float>(kEventBuckets);
+            Tensor avec = model.action.forward({id}, feat);
+            Tensor score = model.value.forward(zi, avec);
+            shadow << ",\"" << name << "\":" << score.data[0];
         }
         shadow << "}\n";
     }
 
-    model->predictor->to(torch::kCPU);
-    model->predictor->eval();
-    // Batch-1 laptop inference is faster on one thread; extra threads add overhead.
-    torch::set_num_threads(1);
-    torch::InferenceMode infer;
-    auto s0 = z[0].unsqueeze(0);
-    auto a0 = a[0].unsqueeze(0);
-    for (int i = 0; i < 50; ++i) {
-        model->predictor(s0, a0);
+    Tensor s0({1, kLatent});
+    Tensor a0({1, kAction});
+    for (int d = 0; d < kLatent; ++d) {
+        s0.data[static_cast<std::size_t>(d)] = z.data[static_cast<std::size_t>(d)];
+    }
+    for (int d = 0; d < kAction; ++d) {
+        a0.data[static_cast<std::size_t>(d)] = a.data[static_cast<std::size_t>(d)];
+    }
+    for (int i = 0; i < 20; ++i) {
+        model.predictor.forward(s0, a0);
     }
     auto t0 = std::chrono::steady_clock::now();
-    const int reps = 400;
+    const int reps = 200;
     for (int i = 0; i < reps; ++i) {
-        model->predictor(s0, a0);
+        model.predictor.forward(s0, a0);
     }
     auto t1 = std::chrono::steady_clock::now();
-    report.cpu_step_ms =
-        std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(reps);
+    report.cpu_step_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / reps;
 
-    model->predictor->eval();
-    torch::save(model->predictor, cfg.out_dir + "/predictor.pt");
-    torch::save(model, cfg.out_dir + "/world_model.pt");
-
+    model.save(cfg.out_dir);
     std::ofstream metrics(cfg.out_dir + "/metrics.json");
     metrics << "{\n"
             << "  \"copy_last\": " << report.copy_last << ",\n"
@@ -244,6 +326,7 @@ EvalReport train_and_eval(const Dataset& data, const TrainConfig& cfg) {
             << "  \"surprise_approach\": " << report.surprise_approach << ",\n"
             << "  \"cpu_step_ms\": " << report.cpu_step_ms << ",\n"
             << "  \"predictor_params\": " << report.predictor_params << ",\n"
+            << "  \"total_params\": " << report.total_params << ",\n"
             << "  \"shadow_candidates\": " << report.shadow_candidates << "\n"
             << "}\n";
     return report;

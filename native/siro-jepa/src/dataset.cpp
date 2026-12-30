@@ -7,7 +7,6 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -22,7 +21,11 @@ int hash_bucket(const std::string& text, int buckets) {
     return static_cast<int>(h % static_cast<std::uint32_t>(buckets));
 }
 
-static bool read_jpeg_rgb(const std::string& path, int size, torch::Tensor* out) {
+static int frame_index(int c, int y, int x, int size) {
+    return (c * size + y) * size + x;
+}
+
+static bool read_jpeg_rgb(const std::string& path, int size, std::vector<float>* out) {
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) {
         return false;
@@ -50,19 +53,17 @@ static bool read_jpeg_rgb(const std::string& path, int size, torch::Tensor* out)
     jpeg_destroy_decompress(&cinfo);
     std::fclose(fp);
 
-    auto tensor = torch::zeros({3, size, size});
-    auto acc = tensor.accessor<float, 3>();
+    out->assign(static_cast<std::size_t>(3 * size * size), 0.f);
     for (int y = 0; y < size; ++y) {
         int sy = y * h / size;
         for (int x = 0; x < size; ++x) {
             int sx = x * w / size;
             int i = (sy * w + sx) * 3;
-            acc[0][y][x] = rgb[i] / 255.f;
-            acc[1][y][x] = rgb[i + 1] / 255.f;
-            acc[2][y][x] = rgb[i + 2] / 255.f;
+            (*out)[static_cast<std::size_t>(frame_index(0, y, x, size))] = rgb[i] / 255.f;
+            (*out)[static_cast<std::size_t>(frame_index(1, y, x, size))] = rgb[i + 1] / 255.f;
+            (*out)[static_cast<std::size_t>(frame_index(2, y, x, size))] = rgb[i + 2] / 255.f;
         }
     }
-    *out = tensor;
     return true;
 }
 
@@ -127,16 +128,15 @@ static float json_number(const std::string& line, const std::string& key, float 
     }
 }
 
-static torch::Tensor zeros_sensor() {
-    return torch::zeros({kSensor});
-}
+struct EventRow {
+    std::int64_t mono_ns = 0;
+    std::string type;
+    std::string source;
+    std::string raw;
+};
 
-static torch::Tensor zeros_action() {
-    return torch::zeros({kActionFeat});
-}
-
-static void fill_sensor_from_event(const EventRow& ev, torch::Tensor* sensor) {
-    auto acc = sensor->accessor<float, 1>();
+static void fill_sensor_from_event(const EventRow& ev, std::vector<float>* sensor) {
+    auto& acc = *sensor;
     if (ev.type.find("telemetry") != std::string::npos || ev.type.find("mqtt.state") != std::string::npos ||
         ev.type.find("http.event") != std::string::npos || ev.raw.find("\"lux\"") != std::string::npos) {
         float lux = json_number(ev.raw, "lux", json_number(ev.raw, "illuminance", acc[0] * 400.f));
@@ -158,8 +158,8 @@ static void fill_sensor_from_event(const EventRow& ev, torch::Tensor* sensor) {
     }
 }
 
-static void fill_action_from_event(const EventRow& ev, torch::Tensor* feat, int* action_id) {
-    auto acc = feat->accessor<float, 1>();
+static void fill_action_from_event(const EventRow& ev, std::vector<float>* feat, int* action_id) {
+    auto& acc = *feat;
     if (ev.type.rfind("body.", 0) == 0) {
         auto name = json_get(ev.raw, "name");
         if (name.empty()) {
@@ -185,6 +185,11 @@ static void fill_action_from_event(const EventRow& ev, torch::Tensor* feat, int*
 
 Dataset load_dataset(const std::string& dir, int image_size) {
     Dataset data;
+    data.image_size = image_size;
+    struct FrameRow {
+        std::int64_t mono_ns = 0;
+        std::string path;
+    };
     std::vector<FrameRow> frames;
     std::ifstream fin(dir + "/frames.jsonl");
     std::string line;
@@ -206,8 +211,8 @@ Dataset load_dataset(const std::string& dir, int image_size) {
         row.raw = line;
         events.push_back(row);
     }
-    torch::Tensor last_sensor = zeros_sensor();
-    torch::Tensor last_action = zeros_action();
+    std::vector<float> last_sensor(kSensor, 0.f);
+    std::vector<float> last_action(kActionFeat, 0.f);
     int last_action_id = 0;
     std::size_t ev_i = 0;
     for (const auto& frame : frames) {
@@ -222,7 +227,7 @@ Dataset load_dataset(const std::string& dir, int image_size) {
             img = fs::path(dir) / "frames" / fs::path(frame.path).filename();
         }
         if (!read_jpeg_rgb(img.string(), image_size, &step.frame)) {
-            step.frame = torch::zeros({3, image_size, image_size});
+            step.frame.assign(static_cast<std::size_t>(3 * image_size * image_size), 0.f);
         }
         const EventRow* nearest = nullptr;
         std::int64_t best = std::numeric_limits<std::int64_t>::max();
@@ -233,8 +238,8 @@ Dataset load_dataset(const std::string& dir, int image_size) {
                 nearest = &ev;
             }
         }
-        step.sensor = last_sensor.clone();
-        step.action_feat = last_action.clone();
+        step.sensor = last_sensor;
+        step.action_feat = last_action;
         step.action_id = last_action_id;
         if (nearest) {
             step.event_id = hash_bucket(nearest->type, kEventBuckets);
@@ -264,32 +269,36 @@ Dataset load_dataset(const std::string& dir, int image_size) {
     return data;
 }
 
-static void paint_frame(torch::Tensor& frame, int image_size, float phase, float brightness) {
-    auto acc = frame.accessor<float, 3>();
+static void paint_frame(std::vector<float>& frame, int image_size, float phase, float brightness) {
+    frame.assign(static_cast<std::size_t>(3 * image_size * image_size), 0.f);
     for (int y = 0; y < image_size; ++y) {
         for (int x = 0; x < image_size; ++x) {
-            acc[0][y][x] = brightness * (0.5f + 0.4f * std::sin(phase + 0.05f * x));
-            acc[1][y][x] = brightness * (0.5f + 0.4f * std::cos(phase + 0.05f * y));
-            acc[2][y][x] = brightness * (0.3f + 0.2f * std::sin(phase));
+            frame[static_cast<std::size_t>(frame_index(0, y, x, image_size))] =
+                brightness * (0.5f + 0.4f * std::sin(phase + 0.05f * x));
+            frame[static_cast<std::size_t>(frame_index(1, y, x, image_size))] =
+                brightness * (0.5f + 0.4f * std::cos(phase + 0.05f * y));
+            frame[static_cast<std::size_t>(frame_index(2, y, x, image_size))] =
+                brightness * (0.3f + 0.2f * std::sin(phase));
         }
     }
 }
 
 Dataset make_synthetic(int steps, int image_size, int anomaly_at) {
     Dataset data;
+    data.image_size = image_size;
     int lights_at = std::max(4, anomaly_at / 2);
     int approach_at = std::max(lights_at + 2, anomaly_at);
     int wave_at = std::max(2, anomaly_at / 3);
+    std::uint32_t rng = 12345;
     for (int t = 0; t < steps; ++t) {
         Step step;
-        step.frame = torch::zeros({3, image_size, image_size});
-        step.sensor = zeros_sensor();
-        step.action_feat = zeros_action();
+        step.sensor.assign(kSensor, 0.f);
+        step.action_feat.assign(kActionFeat, 0.f);
         float brightness = t >= lights_at ? 0.12f : 1.0f;
         paint_frame(step.frame, image_size, 0.15f * static_cast<float>(t), brightness);
-        auto s = step.sensor.accessor<float, 1>();
-        auto a = step.action_feat.accessor<float, 1>();
-        s[0] = t >= lights_at ? 0.01f : 0.55f;  // lux
+        auto& s = step.sensor;
+        auto& a = step.action_feat;
+        s[0] = t >= lights_at ? 0.01f : 0.55f;
         float range = 280.f;
         if (t >= approach_at) {
             range = std::max(35.f, 280.f - 18.f * static_cast<float>(t - approach_at));
@@ -309,8 +318,6 @@ Dataset make_synthetic(int steps, int image_size, int anomaly_at) {
         if (t == wave_at) {
             clip = "wave";
             a[9] = 1.f;
-        } else if (t == wave_at + 1) {
-            clip = "idle";
         }
         step.action_id = hash_bucket(clip, kEventBuckets);
         a[0] = static_cast<float>(step.action_id) / static_cast<float>(kEventBuckets);
@@ -328,7 +335,10 @@ Dataset make_synthetic(int steps, int image_size, int anomaly_at) {
             step.anomaly = 4;
             step.outcome = 0.6f;
         } else if (t == std::min(steps - 1, anomaly_at + 4)) {
-            step.frame = torch::rand({3, image_size, image_size});
+            step.frame.assign(step.frame.size(), 0.f);
+            for (float& v : step.frame) {
+                v = rng_uniform(&rng);
+            }
             step.event_id = hash_bucket("anomaly.inject.v1", kEventBuckets);
             step.anomaly = 1;
             step.outcome = -1.f;
@@ -351,19 +361,24 @@ bool write_synthetic_dataset(const std::string& dir, int steps, int image_size, 
     int wave_at = std::max(2, anomaly_at / 3);
     for (int t = 0; t < steps; ++t) {
         std::vector<unsigned char> rgb(static_cast<std::size_t>(image_size * image_size * 3));
-        auto acc = data.steps[t].frame.accessor<float, 3>();
         for (int y = 0; y < image_size; ++y) {
             for (int x = 0; x < image_size; ++x) {
                 int i = (y * image_size + x) * 3;
-                rgb[i] = static_cast<unsigned char>(std::clamp(acc[0][y][x], 0.f, 1.f) * 255);
-                rgb[i + 1] = static_cast<unsigned char>(std::clamp(acc[1][y][x], 0.f, 1.f) * 255);
-                rgb[i + 2] = static_cast<unsigned char>(std::clamp(acc[2][y][x], 0.f, 1.f) * 255);
+                rgb[static_cast<std::size_t>(i)] = static_cast<unsigned char>(
+                    std::clamp(data.steps[t].frame[static_cast<std::size_t>(frame_index(0, y, x, image_size))], 0.f, 1.f) *
+                    255);
+                rgb[static_cast<std::size_t>(i + 1)] = static_cast<unsigned char>(
+                    std::clamp(data.steps[t].frame[static_cast<std::size_t>(frame_index(1, y, x, image_size))], 0.f, 1.f) *
+                    255);
+                rgb[static_cast<std::size_t>(i + 2)] = static_cast<unsigned char>(
+                    std::clamp(data.steps[t].frame[static_cast<std::size_t>(frame_index(2, y, x, image_size))], 0.f, 1.f) *
+                    255);
             }
         }
         std::string rel = "frames/frame-" + std::to_string(t) + ".jpg";
         write_jpeg_rgb(dir + "/" + rel, rgb, image_size, image_size);
         std::int64_t mono = 1'000'000'000ll * t;
-        auto s = data.steps[t].sensor.accessor<float, 1>();
+        auto& s = data.steps[t].sensor;
         events << "{\"type\":\"sensor.esp32.telemetry.v1\",\"source\":\"synth\",\"mono_ns\":" << mono
                << ",\"payload\":{\"lux\":" << (s[0] * 400.f) << ",\"range_cm\":" << (s[1] * 400.f)
                << ",\"csi_energy\":" << s[2] << ",\"csi_variance\":" << s[3]

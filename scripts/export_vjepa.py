@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""One-time export of a frozen frame encoder to TorchScript for siro-jepa.
+"""Optional one-off V-JEPA comparison export.
 
-Python is used only for this export step. If a V-JEPA 2 / 2.1 checkpoint is
-available, it is traced. Otherwise a tiny stand-in encoder is exported so the
-C++ trainer can still run.
+The hand-built C++ trainer does not load this file. Use it only when comparing
+against Meta V-JEPA weights. If those weights are missing, the script writes a
+tiny stand-in and exits successfully.
 """
 
 from __future__ import annotations
