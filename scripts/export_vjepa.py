@@ -21,7 +21,7 @@ def _tiny(path: Path, image_size: int) -> None:
             super().__init__()
             self.conv1 = nn.Conv2d(3, 16, 5, stride=2)
             self.conv2 = nn.Conv2d(16, 32, 3, stride=2)
-            side = ((image_size - 5) // 2 + 1)
+            side = (image_size - 5) // 2 + 1
             side = (side - 3) // 2 + 1
             self.fc = nn.Linear(32 * side * side, 128)
 
