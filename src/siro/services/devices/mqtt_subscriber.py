@@ -297,10 +297,40 @@ def parse_esp32_telemetry(payload: bytes) -> dict[str, Any]:
         out["lux"] = _finite_number(parsed["lux"], lo=0.0, hi=65535 / 1.2)
     if "range_cm" in parsed:
         out["range_cm"] = _finite_number(parsed["range_cm"], lo=0.0, hi=800.0)
+    if "distance_cm" in parsed:
+        out["distance_cm"] = _finite_number(parsed["distance_cm"], lo=0.0, hi=800.0)
+        out["range_cm"] = out["distance_cm"]
     if "motion" in parsed:
         if type(parsed["motion"]) is not bool:
             raise ValueError("motion must be boolean")
         out["motion"] = parsed["motion"]
+    if "csi_motion" in parsed:
+        if type(parsed["csi_motion"]) is not bool:
+            raise ValueError("csi_motion must be boolean")
+        out["csi_motion"] = parsed["csi_motion"]
+        out["motion"] = parsed["csi_motion"]
+    if "csi_score" in parsed:
+        out["csi_score"] = _finite_number(parsed["csi_score"], lo=0.0, hi=1_000_000.0)
+        out["csi_energy"] = out["csi_score"]
+    if "csi_ready" in parsed:
+        if type(parsed["csi_ready"]) is not bool:
+            raise ValueError("csi_ready must be boolean")
+        out["csi_ready"] = parsed["csi_ready"]
+    if "rssi" in parsed:
+        out["rssi"] = _finite_number(parsed["rssi"], lo=-120.0, hi=0.0)
+    if "temp_c" in parsed:
+        out["temp_c"] = _finite_number(parsed["temp_c"], lo=-40.0, hi=85.0)
+    if "humidity" in parsed:
+        out["humidity"] = _finite_number(parsed["humidity"], lo=0.0, hi=100.0)
+    if "src" in parsed:
+        if parsed["src"] != "esp32":
+            raise ValueError("unknown telemetry source")
+        out["src"] = "esp32"
+    if "fw" in parsed:
+        fw = parsed["fw"]
+        if not isinstance(fw, str) or not fw or len(fw) > 32:
+            raise ValueError("invalid firmware version")
+        out["fw"] = fw
     csi = parsed.get("csi")
     if isinstance(csi, dict):
         if "motion_energy" in csi:

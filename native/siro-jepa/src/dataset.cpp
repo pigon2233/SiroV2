@@ -141,16 +141,23 @@ static void fill_sensor_from_event(const EventRow& ev, std::vector<float>* senso
         ev.type.find("http.event") != std::string::npos || ev.raw.find("\"lux\"") != std::string::npos) {
         float lux = json_number(ev.raw, "lux", json_number(ev.raw, "illuminance", acc[0] * 400.f));
         acc[0] = lux / 400.f;
-        acc[1] = json_number(ev.raw, "range_cm", acc[1] * 400.f) / 400.f;
-        acc[2] = json_number(ev.raw, "csi_energy", json_number(ev.raw, "motion_energy", acc[2]));
+        acc[1] = json_number(ev.raw, "range_cm", json_number(ev.raw, "distance_cm", acc[1] * 400.f)) / 400.f;
+        acc[2] = json_number(ev.raw, "csi_energy", json_number(ev.raw, "csi_score", json_number(ev.raw, "motion_energy", acc[2])));
         acc[3] = json_number(ev.raw, "csi_variance", json_number(ev.raw, "amp_var", acc[3]));
         acc[4] = json_number(ev.raw, "csi_amp_mean", json_number(ev.raw, "amp_mean", acc[4]));
         acc[5] = json_number(ev.raw, "radar_x", json_number(ev.raw, "x_cm", acc[5] * 200.f)) / 200.f;
         acc[6] = json_number(ev.raw, "radar_y", json_number(ev.raw, "y_cm", acc[6] * 400.f)) / 400.f;
         acc[7] = json_number(ev.raw, "radar_speed", json_number(ev.raw, "speed_cms", acc[7] * 100.f)) / 100.f;
         if (ev.raw.find("\"motion\":true") != std::string::npos ||
+            ev.raw.find("\"csi_motion\":true") != std::string::npos ||
             ev.raw.find("\"present\":true") != std::string::npos) {
             acc[8] = 1.f;
+        }
+        acc[17] = json_number(ev.raw, "temp_c", acc[17] * 50.f) / 50.f;
+        acc[18] = json_number(ev.raw, "humidity", acc[18] * 100.f) / 100.f;
+        acc[19] = json_number(ev.raw, "rssi", acc[19] * -120.f) / -120.f;
+        if (ev.raw.find("\"csi_ready\":true") != std::string::npos) {
+            acc[20] = 1.f;
         }
         for (int b = 0; b < 8; ++b) {
             acc[9 + b] = json_number(ev.raw, "bin" + std::to_string(b), acc[9 + b]);

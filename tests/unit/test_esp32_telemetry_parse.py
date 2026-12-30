@@ -30,6 +30,27 @@ def test_parse_lux_range_csi_and_radar() -> None:
     assert parsed["radar_y"] == 80.0
 
 
+def test_parse_laptop_live_shape() -> None:
+    payload = {
+        "src": "esp32",
+        "fw": "1.1.0",
+        "lux": 42.5,
+        "distance_cm": 86.0,
+        "csi_ready": True,
+        "csi_motion": True,
+        "csi_score": 0.73,
+        "rssi": -54,
+        "btn": 0,
+        "temp_c": 26.4,
+        "humidity": 51.0,
+    }
+    parsed = parse_esp32_telemetry(json.dumps(payload).encode())
+    assert parsed["range_cm"] == 86.0
+    assert parsed["csi_energy"] == 0.73
+    assert parsed["motion"] is True
+    assert parsed["temp_c"] == 26.4
+
+
 def test_parse_rejects_empty_or_non_finite() -> None:
     with pytest.raises(ValueError):
         parse_esp32_telemetry(b"{}")

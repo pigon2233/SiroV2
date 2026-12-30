@@ -81,6 +81,12 @@ Existing firmware still publishes BH1750 `illuminance` on
 `secrets.h` sets `SIRO_RICH_TELEMETRY`, and optionally `SIRO_HAS_ULTRASONIC`,
 `SIRO_HAS_LD2450`, and `SIRO_HAS_CSI`.
 
+The laptop live relay uses a flatter object:
+`{src, fw, lux, distance_cm, csi_ready, csi_motion, csi_score, rssi, btn,
+temp_c, humidity}`. The event log stores that object, and the sensor encoder
+reads `distance_cm` as range, `csi_score` as CSI energy, and `csi_motion` as
+motion.
+
 ## Body motion
 
 `rust/siro-os` logs `body.clip.v1`, `body.expression.v1`, `body.gaze.v1`, and
